@@ -304,7 +304,7 @@ const browser = await connect({
 
 ## Generic (Local Chrome)
 
-Connect to any Chrome instance with remote debugging enabled.
+Connect to local or hosted Chrome with remote debugging enabled.
 
 ### Preferred Chrome 144+ Flow
 
@@ -387,6 +387,35 @@ const browser = await connect({
   wsUrl: 'ws://localhost:9222/devtools/browser/abc123',
 });
 ```
+
+### Hosted Chrome WebSocket URL
+
+In Node.js 24, pass the browser-level `wss://` URL as
+`wsUrl` with the generic provider to attach to an already-running Chrome.
+Include any path and query parameters required by the host. Keep the URL in a
+secret environment variable and avoid printing it.
+
+```typescript
+import { connect } from 'browser-pilot';
+
+const wsUrl = process.env.BROWSER_CDP_URL;
+if (!wsUrl) {
+  throw new Error('Set BROWSER_CDP_URL to the browser WebSocket URL');
+}
+
+const browser = await connect({ provider: 'generic', wsUrl });
+try {
+  const pages = await browser.listTargets();
+  console.log(`Open page tabs: ${pages.length}`);
+} finally {
+  await browser.disconnect();
+}
+```
+
+Disconnecting leaves the existing tabs and the browser session running. The
+host manages the lifetime of the Chrome instance. For an example of obtaining
+the complete URL and managing the remote session, see the
+[Cloudbrowser CDP connection guide](https://cloudbrowser.tv/docs/connections).
 
 ### Docker
 
