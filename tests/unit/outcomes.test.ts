@@ -56,6 +56,32 @@ describe('observation with a failure guard', () => {
     expect(reads).toBe(1);
   });
 
+  it('keeps sampling fast rejection guards when another positive read cannot fit', async () => {
+    let checks = 0;
+    let reads = 0;
+    const page = createMockPage();
+    page.url = async () => (++checks === 1 ? 'https://example.com/' : 'https://example.com/error');
+    page.text = async () => {
+      reads++;
+      await Bun.sleep(100);
+      return 'Saved';
+    };
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 210,
+        pollInterval: 55,
+        expectAll: [{ kind: 'textAppears', text: 'Saved' }],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(result.outcome?.outcomeStatus).toBe('failed');
+    expect(checks).toBe(2);
+    expect(reads).toBe(1);
+  });
+
   it('a later explicit rejection still wins over a successful sample', async () => {
     let reads = 0;
     const page = createMockPage({ text: 'Saved' });

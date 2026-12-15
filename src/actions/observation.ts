@@ -146,7 +146,9 @@ export function prepareObservation(
       const interval = options.pollInterval ?? DEFAULT_POLL_INTERVAL_MS;
       const failIf = options.failIf ?? [];
       let samples = 0;
+      const ambiguous = options.dangerous ? 'unsafe_to_retry' : 'ambiguous';
       let completedReadMs = 0;
+      let guardReadMs = 1;
       let outcome: Outcome | undefined;
       const networkMayChangeVerdict = (conditions: Condition[]) => {
         const network = conditions.filter((c) => c.kind === 'networkResponse');
@@ -162,29 +164,45 @@ export function prepareObservation(
         await sleepWithinDeadline(timeout, deadline, signal);
       }
       while (sample && hasConditions && remainingTime(deadline) > 0 && !signal?.aborted) {
-        // A success with a failure guard keeps the window open. Don't start
-        // another browser read if the remaining budget cannot fit a complete
-        // sample. Keep listening for terminal network evidence until expiry.
+        // Keep polling rejection guards after success, even if there is no
+        // longer time to repeat a slower positive read. Network events stay
+        // buffered through expiry, including while the last poll sleeps.
         const remaining = remainingTime(deadline);
-        if (outcome?.outcomeStatus === 'success' && remaining <= completedReadMs) {
+        const guardsOnly = outcome?.outcomeStatus === 'success' && remaining <= completedReadMs;
+        if (guardsOnly && remaining <= guardReadMs) {
           await sleepWithinDeadline(remaining, deadline, signal);
           continue;
         }
         samples++;
         const sampleStart = clockNow();
-        outcome = await evaluateOutcome(page, {
-          ...options,
+        const result = await evaluateOutcome(page, {
+          ...(guardsOnly ? { failIf } : options),
           ...context,
           budget: { deadline, signal },
         });
-        if (
-          outcome.outcomeStatus === 'failed' ||
-          (outcome.outcomeStatus === 'success' && failIf.length === 0) ||
-          timeout === 0
-        )
-          break;
-        if (outcome.outcomeStatus === 'success')
-          completedReadMs = Math.max(completedReadMs, 1, clockNow() - sampleStart);
+        const readMs = Math.max(1, clockNow() - sampleStart);
+        if (guardsOnly) {
+          guardReadMs = Math.max(guardReadMs, readMs);
+          // A clean guard check preserves the last complete positive proof.
+          if (result.outcomeStatus !== 'success') {
+            outcome = {
+              ...result,
+              outcomeStatus: result.outcomeStatus === 'failed' ? 'failed' : ambiguous,
+              retrySafe: !options.dangerous,
+            };
+            break;
+          }
+        } else {
+          outcome = result;
+          if (
+            outcome.outcomeStatus === 'failed' ||
+            (outcome.outcomeStatus === 'success' && failIf.length === 0) ||
+            timeout === 0
+          )
+            break;
+          if (outcome.outcomeStatus === 'success')
+            completedReadMs = Math.max(completedReadMs, readMs);
+        }
         if (!(await sleepWithinDeadline(interval, deadline, signal))) break;
       }
 
@@ -221,7 +239,6 @@ export function prepareObservation(
         (sample && hasConditions && samples === 0) ||
         outcome?.matchedConditions.some((result) => result.incomplete) === true ||
         (sample && networkMayChangeVerdict(conditions));
-      const ambiguous = options.dangerous ? 'unsafe_to_retry' : 'ambiguous';
       if (
         sample &&
         hasConditions &&
