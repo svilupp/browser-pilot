@@ -30,8 +30,9 @@ async function closeOwnedPage(page: Page): Promise<void> {
 }
 
 test('review nested OOPIF and delayed frame identity and isolation', async () => {
-  const p = await h.browser.newPage(`${h.parentOrigin}/review-frame-parent.html`);
+  const p = await h.browser.newPage();
   try {
+    await p.goto(`${h.parentOrigin}/review-frame-parent.html`);
     await p.switchToFrame('#cross');
     expect(await p.text('#identity')).toBe('review child');
     await p.switchToFrame('#nested');
@@ -104,8 +105,9 @@ test('review storage reload history and simultaneous target isolation', async ()
 }, 20000);
 
 test('review detached nested document within OOPIF fails closed and recovers explicitly', async () => {
-  const p = await h.browser.newPage(`${h.parentOrigin}/review-frame-parent.html`);
+  const p = await h.browser.newPage();
   try {
+    await p.goto(`${h.parentOrigin}/review-frame-parent.html`);
     await p.switchToFrame('#cross');
     await p.switchToFrame('#nested');
     await p.evaluate<unknown>('setTimeout(() => frameElement.remove(), 30); true');
