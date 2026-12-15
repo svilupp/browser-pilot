@@ -6,12 +6,11 @@
 
 - [`bp live`](docs/cli.md#live-preview) gets private preview links on demand for Cloudflare Chromium, Browserbase and Browser Use. Cloudflare defaults to read-only.
 
-### Breaking changes
+### Breaking
 
-- Browser writes verify the intended control and stop without replay when the outcome
-  is uncertain. Dangerous actions require positive outcome evidence. Snapshot refs
-  may be absent, strict refs require record scope, and downloads require a host
-  adapter. ([#40](https://github.com/svilupp/browser-pilot/pull/40))
+- Browser Pilot checks the target before clicking or submitting a form. Actions
+  marked `dangerous` now require a success condition. If the result is unclear,
+  the workflow stops to avoid repeating the action.
 
 ## [0.9.0] - 2026-11-26
 
