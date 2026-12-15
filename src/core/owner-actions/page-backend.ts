@@ -316,13 +316,6 @@ export class OwnerPageBackend {
             const current = await this.current(bound);
             await verifyReceiver();
             if (!current) return { ...receipt, reason: 'stale_evidence' };
-            await effect('Input.dispatchMouseEvent', {
-              type: 'mousePressed',
-              x,
-              y,
-              button: 'left',
-              clickCount: 1,
-            });
             const cancel = async (): Promise<boolean> => {
               try {
                 await cancelPointerPress(this.send.bind(this));
@@ -332,7 +325,16 @@ export class OwnerPageBackend {
                 return false;
               }
             };
+            let pressed = false;
             try {
+              await effect('Input.dispatchMouseEvent', {
+                type: 'mousePressed',
+                x,
+                y,
+                button: 'left',
+                clickCount: 1,
+              });
+              pressed = true;
               if (!(await this.current(bound))) {
                 receipt.reason = (await cancel()) ? 'stale_evidence' : 'pointer_cleanup_failed';
                 return receipt;
@@ -346,7 +348,8 @@ export class OwnerPageBackend {
                 clickCount: 1,
               });
             } catch (error) {
-              if (!(await cancel())) return { ...receipt, reason: 'pointer_cleanup_failed' };
+              if ((pressed || receipt.dispatchState === 'unknown') && !(await cancel()))
+                return { ...receipt, reason: 'pointer_cleanup_failed' };
               throw error;
             }
           }

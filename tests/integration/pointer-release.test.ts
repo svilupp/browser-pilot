@@ -9,7 +9,7 @@ import type {
   OwnerApproval,
   PreparedAction,
 } from '../../src/core/owner-actions/types.ts';
-import type { Page } from '../../src/index.ts';
+import { getBrowserWebSocketUrl, type Page, type Step } from '../../src/index.ts';
 import { createTestHarness, destroyHarness, type TestHarness } from '../utils/harness.ts';
 import { reliabilityFixtures } from '../utils/reliability-fixtures.ts';
 
@@ -20,6 +20,8 @@ const fixture = `
     <p id="status">Idle</p>
   </section>
   <button id="next" onclick="log.push('next')">Next</button>
+  <button id="cover" hidden style="position:absolute;left:8px;top:8px;width:140px;height:48px"
+    onclick="log.push('cover');fetch('/orders/43/save',{method:'POST'})">Cover</button>
   <script>
     const replace = location.search === '?replace';
     const row = document.querySelector('#row');
@@ -35,7 +37,9 @@ const fixture = `
       capture.setPointerCapture(pointerId);
     });
     save.addEventListener('mousedown', () => {
-      if (replace) {
+      if (location.search === '?cover') {
+        document.querySelector('#cover').hidden = false;
+      } else if (replace) {
         const replacement = save.cloneNode(true);
         replacement.dataset.orderId = '43';
         save.replaceWith(replacement);
@@ -106,37 +110,39 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
     expect([...site.posts]).toEqual([]);
   }
 
-  for (const mode of ['rekey', 'replace']) {
+  function save(): Step {
+    return {
+      action: 'click',
+      selector: '#save',
+      strictTarget: { within: row },
+      dangerous: true,
+      retry: 1,
+      timeout: 1500,
+      observeTimeoutMs: 100,
+      expectAll: [
+        {
+          kind: 'networkResponse',
+          method: 'POST',
+          urlPattern: `${site.base}/orders/42/save`,
+          status: 200,
+        },
+        {
+          kind: 'textChanges',
+          selector: `${row} #status`,
+          from: 'Idle',
+          to: 'Saved',
+          mode: 'exact',
+        },
+      ],
+    };
+  }
+
+  for (const mode of ['rekey', 'replace', 'cover']) {
     test(`Page refuses ${mode} between press and release`, async () => {
       await open(mode);
       const {
         steps: [result],
-      } = await page.batch([
-        {
-          action: 'click',
-          selector: '#save',
-          strictTarget: { within: row },
-          dangerous: true,
-          retry: 1,
-          timeout: 1500,
-          observeTimeoutMs: 100,
-          expectAll: [
-            {
-              kind: 'networkResponse',
-              method: 'POST',
-              urlPattern: `${site.base}/orders/42/save`,
-              status: 200,
-            },
-            {
-              kind: 'textChanges',
-              selector: `${row} #status`,
-              from: 'Idle',
-              to: 'Saved',
-              mode: 'exact',
-            },
-          ],
-        },
-      ]);
+      } = await page.batch([save()]);
       console.log(
         'Page',
         mode,
@@ -151,7 +157,7 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
       await assertNeutralized();
       expect(result).toMatchObject({
         success: false,
-        failureReason: 'replaced',
+        failureReason: mode === 'cover' ? 'covered' : 'replaced',
         dispatchState: 'dispatched',
         retrySafe: false,
         attempts: 1,
@@ -208,4 +214,63 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
       }
     });
   }
+  test('CLI JSON reports the refused press and stays nonretryable', async () => {
+    await open('rekey');
+    const cliHome = await mkdtemp(join(tmpdir(), 'bp-release-cli-'));
+    const cli = async (...args: string[]) => {
+      const child = Bun.spawn([process.execPath, 'run', 'dev:bp', ...args], {
+        env: {
+          PATH: process.env['PATH'],
+          HOME: cliHome,
+          XDG_CONFIG_HOME: cliHome,
+          BROWSER_PILOT_NO_DAEMON: '1',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 8000,
+      });
+      const [status, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      return { status, stdout, stderr };
+    };
+    try {
+      const connection = await cli(
+        'connect',
+        '--name',
+        'release',
+        '--browser-url',
+        await getBrowserWebSocketUrl(`localhost:${harness!.chrome.port}`),
+        '--target-url',
+        site.base,
+        '--no-daemon',
+        '--json'
+      );
+      expect(connection.status, connection.stdout + connection.stderr).toBe(0);
+
+      const run = await cli('exec', '-s', 'release', '--json', JSON.stringify([save()]));
+      const result = await new Response(run.stdout).json();
+      expect(result.steps[0]).toMatchObject({
+        success: false,
+        failureReason: 'replaced',
+        dispatchState: 'dispatched',
+        retrySafe: false,
+        attempts: 1,
+        receipt: { inputEventsSent: ['mouseMoved', 'mousePressed', 'mouseCanceled'] },
+      });
+      await assertNeutralized();
+      console.log(
+        'CLI JSON',
+        JSON.stringify({
+          failureReason: result.steps[0].failureReason,
+          dispatchState: result.steps[0].dispatchState,
+          retrySafe: result.steps[0].retrySafe,
+        })
+      );
+    } finally {
+      await rm(cliHome, { recursive: true, force: true });
+    }
+  }, 15000);
 });
