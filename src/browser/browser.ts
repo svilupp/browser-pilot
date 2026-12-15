@@ -321,10 +321,6 @@ export class Browser {
       }
     }
 
-    if (session.metadata?.['liveUrl']) {
-      reportDiagnostic('error', 'navigation', `Live viewer: ${session.metadata['liveUrl']}`);
-    }
-
     let cdp: CDPClient | undefined;
     try {
       const connection = session.connection;

@@ -19,6 +19,7 @@ import { evalCommand } from './commands/eval.ts';
 import { execCommand } from './commands/exec.ts';
 import { formsCommand } from './commands/forms.ts';
 import { listCommand } from './commands/list.ts';
+import { liveCommand } from './commands/live.ts';
 import { pageCommand } from './commands/page.ts';
 import { quickstartCommand } from './commands/quickstart.ts';
 import { recordCommand } from './commands/record.ts';
@@ -286,6 +287,10 @@ async function main(): Promise<void> {
 
       case 'connect':
         await connectCommand(remaining, options);
+        break;
+
+      case 'live':
+        await liveCommand(remaining, options);
         break;
 
       case 'exec':

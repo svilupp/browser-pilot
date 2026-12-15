@@ -45,7 +45,9 @@ import {
   saveSession,
   sessionExists,
   updateSession,
+  withoutViewerUrls,
 } from '../session.ts';
+import { liveViewHint } from './live.ts';
 
 const CONNECT_HELP = `
 bp connect - Create or resume a browser session
@@ -89,7 +91,8 @@ Local options:
                           See docs/guides/auth-cookies.md.
   --api-key <key>         API key for cloud providers. Falls back to
                           BROWSERBASE_API_KEY / BROWSER_USE_API_KEY depending on --provider
-  --account-id <id>      Cloudflare account (env: CLOUDFLARE_ACCOUNT_ID / CF_ACCOUNT_ID)
+  --account-id <id>       Cloudflare account (CLOUDFLARE_ACCOUNT_ID, CF_ACCOUNT_ID
+                          or CLOUDFLARE_BROWSER_ACCOUNT_ID with its matching token)
   --keep-alive-ms <ms>    Chromium lifetime, 10000–1200000 ms
   --provider-session-id <id>  Borrow an existing Chromium allocation
   --lab                  Chromium experimental pool
@@ -138,6 +141,7 @@ Examples:
   bp connect --record                            # Connect with session-level recording
   bp connect --new-tab --page-url https://example.com
   bp connect --no-daemon                         # Connect without daemon (file-based only)
+  bp connect --provider cloudflare --name shop   # Preview with bp live -s shop
   bp connect --provider browser-use                              # UK proxy (default)
   bp connect --provider browser-use --proxy-country de           # German proxy
   bp connect --provider browser-use --proxy-country null         # No proxy
@@ -149,6 +153,8 @@ Likely next commands:
   bp exec -s dev '{"action":"goto","url":"https://example.com"}'
   bp snapshot -i -s dev
   bp text -s dev
+  bp live -s shop                  # Cloudflare read-only preview
+  bp live -s shop --interactive    # Allow control (also Browserbase and Browser Use)
 `.trimEnd();
 
 interface ConnectOptions {
@@ -384,6 +390,7 @@ export async function connectCommand(
         resumed: true,
         sessionId: session.id,
         provider: session.provider,
+        liveViewCommand: liveViewHint(session),
         currentUrl: session.currentUrl,
         recording: !!session.metadata?.record,
         transport: session.transport?.mode ?? (session.daemon ? 'daemon' : 'direct'),
@@ -404,7 +411,7 @@ export async function connectCommand(
     throw new Error('Cloudflare provider conflicts with browser URL or handshake-header modes');
   if (provider === 'cloudflare' && options.apiKey)
     throw new Error(
-      'CLI Cloudflare authentication requires CLOUDFLARE_API_TOKEN or CF_API_KEY so the daemon can resolve a secret reference'
+      'CLI Cloudflare authentication requires CLOUDFLARE_API_TOKEN, CF_API_KEY or CLOUDFLARE_BROWSER_API_TOKEN so the daemon can resolve a secret reference'
     );
   if (provider === 'browserless') {
     throw new Error(
@@ -601,10 +608,6 @@ export async function connectCommand(
           );
     }
     let currentUrl = await resolveInitialPageUrl(page, usingAuth ? undefined : pageUrl);
-
-    if (browser.metadata?.['liveUrl']) {
-      console.error(`\nLive viewer: ${browser.metadata['liveUrl']}\n`);
-    }
 
     // Apply Cloudflare Access sugar (--cf-access) before persisting the session,
     // so the resulting EnvSettings.auth is reapplied on every attach/reattach.
@@ -805,7 +808,7 @@ export async function connectCommand(
         provenance: getBuildProvenance(),
       },
     };
-    const outputMetadata = session.metadata;
+    const outputMetadata = withoutViewerUrls(session.metadata);
 
     if (daemonSession) {
       await saveSession(session);
@@ -899,6 +902,7 @@ export async function connectCommand(
         success: true,
         sessionId,
         provider,
+        liveViewCommand: liveViewHint(session),
         currentUrl,
         recording: !!recordSettings,
         transport: daemonResult ? 'daemon' : 'direct',

@@ -143,6 +143,15 @@ export interface SessionMetadata {
 
 export const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
 
+/** Provider metadata can contain bearer links. Keep them out of CLI records and output. */
+export function withoutViewerUrls(
+  metadata: SessionMetadata | undefined
+): SessionMetadata | undefined {
+  if (!metadata) return undefined;
+  const { liveUrl: _liveUrl, debugUrl: _debugUrl, ...rest } = metadata;
+  return rest;
+}
+
 export function validateSessionId(id: string): void {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(id)) {
     throw new Error(
@@ -167,6 +176,11 @@ async function ensureSessionDir(): Promise<void> {
   await fs.mkdir(SESSION_DIR, { recursive: true });
 }
 
+function serializeSession(session: SessionData): string {
+  const metadata = withoutViewerUrls(session.metadata);
+  return `${JSON.stringify({ ...session, schemaVersion: 1, metadata }, null, 2)}\n`;
+}
+
 /**
  * Save a session to disk
  */
@@ -178,12 +192,10 @@ async function saveSessionUnlocked(session: SessionData): Promise<void> {
   // sibling temp file and renaming it keeps readers from observing truncated
   // JSON (a recurring source of corrupt session files).
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  const normalized =
-    session.schemaVersion === 1 ? session : { ...session, schemaVersion: 1 as const };
   try {
     const handle = await fs.open(tempPath, 'wx');
     try {
-      await handle.writeFile(`${JSON.stringify(normalized, null, 2)}\n`, 'utf-8');
+      await handle.writeFile(serializeSession(session), 'utf-8');
       await handle.sync();
     } finally {
       await handle.close();
@@ -212,12 +224,10 @@ export async function createSession(session: SessionData): Promise<void> {
   const fs = await import('node:fs/promises');
   const filePath = getSessionFilePath(session.id);
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  const normalized =
-    session.schemaVersion === 1 ? session : { ...session, schemaVersion: 1 as const };
   try {
     const handle = await fs.open(tempPath, 'wx');
     try {
-      await handle.writeFile(`${JSON.stringify(normalized, null, 2)}\n`, 'utf-8');
+      await handle.writeFile(serializeSession(session), 'utf-8');
       await handle.sync();
     } finally {
       await handle.close();
@@ -516,6 +526,8 @@ function parseSessionData(text: string): SessionData {
     else if (typeof value[key] !== 'string') throw new Error('Invalid saved session');
   }
   if (!isSessionData(value)) throw new Error('Invalid saved session');
+  // Legacy sessions may have saved a viewer URL at connect time.
+  if (value.metadata) value.metadata = withoutViewerUrls(value.metadata);
   return value;
 }
 

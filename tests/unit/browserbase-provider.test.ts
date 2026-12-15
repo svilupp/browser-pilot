@@ -76,6 +76,49 @@ describe('BrowserBaseProvider', () => {
     return new Response(text, { status });
   }
 
+  test('live view matches the requested tab and never falls back to another debugger', async () => {
+    const page = {
+      id: 'second',
+      debuggerFullscreenUrl: 'https://viewer.test/second',
+      debuggerUrl: 'https://viewer.test/tools',
+    };
+    mockFetchSequence([
+      () =>
+        jsonResponse({
+          debuggerFullscreenUrl: 'https://viewer.test/default',
+          pages: [{ id: 'first' }, page],
+          wsUrl: 'wss://private',
+        }),
+    ]);
+    const provider = new BrowserBaseProvider({ apiKey: FAKE_API_KEY });
+    const options = { interactive: true, targetId: 'second' };
+    await expect(provider.getLiveView('', options)).rejects.toThrow('session ID');
+    await expect(provider.getLiveView('id', {})).rejects.toThrow('--interactive');
+    await expect(provider.getLiveView('id', { ...options, mode: 'full' })).rejects.toThrow(
+      'tab and devtools'
+    );
+    expect(calls).toHaveLength(0);
+    expect(await provider.getLiveView('id', options)).toEqual({
+      targetId: 'second',
+      access: 'interactive',
+      mode: 'tab',
+      url: page.debuggerFullscreenUrl,
+      expiresInSeconds: 300,
+    });
+    expect(calls[0]).toMatchObject({
+      url: `${BASE_URL}/v1/sessions/id/debug?expiresIn=300`,
+      init: { redirect: 'error', headers: { 'X-BB-API-Key': FAKE_API_KEY } },
+    });
+    expect(
+      (await provider.getLiveView('id', { ...options, mode: 'devtools', expiresInSeconds: 21600 }))
+        .url
+    ).toBe(page.debuggerUrl);
+    expect(calls[1]?.url).toEndWith('expiresIn=21600');
+    await expect(provider.getLiveView('id', { ...options, targetId: 'gone' })).rejects.toThrow(
+      'target not found'
+    );
+  });
+
   // ── createSession ────────────────────────────────────────────────
 
   describe('createSession', () => {

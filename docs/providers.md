@@ -5,6 +5,7 @@ browser-pilot supports multiple browser providers. Choose based on your use case
 | Provider | Best For | Pros | Cons |
 |----------|----------|------|------|
 | Generic | Development, local testing | Free, works locally, fastest | Must manage Chrome |
+| Cloudflare Chromium | Cloud automation | Read-only or interactive live preview, reusable allocations | Requires a Browser Run token |
 | Browser Use | Production, AI agents (recommended cloud) | CAPTCHA solving, anti-detect, residential proxies in 195+ countries, live viewer | Requires account |
 | BrowserBase | Production | Managed, scalable, session recording | Requires account |
 | Browserless | Simple automation | Simple API, good free tier | Fewer features |
@@ -29,8 +30,8 @@ const browser = await connect({
   apiKey: process.env.BROWSER_USE_API_KEY,
 });
 
-// Live viewer URL is logged to stderr and available in metadata
-console.log(browser.metadata?.['liveUrl']);
+// Keep this URL private. Anyone who receives it may control the browser.
+const liveUrl = browser.metadata?.['liveUrl'];
 ```
 
 ### Proxy Options
@@ -433,25 +434,31 @@ interface ConnectOptions {
 
 ## Provider-Specific Features
 
-### BrowserBase Metadata
+### Live preview links
+
+Use [`bp live`](cli.md#live-preview) from the CLI. In code, call
+`getLiveView` on a provider with the existing provider session ID.
+This operation does not allocate a browser, attach to CDP or switch tabs.
 
 ```typescript
-const browser = await connect({ provider: 'browserbase', apiKey });
+import { createProvider } from 'browser-pilot';
 
-// Access provider metadata
-console.log(browser.metadata);
-// { debugUrl: 'https://...', liveUrl: 'https://...' }
+// For an existing Cloudflare Chromium browser and its selected page.
+const provider = createProvider({ provider: 'cloudflare' });
+if (provider.getLiveView && browser.sessionId) {
+  const view = await provider.getLiveView(browser.sessionId, {
+    targetId: page.targetId,
+    expiresInSeconds: 120,
+  });
+  // Only expose view.url to the intended viewer.
+}
 ```
 
-### Browser Use Metadata
-
-```typescript
-const browser = await connect({ provider: 'browser-use', apiKey });
-
-// Access provider metadata
-console.log(browser.metadata);
-// { liveUrl: 'https://...', status: 'active', timeoutAt: '...', proxyCountryCode: 'uk' }
-```
+Cloudflare defaults to a read-only tab. Request `interactive: true` for a
+viewer that can control the browser. Browserbase requires both an exact
+`targetId` and `interactive: true`. Browser Use accepts only `{ interactive: true }`
+and returns its existing session-wide viewer. Direct library connections may
+also expose `metadata.liveUrl` or `metadata.debugUrl`. Keep these out of logs.
 
 ### Direct CDP Access
 
@@ -480,8 +487,9 @@ just documented, and it's what `bp connect --cf-access` / `bp env auth set-heade
 
 First-party selectors are `cloudflare`, `cloudflare:chromium` and
 `cloudflare:kitesurf`. The default is Chromium. Export `CLOUDFLARE_ACCOUNT_ID`
-and `CLOUDFLARE_API_TOKEN` (or the paired aliases `CF_ACCOUNT_ID` / `CF_API_KEY`);
-never store literal tokens in workflow files.
+and `CLOUDFLARE_API_TOKEN`. The paired aliases `CF_ACCOUNT_ID` / `CF_API_KEY`
+and `CLOUDFLARE_BROWSER_ACCOUNT_ID` / `CLOUDFLARE_BROWSER_API_TOKEN` are also
+supported. Never store literal tokens in workflow files.
 
 Use an API token with `Browser Rendering - Edit` permission. Account tokens
 (`cfat_` format) are supported; verify them through
