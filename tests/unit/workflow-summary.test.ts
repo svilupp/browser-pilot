@@ -178,13 +178,26 @@ describe('buildWorkflowSummary', () => {
   test('retrySafe false without outcomeStatus also makes workflow unsafe', () => {
     const batch = makeBatchResult({
       steps: [
-        makeStepResult({ index: 0, action: 'click', outcomeStatus: 'failed', retrySafe: false }),
+        makeStepResult({
+          action: 'click',
+          success: false,
+          failureReason: 'covered',
+          retrySafe: false,
+          dispatchState: 'uncertain',
+          retryDecisionReason: 'dispatch_already_attempted',
+        }),
       ],
     });
 
     const summary = buildWorkflowSummary(batch);
 
     expect(summary.workflowRetrySafe).toBe(false);
+    expect(summary.steps[0]).toMatchObject({
+      retrySafe: false,
+      dispatchState: 'uncertain',
+      failureReason: 'covered',
+      retryDecisionReason: 'dispatch_already_attempted',
+    });
   });
 
   test('empty steps array', () => {

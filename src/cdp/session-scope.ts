@@ -32,6 +32,13 @@ type AnyEventHandler = (
   sessionId?: string
 ) => void;
 
+const connections = new WeakMap<CDPClient, CDPClient>();
+
+/** Exact origin of a pinned view, without unwrapping an owner lease or another transport. */
+export function sessionScopeConnection(scoped: CDPClient): CDPClient | undefined {
+  return connections.get(scoped);
+}
+
 /**
  * Build a session-scoped view of `client` pinned to `pinnedSessionId`.
  * The returned object implements the full `CDPClient` interface.
@@ -156,5 +163,6 @@ export function createSessionScopedCDP(client: CDPClient, pinnedSessionId: strin
     },
   };
 
+  connections.set(scoped, client);
   return scoped;
 }

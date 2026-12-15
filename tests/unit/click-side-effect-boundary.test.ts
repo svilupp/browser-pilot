@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { shouldRetry } from '../../src/actions/conditions.ts';
 import { BatchExecutor } from '../../src/actions/executor.ts';
 import { validateSteps } from '../../src/actions/validate.ts';
-import { ActionDispatch } from '../../src/browser/action-dispatch.ts';
+import { ActionDispatch, actionObservers } from '../../src/browser/action-dispatch.ts';
 import type { Page } from '../../src/browser/page.ts';
 import { Page as RealPage } from '../../src/browser/page.ts';
 import type { ActionReceipt } from '../../src/browser/types.ts';
@@ -50,8 +50,13 @@ function createExecutorPage(options: {
     getLastActionTargetMetadata() {
       return null;
     },
-    async click() {
+    async click(_selector: unknown, actionOptions: object) {
       calls.push('click');
+      const observer = actionObservers.get(actionOptions);
+      if (observer) {
+        await observer.capture();
+        observer.arm();
+      }
       if (options.click) {
         await options.click(page);
         return true;
@@ -110,12 +115,20 @@ describe('ActionDispatch', () => {
 
 function createClickPage(
   failAt?: 'mousePressed' | 'mouseReleased',
-  visibilityState: 'visible' | 'hidden' = 'visible'
+  visibilityState: 'visible' | 'hidden' = 'visible',
+  onPress?: () => void
 ) {
   const inputEvents: string[] = [];
   const calls: string[] = [];
-  let resolveNodeCalls = 0;
+  const navigationListeners = new Set<string>();
+  let describeNodeCalls = 0;
   const cdp = {
+    on(method: string) {
+      navigationListeners.add(method);
+    },
+    off(method: string) {
+      navigationListeners.delete(method);
+    },
     async send(method: string, params?: Record<string, unknown>) {
       calls.push(
         method === 'Runtime.evaluate' && params?.['expression'] === '0'
@@ -124,10 +137,29 @@ function createClickPage(
       );
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
       if (method === 'DOM.querySelector') return { nodeId: 10 };
-      if (method === 'DOM.describeNode') return { node: { backendNodeId: 20 } };
+      if (method === 'DOM.describeNode') {
+        describeNodeCalls += 1;
+        return { node: { nodeId: 10, backendNodeId: 20 } };
+      }
+      if (method === 'Runtime.getProperties')
+        return {
+          result: [
+            { name: 'element', value: { objectId: 'object-1' } },
+            { name: 'selector', value: { value: '#button' } },
+          ],
+        };
+      if (method === 'Page.getLayoutMetrics') {
+        return {
+          cssLayoutViewport: { pageX: 0, pageY: 700, clientWidth: 800, clientHeight: 600 },
+          cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 },
+        };
+      }
+      if (method === 'DOM.getNodeForLocation') {
+        expect(params).toMatchObject({ x: 60, y: 730 });
+        return { backendNodeId: 20, frameId: 'main' };
+      }
       if (method === 'DOM.scrollIntoViewIfNeeded') return {};
       if (method === 'DOM.resolveNode') {
-        resolveNodeCalls += 1;
         return { object: { objectId: 'object-1' } };
       }
       if (method === 'DOM.getContentQuads') {
@@ -137,10 +169,16 @@ function createClickPage(
         if (params?.['expression'] === 'document.visibilityState') {
           return { result: { value: visibilityState } };
         }
-        return { result: { value: true } };
+        return { result: { objectId: 'binding' } };
       }
       if (method === 'Runtime.callFunctionOn') {
         const declaration = String(params?.['functionDeclaration'] ?? '');
+        if (declaration.includes('this.verify(focused, related)'))
+          return { result: { value: null } };
+        if (declaration.includes('setPointerCapture')) return { result: { objectId: 'capture' } };
+        if (declaration.includes('capture.verify')) return { result: { value: true } };
+        if (declaration.includes('ownerDocument.visibilityState'))
+          return { result: { value: visibilityState } };
         if (declaration.includes('instanceof HTMLInputElement')) {
           return { result: { value: null } };
         }
@@ -151,8 +189,15 @@ function createClickPage(
       }
       if (method === 'Input.dispatchMouseEvent') {
         const eventName = params?.['type'] as string;
+        if (params?.['x'] === -1) {
+          expect(params).toMatchObject({ type: 'mouseMoved', y: -1, button: 'none', buttons: 0 });
+          inputEvents.push('mouseCanceled');
+          return {};
+        }
         inputEvents.push(eventName);
+        expect(params).toMatchObject({ x: 60, y: 30 });
         if (eventName === failAt) throw new Error(`injected failure at ${eventName}`);
+        if (eventName === 'mousePressed') onPress?.();
         return {};
       }
       return {};
@@ -163,8 +208,9 @@ function createClickPage(
     page: new RealPage(cdp as unknown as CDPClient, 'target'),
     calls,
     inputEvents,
-    get resolveNodeCalls() {
-      return resolveNodeCalls;
+    navigationListeners,
+    get describeNodeCalls() {
+      return describeNodeCalls;
     },
   };
 }
@@ -175,11 +221,11 @@ describe('Page click dispatch boundary', () => {
 
     await expect(fixture.page.click('#button')).rejects.toThrow('injected failure');
 
-    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed']);
+    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseCanceled']);
     expect(fixture.page.getLastActionReceipt()).toEqual({
       dispatchState: 'uncertain',
       retrySafe: false,
-      inputEventsSent: ['mouseMoved', 'mousePressed'],
+      inputEventsSent: ['mouseMoved', 'mousePressed', 'mouseCanceled'],
     });
   });
 
@@ -188,9 +234,40 @@ describe('Page click dispatch boundary', () => {
 
     await expect(fixture.page.click('#button')).rejects.toThrow('injected failure');
 
-    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(fixture.inputEvents).toEqual([
+      'mouseMoved',
+      'mousePressed',
+      'mouseReleased',
+      'mouseCanceled',
+    ]);
     expect(fixture.page.getLastActionReceipt()?.dispatchState).toBe('uncertain');
     expect(fixture.page.getLastActionReceipt()?.retrySafe).toBe(false);
+  });
+
+  test('a navigating click releases its listeners on input rejection', async () => {
+    const fixture = createClickPage('mousePressed');
+    await expect(fixture.page.click('#button', { waitUntil: 'load' })).rejects.toThrow(
+      'injected failure'
+    );
+    expect(fixture.navigationListeners.size).toBe(0);
+    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseCanceled']);
+    expect(fixture.page.getLastActionReceipt()).toMatchObject({
+      dispatchState: 'uncertain',
+      retrySafe: false,
+    });
+  });
+
+  test('clears a pressed pointer even after the action signal aborts', async () => {
+    const controller = new AbortController();
+    const fixture = createClickPage(undefined, 'visible', () => controller.abort());
+    await expect(
+      fixture.page.click('#button', { strictTarget: true, signal: controller.signal })
+    ).rejects.toThrow('Action cancelled before dispatch');
+    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseCanceled']);
+    expect(fixture.page.getLastActionReceipt()).toMatchObject({
+      dispatchState: 'dispatched',
+      retrySafe: false,
+    });
   });
 
   test('does not run the old trailing Runtime.evaluate round-trip', async () => {
@@ -221,9 +298,9 @@ describe('Page click dispatch boundary', () => {
     const originalSend = fixture.page.cdpClient.send.bind(fixture.page.cdpClient);
     let firstResolve = true;
     fixture.page.cdpClient.send = async (method, params, sessionId, options) => {
-      if (method === 'DOM.resolveNode' && firstResolve) {
+      if (method === 'DOM.describeNode' && firstResolve) {
         firstResolve = false;
-        fixture.calls.push('DOM.resolveNode:stale');
+        fixture.calls.push('DOM.describeNode:stale');
         throw new Error('Could not find object with given id');
       }
       return originalSend(method, params, sessionId, options);
@@ -232,8 +309,8 @@ describe('Page click dispatch boundary', () => {
     await fixture.page.click('#button');
 
     expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
-    expect(fixture.calls).toContain('DOM.resolveNode:stale');
-    expect(fixture.resolveNodeCalls).toBeGreaterThan(0);
+    expect(fixture.calls).toContain('DOM.describeNode:stale');
+    expect(fixture.describeNodeCalls).toBeGreaterThan(0);
   });
 });
 
@@ -355,7 +432,7 @@ describe('BatchExecutor dispatch-aware retries', () => {
     expect(result.steps[0]?.attempts).toBe(1);
   });
 
-  test('retries after a proven pre-dispatch failure and keeps the original baseline', async () => {
+  test('refreshes the baseline after a proven pre-dispatch failure', async () => {
     let clicks = 0;
     let textReads = 0;
     const page = createExecutorPage({
@@ -374,7 +451,7 @@ describe('BatchExecutor dispatch-aware retries', () => {
     const originalText = page.text;
     page.text = async () => {
       textReads += 1;
-      return originalText();
+      return clicks > 0 ? 'different baseline' : originalText();
     };
 
     const result = await new BatchExecutor(page as unknown as Page).execute([
@@ -383,6 +460,7 @@ describe('BatchExecutor dispatch-aware retries', () => {
         selector: '#action',
         retry: 1,
         retryDelay: 0,
+        observeTimeoutMs: 0,
         expectAny: [{ kind: 'textAppears', text: 'done' }, { kind: 'stateSignatureChanges' }],
       },
     ]);
@@ -390,9 +468,30 @@ describe('BatchExecutor dispatch-aware retries', () => {
     expect(clicks).toBe(2);
     expect(result.success).toBe(false);
     expect(result.steps[0]?.attempts).toBe(2);
-    // One initial baseline capture plus two condition reads on the final
-    // attempt. A recaptured baseline would add another pre-action text read.
-    expect(textReads).toBe(3);
+    // One capture per attempt, then one read per condition in the final sample.
+    expect(textReads).toBe(4);
+  });
+
+  test('a retry delay cannot launch another attempt beyond the action deadline', async () => {
+    const page = createExecutorPage({
+      click: async (currentPage) => {
+        Object.defineProperty(currentPage, 'getLastActionReceipt', {
+          value: () => receipt('not_dispatched'),
+        });
+        throw new Error('stale before dispatch');
+      },
+    });
+    const result = await new BatchExecutor(page as unknown as Page).execute([
+      { action: 'click', selector: '#action', timeout: 60, retry: 2, retryDelay: 650 },
+    ]);
+    expect(page.calls).toEqual(['click']);
+    expect(result.steps[0]).toMatchObject({
+      success: false,
+      attempts: 1,
+      dispatchState: 'not_dispatched',
+      retryDecisionReason: 'deadline_exceeded',
+    });
+    expect(result.steps[0]!.durationMs).toBeLessThan(250);
   });
 
   test('rescues a post-dispatch transport error through the postcondition', async () => {

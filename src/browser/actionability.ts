@@ -210,6 +210,27 @@ export const CHECK_STABLE = `function() {
   });
 }`;
 
+/** Browser-side relationship between a retained control and the actual hit node. */
+export const POINTER_RECEIVER_RELATION = `
+function bpPointerParent(node) {
+  return node.assignedSlot || node.parentElement || node.getRootNode().host || null;
+}
+
+function bpReceivesPointer(target, receiver, control, verifyLabel) {
+  if (!target.isConnected || !receiver?.isConnected || receiver.ownerDocument !== target.ownerDocument)
+    return false;
+  if (verifyLabel && target.control !== control) return false;
+  if (control && (!control.isConnected || control.matches(':disabled'))) return false;
+  for (let node = receiver; node; node = bpPointerParent(node)) {
+    if (node === target) return true;
+    if ((control || target.tagName === 'LABEL') && node !== control &&
+        node.matches?.('a[href],button,input,select,textarea,summary,[contenteditable],[role="link"],[role="button"],[tabindex]'))
+      return false;
+  }
+  return false;
+}
+`;
+
 /**
  * Hit target check (element not covered):
  * - document.elementsFromPoint(x, y) at computed click center
@@ -236,28 +257,14 @@ export const CHECK_HIT_TARGET = `function(x, y) {
     };
   }
 
-  function composedParent(element) {
-    if (!element) return null;
-    if (element.parentElement) return element.parentElement;
-    var root = element.getRootNode && element.getRootNode();
-    return root && root.host ? root.host : null;
-  }
-
-  function isComposedDescendant(ancestor, element) {
-    var current = element;
-    while (current) {
-      if (current === ancestor) return true;
-      current = composedParent(current);
-    }
-    return false;
-  }
+  ${POINTER_RECEIVER_RELATION}
 
   var pointerEvents = [];
   var pointerNode = this;
   while (pointerNode && pointerNode.nodeType === 1) {
     var pointerValue = getComputedStyle(pointerNode).pointerEvents;
     pointerEvents.push(pointerNode.tagName.toLowerCase() + ': ' + pointerValue);
-    pointerNode = composedParent(pointerNode);
+    pointerNode = bpPointerParent(pointerNode);
   }
   var targetPointerEvents = getComputedStyle(this).pointerEvents;
   var pointerDiagnosis = { target: targetPointerEvents, ancestorChain: pointerEvents };
@@ -294,18 +301,11 @@ export const CHECK_HIT_TARGET = `function(x, y) {
     break;
   }
 
-  // The actual hit may be the target itself or a descendant inside it. An
-  // ancestor hit is not accepted: it can be a covering/overlay element that
-  // merely contains the intended target.
-  for (var j = 0; j < topHits.length; j++) {
-    var hit = topHits[j];
-    if (hit === this || isComposedDescendant(this, hit)) {
-      return { actionable: true, hitElement: describe(hit), pointerEvents: pointerDiagnosis };
-    }
+  var top = topHits.length > 0 ? topHits[topHits.length - 1] : null;
+  if (bpReceivesPointer(this, top, null, false)) {
+    return { actionable: true, hitElement: describe(top), pointerEvents: pointerDiagnosis };
   }
 
-  // Report the covering element
-  var top = topHits.length > 0 ? topHits[topHits.length - 1] : null;
   if (top) {
     return {
       actionable: false,

@@ -214,9 +214,11 @@ interface StepResult {
   dispatchState?: 'not_dispatched' | 'dispatched' | 'uncertain';
   attempts?: number;
   retryDecisionReason?: string;
+  observation?: StepObservation;
 }
 
 type FailureReason =
+  | 'ambiguous_target' // Multiple matches or conflicting locators
   | 'missing'     // Element not found in DOM
   | 'hidden'      // Element exists but not visible
   | 'covered'     // Element blocked by another element
@@ -230,6 +232,8 @@ type FailureReason =
   | 'cdpError'    // Browser connection error
   | 'unknown';    // Unclassified error
 ```
+
+For typed callers, import `FailureReason` and `StepObservation` from `browser-pilot`. Handle `ambiguous_target` by narrowing the locator to the intended record. A pending request, a truncated sample or a missing history window limits what the evidence can establish.
 
 ## Error Handling
 
@@ -268,8 +272,8 @@ const result = await page.batch([
   { action: 'click', selector: '#main-action' },
 ]);
 
-// If cookie banner doesn't exist, step 0 returns success: false
-// but execution continues, and overall result can still be success: true
+// An absent banner is skipped before input. A rejected or uncertain
+// dangerous write stops the workflow even with optional: true.
 ```
 
 ## Timeouts
@@ -344,31 +348,30 @@ the `review` and `delta` read actions.
 
 ## Outcome Conditions
 
-Any action step can include conditions to verify the outcome, not just the mechanical interaction:
+Use the [order save example](../examples/save-order.json) with `bp exec -s orders --json -f save-order.json` or pass the same array to `page.batch`. Replace the origin, order ID and status labels with the application's contract. The click targets one record. Verification requires both a matching POST response and a fresh transition on that record.
 
 ```typescript
-const result = await page.batch([
-  { action: 'goto', url: 'https://example.com/login' },
-  { action: 'fill', selector: '#email', value: 'user@example.com' },
-  { action: 'fill', selector: '#password', value: 'secret' },
-  {
-    action: 'submit',
-    selector: 'form',
-    expectAny: [
-      { kind: 'urlMatches', pattern: '*/dashboard*' },
-      { kind: 'textAppears', text: 'Welcome back' },
-    ],
-    failIf: [
-      { kind: 'textAppears', text: 'Invalid credentials' },
-    ],
-    dangerous: true,
-  },
-]);
-
-// result.steps[3].outcomeStatus: 'success' | 'failed' | 'ambiguous' | 'unsafe_to_retry'
-// result.steps[3].matchedConditions: detailed evaluation results
-// result.steps[3].retrySafe: false (because dangerous: true)
+const row = "[data-order-id='42']";
+const urlPattern = 'https://app.example/orders/42/save';
+const result = await page.batch([{
+  action: 'click',
+  selector: '.save',
+  strictTarget: { within: row },
+  dangerous: true,
+  timeout: 10000,
+  retry: 0,
+  observeTimeoutMs: 2000,
+  expectAll: [
+    { kind: 'networkResponse', method: 'POST', urlPattern, status: 200 },
+    { kind: 'textChanges', selector: row + ' .status', from: 'Idle', to: 'Saved', mode: 'exact' },
+  ],
+  failIf: [{ kind: 'networkResponse', method: 'POST', urlPattern, status: 503 }],
+}]);
 ```
+
+Check `result.steps[0]` before continuing. A 503 is a rejection even if the UI briefly says Saved. If the server committed the change but the response was lost, the result may be `unsafe_to_retry`. Read order 42 again by its business key. Resume only after reconciling the write. An action ID identifies an attempt and cannot deduplicate a request at the server.
+
+Chrome can take several seconds to acknowledge native pointer movement in a background tab. Budget time for both input and observation. BP keeps the tab in the background and checks the receiver again before pressing. An expired deadline stops the press. For writes that must be unique on the server, use an application idempotency key.
 
 ### Condition Kinds
 
@@ -378,8 +381,8 @@ const result = await page.batch([
 | `elementVisible` | `selector: string \| string[]` | Element is visible |
 | `elementHidden` | `selector: string \| string[]` | Element is hidden/absent |
 | `textAppears` | `text: string`, optional `selector` | Text substring found |
-| `textChanges` | optional `to`, optional `selector` | Text content changed |
-| `networkResponse` | `urlPattern: string`, optional `status` | HTTP response seen |
+| `textChanges` | optional `from`, `to`, `selector` and `mode` | Text changed from the captured baseline |
+| `networkResponse` | `urlPattern: string`, optional `method` and `status` | Response to a request started in the action window. Only `*` is a wildcard |
 | `stateSignatureChanges` | optional `mode` | Page state fingerprint changed |
 | `selectedTab` | optional `selector`, `name`, `landmark` | Selected tab matches |
 | `fieldValue` | `selector`, `value` | Field has the expected value |
@@ -391,18 +394,20 @@ const result = await page.batch([
 | `urlChanged` | optional `from`, `mode` | URL changed from the prior state |
 | `fieldChanged` | `selector`, optional `from`, `to` | Field value changed |
 
-### Evaluation Order
+### Evaluation order and deadlines
 
-1. `failIf` conditions checked first: any match = `failed`
-2. `expectAll` conditions: all must match
-3. `expectAny` conditions: any match = `success`
+A matching `failIf` ends verification with `failed`. Every `expectAll` condition and at least one condition in a supplied `expectAny` group must pass. A missing or unreadable document can leave the result inconclusive. A stale Saved label cannot prove a fresh `textChanges` transition.
 
-### Dangerous Steps
+- `timeout` covers locating the target and dispatching input, including pre-dispatch retries.
+- `observeTimeoutMs` bounds verification after input. With conditions the default is 2,000 ms. Zero requests one immediate check. Without conditions the default is zero.
+- `pollInterval` defaults to 100 ms during verification. Reading the result again leaves `attempts` unchanged.
+- `observation` gives bounded diagnostic evidence. Inspect `matchedConditions`, `outcomeStatus`, `dispatchState`, `retryDecisionReason` and `retrySafe` together.
 
-Mark steps with `dangerous: true` when the action is irreversible (e.g., "Place Order", "Delete Account"). Dangerous steps:
-- Get `unsafe_to_retry` instead of `ambiguous` when conditions don't clearly pass or fail
-- Are never auto-retried, even with `retry` set
-- Have `retrySafe: false` in the result
+### Dangerous steps
+
+Use `dangerous: true` for consequential writes. It enables strict targeting and requires a positive expectation before input. A lone `failIf` cannot prove success. Choose fresh, record-specific evidence, especially if an endpoint can return HTTP 200 with an application error. For preparatory steps use [strict targeting](multi-selector.md#strict-targeting) and a durable record key.
+
+When a write may have reached the browser and the evidence is inconclusive, stop dependent actions and reconcile. Ordinary inconclusive checks report `ambiguous`. An ordinary action without conditions reports input success only.
 
 ## Widget Actions
 
@@ -442,11 +447,7 @@ const result = await page.batch([
 
 ## Retry
 
-Any step can include `retry` and `retryDelay` to handle flaky async content. Retries respect the
-dispatch boundary: pre-dispatch failures may retry the action, while dispatched or uncertain
-effects are observed and their conditions re-evaluated instead of blindly re-dispatching input.
-Use `effect: 'observe' | 'idempotent' | 'at_most_once'` and `dangerous: true` to make the policy
-explicit:
+Use `retry` and `retryDelay` for eligible failures before dispatch. If you previously used these options to wait for a server response, move that budget to `observeTimeoutMs`. A dispatched or uncertain write must never be replayed automatically. Use `effect: 'observe' | 'idempotent' | 'at_most_once'` to state the intended retry policy.
 
 ```typescript
 const result = await page.batch([

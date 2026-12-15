@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { evaluateOutcome } from '../../src/actions/conditions.ts';
+import { prepareObservation } from '../../src/actions/observation.ts';
 import type { Page } from '../../src/browser/page.ts';
 
 function createMockPage(options: { url?: string; text?: string; waitForResult?: boolean } = {}) {
@@ -19,6 +20,87 @@ function createMockPage(options: { url?: string; text?: string; waitForResult?: 
     },
   } as unknown as Page;
 }
+
+// ---------------------------------------------------------------------------
+// Observation window
+// ---------------------------------------------------------------------------
+
+describe('observation with a failure guard', () => {
+  it('keeps a confirmed transition when there is no time for another complete read', async () => {
+    let value = 'Idle';
+    let reads = 0;
+    const page = createMockPage();
+    page.text = async () => {
+      if (value === 'Saved') {
+        reads++;
+        await Bun.sleep(70);
+      }
+      return value;
+    };
+    const observation = prepareObservation(
+      page,
+      {
+        dangerous: true,
+        observeTimeoutMs: 140,
+        pollInterval: 40,
+        expectAll: [{ kind: 'textChanges', selector: '#order-42', from: 'Idle', to: 'Saved' }],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    await observation.observer.capture();
+    value = 'Saved';
+    const result = await observation.observe(Infinity, true);
+    expect(result.outcome?.outcomeStatus).toBe('success');
+    expect(result.observation.incomplete).toBe(false);
+    expect(reads).toBe(1);
+  });
+
+  it('keeps sampling fast rejection guards when another positive read cannot fit', async () => {
+    let checks = 0;
+    let reads = 0;
+    const page = createMockPage();
+    page.url = async () => (++checks === 1 ? 'https://example.com/' : 'https://example.com/error');
+    page.text = async () => {
+      reads++;
+      await Bun.sleep(100);
+      return 'Saved';
+    };
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 210,
+        pollInterval: 55,
+        expectAll: [{ kind: 'textAppears', text: 'Saved' }],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(result.outcome?.outcomeStatus).toBe('failed');
+    expect(checks).toBe(2);
+    expect(reads).toBe(1);
+  });
+
+  it('a later explicit rejection still wins over a successful sample', async () => {
+    let reads = 0;
+    const page = createMockPage({ text: 'Saved' });
+    page.url = async () => (++reads === 1 ? 'https://example.com/' : 'https://example.com/error');
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 500,
+        pollInterval: 5,
+        expectAll: [{ kind: 'textAppears', text: 'Saved' }],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(result.outcome?.outcomeStatus).toBe('failed');
+    expect(result.observation.samples).toBe(2);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // hasOutcomeConditions behavior (through evaluateOutcome)
@@ -170,14 +252,20 @@ describe('dangerous flag', () => {
     expect(result.retrySafe).toBe(false);
   });
 
-  it('success + dangerous returns retrySafe true', async () => {
+  it('a fresh scoped success is still unsafe to retry', async () => {
     const page = createMockPage({ text: 'Payment confirmed' });
+    const condition = {
+      kind: 'textAppears',
+      selector: '#payment-42',
+      text: 'Payment confirmed',
+    } as const;
     const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Payment confirmed' }],
+      expectAll: [condition],
+      beforeMatches: new Map([[condition, false]]),
       dangerous: true,
     });
     expect(result.outcomeStatus).toBe('success');
-    expect(result.retrySafe).toBe(true);
+    expect(result.retrySafe).toBe(false);
   });
 
   it('non-dangerous ambiguous returns retrySafe true', async () => {
@@ -206,7 +294,7 @@ describe('dangerous flag', () => {
 // ---------------------------------------------------------------------------
 
 describe('edge cases', () => {
-  it('all conditions as empty arrays returns success', async () => {
+  it('empty condition arrays do not establish a dangerous outcome', async () => {
     const page = createMockPage();
     const result = await evaluateOutcome(page, {
       failIf: [],
@@ -214,8 +302,8 @@ describe('edge cases', () => {
       expectAny: [],
       dangerous: true,
     });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.retrySafe).toBe(true);
+    expect(result.outcomeStatus).toBe('unsafe_to_retry');
+    expect(result.retrySafe).toBe(false);
   });
 
   it('single condition in failIf', async () => {

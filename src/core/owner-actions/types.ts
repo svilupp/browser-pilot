@@ -89,6 +89,8 @@ export interface OwnerActionContext {
   grant: OwnerGrant;
   send(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown>;
   assertCurrent?(): void;
+  /** Clear a possibly held press on the attached session, even if the action budget expired. */
+  cancelPointerPress?(sessionId: string): Promise<void>;
 }
 export interface OwnerActionPolicy {
   id: string;

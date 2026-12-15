@@ -178,6 +178,22 @@ describe('bp actions Command', () => {
     expect(result.stdout).toContain('array');
   });
 
+  test('exec and actions explain verification separately from retry', async () => {
+    for (const args of [['exec', '--help'], ['actions']]) {
+      const result = await runCLI(args);
+      expect(result.exitCode).toBe(0);
+      for (const field of [
+        'strictTarget',
+        'dangerous',
+        'expectAll',
+        'observeTimeoutMs',
+        'retrySafe',
+      ]) {
+        expect(result.stdout).toContain(field);
+      }
+    }
+  });
+
   test('bp actions includes common options', async () => {
     const result = await runCLI(['actions']);
 

@@ -138,15 +138,14 @@ export async function createLocalSession(
         },
         metadata: { ...browser.metadata, ...metadata, ...options.metadata },
       };
-      await createSession(session);
-      return { browser, page, session, isNewSession: true };
+      return { browser, page, session: await createSession(session), isNewSession: true };
     } catch (error) {
       await browser.disconnect().catch(() => {});
       throw error;
     }
   }
 
-  const provisional: SessionData = {
+  const provisional = await createSession({
     id: sessionId,
     provider: options.cloudflareRequest ? 'cloudflare' : 'generic',
     cloudflareRequest: options.cloudflareRequest,
@@ -159,8 +158,7 @@ export async function createLocalSession(
     currentUrl: 'about:blank',
     transport: { mode: 'daemon', daemonId },
     metadata,
-  };
-  await createSession(provisional);
+  });
 
   let daemonSpawned = false;
   let spawnedDaemonPid: number | undefined;
@@ -175,7 +173,7 @@ export async function createLocalSession(
           ...provisional,
           daemon: daemonInfoFromDescriptor(existingDaemon),
         };
-        await saveSession(daemonSession);
+        await saveSession(daemonSession, provisional);
       } else {
         const idleTimeoutMs = options.daemonIdleMins
           ? options.daemonIdleMins * 60 * 1000
@@ -267,8 +265,8 @@ export async function createLocalSession(
         ...options.metadata,
       },
     };
-    await saveSession(finalSession);
-    return { browser, page, session: finalSession, isNewSession: true };
+    const saved = await saveSession(finalSession, attached.session);
+    return { browser, page, session: saved, isNewSession: true };
   } catch (error) {
     await browser?.disconnect().catch(() => {});
     if (daemonSpawned) {

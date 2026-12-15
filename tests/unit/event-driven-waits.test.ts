@@ -97,6 +97,7 @@ describe('waitForElement edge cases', () => {
     const timeout = 400;
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#missing', {
+      fastFail: true,
       timeout,
       pollInterval: 50,
     });
@@ -112,6 +113,7 @@ describe('waitForElement edge cases', () => {
 
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#missing', {
+      fastFail: true,
       state: 'attached',
       timeout: 5000,
       pollInterval: 100,
@@ -129,6 +131,7 @@ describe('waitForElement edge cases', () => {
     const cdp = createMockCDP(false, true, { elementFoundOnSecondCheck: true });
 
     const result = await waitForElement(cdp as never, '#appears', {
+      fastFail: true,
       timeout: 5000,
       pollInterval: 100,
     });
@@ -178,6 +181,7 @@ describe('waitForAnyElement edge cases', () => {
 
     const start = Date.now();
     const result = await waitForAnyElement(cdp as never, ['#a', '#b', '#c'], {
+      fastFail: true,
       state: 'attached',
       timeout: 5000,
       pollInterval: 100,
@@ -212,6 +216,7 @@ describe('waitForAnyElement edge cases', () => {
     const timeout = 500;
     const start = Date.now();
     const result = await waitForAnyElement(cdp as never, ['#a', '#b'], {
+      fastFail: true,
       state: 'detached',
       timeout,
       pollInterval: 50,
@@ -229,6 +234,7 @@ describe('waitForAnyElement edge cases', () => {
     const timeout = 200;
     const start = Date.now();
     const result = await waitForAnyElement(cdp as never, ['#a', '#b'], {
+      fastFail: true,
       timeout,
       pollInterval: 50,
     });
@@ -411,11 +417,14 @@ describe('navigation metadata races', () => {
     await Promise.resolve();
   }
 
-  test('goto replays a main-frame lifecycle load seen before metadata is ready', async () => {
+  test('replays a main-frame commit and load seen before metadata is ready', async () => {
     const cdp = createDelayedNavigationCDP();
     const navigation = waitForNavigation(cdp as never, { timeout: 200, waitUntil: 'load' });
     await flushMetadataRequest();
 
+    cdp.emit('Page.frameNavigated', {
+      frame: { id: 'main', url: 'https://example.test/next', loaderId: 'new-loader' },
+    });
     cdp.emit('Page.lifecycleEvent', {
       frameId: 'main',
       loaderId: 'new-loader',
@@ -474,7 +483,7 @@ describe('navigation metadata races', () => {
     await expect(navigation).resolves.toMatchObject({ success: true, milestone: 'load' });
   });
 
-  test('link-click Page.loadEventFired is replayed after delayed metadata', async () => {
+  test('a load event without a loader cannot satisfy a document load', async () => {
     const cdp = createDelayedNavigationCDP();
     const navigation = waitForNavigation(cdp as never, { timeout: 200, waitUntil: 'load' });
     await flushMetadataRequest();
@@ -485,6 +494,14 @@ describe('navigation metadata races', () => {
     cdp.emit('Page.loadEventFired', {});
     cdp.releaseMetadata();
 
+    let settled = false;
+    void navigation.then(() => {
+      settled = true;
+    });
+    await flushMetadataRequest();
+    expect(settled).toBe(false);
+
+    cdp.emit('Page.lifecycleEvent', { frameId: 'main', loaderId: 'new-loader', name: 'load' });
     await expect(navigation).resolves.toMatchObject({ success: true, milestone: 'load' });
   });
 

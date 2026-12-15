@@ -163,6 +163,7 @@ interface PendingRequest {
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
   method: string;
+  sessionId?: string;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -341,6 +342,27 @@ function buildCDPClient(
   const targetAttachedHandlers = new Set<TargetAttachedHandler>();
   // Live registry of attached flat session ids (auto-attach + explicit attach).
   const liveSessions = new Set<string>();
+  const sessionTargets = new Map<string, string>();
+
+  const rejectPending = (error: Error, matches: (request: PendingRequest) => boolean) => {
+    for (const [id, request] of pending) {
+      if (!matches(request)) continue;
+      pending.delete(id);
+      clearTimeout(request.timer);
+      request.cleanup?.();
+      request.reject(error);
+    }
+  };
+
+  const endSession = (sessionId: string | undefined, reason: 'detached' | 'crashed') => {
+    if (sessionId !== undefined) {
+      liveSessions.delete(sessionId);
+      sessionTargets.delete(sessionId);
+      sessionEventHandlers.delete(sessionId);
+    }
+    const error = new Error(`CDP session ${reason}; outcome unknown`);
+    rejectPending(error, (request) => request.sessionId === sessionId);
+  };
 
   // Handle incoming messages
   transport.onMessage((raw: string) => {
@@ -436,6 +458,12 @@ function buildCDPClient(
       const params = event.params ?? {};
       // The session the event belongs to (undefined = browser-level / default).
       const eventSessionId = event.sessionId;
+      // A session can receive its own final Inspector event before its scoped
+      // subscribers are discarded.
+      const sessionHandlers =
+        eventSessionId === undefined
+          ? undefined
+          : sessionEventHandlers.get(eventSessionId)?.get(event.method);
 
       // Internal target lifecycle: keep the live-session registry accurate and
       // notify onTargetAttached subscribers. Handled independently of routing so
@@ -445,6 +473,8 @@ function buildCDPClient(
         const attachedSessionId = params['sessionId'];
         if (typeof attachedSessionId === 'string') {
           liveSessions.add(attachedSessionId);
+          const targetId = (params['targetInfo'] as TargetInfo | undefined)?.targetId;
+          if (typeof targetId === 'string') sessionTargets.set(attachedSessionId, targetId);
           if (targetAttachedHandlers.size > 0) {
             const info: TargetAttachedInfo = {
               sessionId: attachedSessionId,
@@ -464,7 +494,15 @@ function buildCDPClient(
       } else if (event.method === 'Target.detachedFromTarget') {
         const detachedSessionId = params['sessionId'];
         if (typeof detachedSessionId === 'string') {
-          liveSessions.delete(detachedSessionId);
+          endSession(detachedSessionId, 'detached');
+        }
+      } else if (event.method === 'Inspector.detached') {
+        endSession(eventSessionId, 'detached');
+      } else if (event.method === 'Inspector.targetCrashed') {
+        endSession(eventSessionId, 'crashed');
+      } else if (event.method === 'Target.targetCrashed') {
+        for (const [sessionId, targetId] of sessionTargets) {
+          if (params['targetId'] === targetId) endSession(sessionId, 'crashed');
         }
       }
 
@@ -480,21 +518,18 @@ function buildCDPClient(
 
       // Session-scoped subscribers (onSessionEvent): only when the event carries
       // a sessionId that someone is listening on.
-      if (eventSessionId !== undefined) {
-        const sessionHandlers = sessionEventHandlers.get(eventSessionId)?.get(event.method);
-        if (sessionHandlers) {
-          for (const handler of sessionHandlers) {
-            try {
-              handler(params);
-            } catch (e) {
-              if (debug)
-                reportDiagnostic(
-                  'error',
-                  'cdp',
-                  `[CDP] Error in session handler for ${eventSessionId}/${event.method}:`,
-                  e
-                );
-            }
+      if (sessionHandlers) {
+        for (const handler of sessionHandlers) {
+          try {
+            handler(params);
+          } catch (e) {
+            if (debug)
+              reportDiagnostic(
+                'error',
+                'cdp',
+                `[CDP] Error in session handler for ${eventSessionId}/${event.method}:`,
+                e
+              );
           }
         }
       }
@@ -523,23 +558,13 @@ function buildCDPClient(
     connected = false;
 
     // Reject all pending requests
-    for (const [id, request] of pending) {
-      clearTimeout(request.timer);
-      request.cleanup?.();
-      request.reject(new Error('WebSocket connection closed'));
-      pending.delete(id);
-    }
+    rejectPending(new Error('WebSocket connection closed'), () => true);
   });
 
   transport.onError((error: Error) => {
     if (debug) reportDiagnostic('error', 'cdp', '[CDP] Transport error:', error);
     connected = false;
-    for (const [id, request] of pending) {
-      clearTimeout(request.timer);
-      request.cleanup?.();
-      request.reject(error);
-      pending.delete(id);
-    }
+    rejectPending(error, () => true);
     void transport.close().catch(() => {});
   });
 
@@ -608,6 +633,7 @@ function buildCDPClient(
           resolve: resolve as (result: unknown) => void,
           reject,
           method,
+          sessionId: effectiveSessionId,
           timer,
           cleanup,
         });
@@ -700,6 +726,7 @@ function buildCDPClient(
       // Register deterministically; a Target.attachedToTarget event may also
       // arrive, but adding to a Set is idempotent.
       liveSessions.add(result.sessionId);
+      sessionTargets.set(result.sessionId, targetId);
       return result.sessionId;
     },
 

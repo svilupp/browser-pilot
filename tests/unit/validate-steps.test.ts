@@ -2,6 +2,78 @@ import { describe, expect, test } from 'bun:test';
 import { validateSteps } from '../../src/actions/validate.ts';
 
 describe('validateSteps', () => {
+  test('accepts strict target values only on supported actions', () => {
+    for (const strictTarget of [true, { within: '#order-42' }]) {
+      expect(validateSteps([{ action: 'click', selector: '.save', strictTarget }]).valid).toBe(
+        true
+      );
+    }
+    for (const strictTarget of [
+      false,
+      null,
+      {},
+      { within: ' ' },
+      { within: 'role:main' },
+      { within: 'li:nth-child(2)' },
+      { within: '#order', fallback: true },
+    ]) {
+      expect(
+        validateSteps([{ action: 'click', selector: '.save', strictTarget }]).errors[0]?.field
+      ).toBe('strictTarget');
+    }
+    expect(validateSteps([{ action: 'text', strictTarget: true }]).errors[0]?.field).toBe(
+      'strictTarget'
+    );
+    expect(
+      validateSteps([
+        {
+          action: 'press',
+          key: 'Enter',
+          dangerous: true,
+          expectAny: [{ kind: 'textAppears', text: 'Done' }],
+        },
+      ]).errors[0]?.field
+    ).toBe('strictTarget');
+  });
+
+  test('accepts zero observation and polling budgets with a valid HTTP method', () => {
+    const result = validateSteps([
+      {
+        action: 'click',
+        selector: '#save',
+        dangerous: true,
+        observeTimeoutMs: 0,
+        pollInterval: 0,
+        expectAll: [
+          {
+            kind: 'networkResponse',
+            method: 'POST',
+            urlPattern: 'http://example.test/save?id=42',
+            status: 200,
+          },
+        ],
+      },
+    ]);
+    expect(result.valid).toBe(true);
+  });
+
+  test('rejects a missing positive expectation and invalid observation options', () => {
+    const result = validateSteps([
+      {
+        action: 'click',
+        selector: '#save',
+        dangerous: true,
+        observeTimeoutMs: -1,
+        pollInterval: Infinity,
+        failIf: [{ kind: 'networkResponse', method: ' POST ', urlPattern: '', status: 503.5 }],
+      },
+    ]);
+    expect(result.valid).toBe(false);
+    expect(result.errors.map(({ field }) => field)).toEqual(
+      expect.arrayContaining(['expectAny', 'observeTimeoutMs', 'pollInterval', 'failIf'])
+    );
+  });
+
   describe('action name resolution', () => {
     test('valid action passes', () => {
       const result = validateSteps([{ action: 'click', selector: '#btn' }]);

@@ -17,6 +17,10 @@ export type ActionEffect = 'observe' | 'idempotent' | 'at_most_once';
 // @public (undocumented)
 export interface ActionOptions {
     optional?: boolean;
+    signal?: AbortSignal;
+    strictTarget?: true | {
+        within: string;
+    };
     timeout?: number;
     waitUntil?: NavigationMilestone;
 }
@@ -107,6 +111,8 @@ export interface AssertionBeforeState {
     // (undocumented)
     targetIds: string[];
     // (undocumented)
+    targetsIncomplete?: boolean;
+    // (undocumented)
     texts: Record<string, string>;
     // (undocumented)
     url: string;
@@ -188,8 +194,10 @@ export class BatchExecutor {
 
 // @public (undocumented)
 export interface BatchOptions {
+    deadline?: number;
     onFail?: 'stop' | 'continue';
     record?: RecordOptions;
+    signal?: AbortSignal;
     timeout?: number;
 }
 
@@ -409,8 +417,10 @@ export interface CapabilityReport extends CapabilityEvidence {
 // @public
 export type CapabilityState = 'verified' | 'unsupported' | 'unknown' | 'degraded';
 
+// Warning: (ae-forgotten-export) The symbol "ReadBudget" needs to be exported by the entry point index.d.ts
+//
 // @public
-export function captureBeforeState(page: Page, conditions: Condition[]): Promise<AssertionBeforeState>;
+export function captureBeforeState(page: Page, conditions: Condition[], budget?: ReadBudget): Promise<AssertionBeforeState>;
 
 // Warning: (ae-forgotten-export) The symbol "CookieStatePage" needs to be exported by the entry point index.d.ts
 //
@@ -435,7 +445,7 @@ export interface CaptureResult {
 }
 
 // @public
-export function captureStateSignature(page: Page): Promise<string>;
+export function captureStateSignature(page: Page, budget?: ReadBudget): Promise<string>;
 
 // @public
 export function captureStructureSignature(snapshot: PageSnapshot, opts?: StructureSignatureOptions): string;
@@ -641,6 +651,7 @@ export type Condition = {
     kind: 'networkResponse';
     urlPattern: string;
     status?: number;
+    method?: string;
 } | {
     kind: 'stateSignatureChanges';
     mode?: 'text' | 'structure';
@@ -691,30 +702,22 @@ export type Condition = {
     landmark?: string;
 };
 
+// Warning: (ae-forgotten-export) The symbol "ConditionContext" needs to be exported by the entry point index.d.ts
+//
 // @public
-export function conditionAll(conditions: Condition[], page: Page, context?: {
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
-}): Promise<CombinatorResult>;
+export function conditionAll(conditions: Condition[], page: Page, context?: ConditionContext): Promise<CombinatorResult>;
 
 // @public
-export function conditionAny(conditions: Condition[], page: Page, context?: {
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
-}): Promise<CombinatorResult>;
+export function conditionAny(conditions: Condition[], page: Page, context?: ConditionContext): Promise<CombinatorResult>;
 
 // @public
-export function conditionNot(condition: Condition, page: Page, context?: {
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
-}): Promise<CombinatorResult>;
+export function conditionNot(condition: Condition, page: Page, context?: ConditionContext): Promise<CombinatorResult>;
 
 // @public
-export function conditionRace(conditions: Condition[], page: Page, options?: {
+export function conditionRace(conditions: Condition[], page: Page, options?: ConditionContext & {
     timeout?: number;
     pollInterval?: number;
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
+    signal?: AbortSignal;
 }): Promise<CombinatorResult>;
 
 // @public
@@ -1053,6 +1056,20 @@ export interface Download {
     path?: string;
 }
 
+// @public
+export interface DownloadAdapter {
+    // (undocumented)
+    capture(request: DownloadRequest, ctx: OperationContext): Promise<Download>;
+}
+
+// @public (undocumented)
+export interface DownloadRequest {
+    cdp: CDPClient;
+    // (undocumented)
+    targetId: string;
+    trigger(): Promise<void>;
+}
+
 // @public (undocumented)
 export interface ElementInfo {
     backendNodeId: number;
@@ -1155,24 +1172,12 @@ export function enableTracing(options?: Partial<Omit<TracerOptions, 'enabled'>>)
 export type ErrorHandler = (error: PageError) => void;
 
 // @public
-export function evaluateCondition(condition: Condition, page: Page, context?: {
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
-    beforeStructureSignature?: string;
-    beforeState?: AssertionBeforeState;
-}): Promise<MatchedCondition>;
+export function evaluateCondition(condition: Condition, page: Page, context?: ConditionContext): Promise<MatchedCondition>;
 
+// Warning: (ae-forgotten-export) The symbol "OutcomeConditions" needs to be exported by the entry point index.d.ts
+//
 // @public
-export function evaluateOutcome(page: Page, options: {
-    expectAny?: Condition[];
-    expectAll?: Condition[];
-    failIf?: Condition[];
-    dangerous?: boolean;
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
-    beforeStructureSignature?: string;
-    beforeState?: AssertionBeforeState;
-}): Promise<{
+export function evaluateOutcome(page: Page, options: OutcomeConditions & ConditionContext): Promise<{
     outcomeStatus: OutcomeStatus;
     matchedConditions: MatchedCondition[];
     retrySafe: boolean;
@@ -1203,6 +1208,9 @@ export function extractReview(url: string, title: string, snapshot: PageSnapshot
 export interface FailRequestOptions {
     reason: 'Failed' | 'Aborted' | 'TimedOut' | 'AccessDenied' | 'ConnectionClosed' | 'ConnectionReset' | 'ConnectionRefused' | 'ConnectionAborted' | 'ConnectionFailed' | 'NameNotResolved' | 'InternetDisconnected' | 'AddressUnreachable' | 'BlockedByClient' | 'BlockedByResponse';
 }
+
+// @public (undocumented)
+export type FailureReason = 'ambiguous_target' | 'missing' | 'hidden' | 'covered' | 'disabled' | 'readonly' | 'detached' | 'replaced' | 'notEditable' | 'timeout' | 'navigation' | 'cdpError' | 'unknown';
 
 // @public (undocumented)
 export interface FileInput {
@@ -1418,6 +1426,7 @@ export interface MatchedCondition {
     condition: Condition;
     // (undocumented)
     detail?: string;
+    incomplete?: boolean;
     // (undocumented)
     matched: boolean;
 }
@@ -1447,6 +1456,16 @@ export class NavigationError extends Error {
 export type NavigationMilestone = 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
 
 // @public (undocumented)
+export interface NetworkIdleDiagnostics {
+    // (undocumented)
+    incomplete: boolean;
+    // (undocumented)
+    networkHistoryUnavailable: boolean;
+    // (undocumented)
+    pendingRequests: number;
+}
+
+// @public (undocumented)
 export interface NetworkIdleOptions extends ActionOptions {
     idleTime?: number;
 }
@@ -1454,14 +1473,30 @@ export interface NetworkIdleOptions extends ActionOptions {
 // @public
 export class NetworkResponseTracker {
     // (undocumented)
+    get activity(): {
+        pendingRequests: number;
+        lastActivity: number;
+        incomplete: boolean;
+    };
+    // (undocumented)
+    close(window: NetworkWindow): void;
+    // (undocumented)
+    detach(sessionId: string): void;
+    // (undocumented)
     getResponses(): Array<{
         url: string;
         status: number;
+        method?: string;
     }>;
+    // Warning: (ae-forgotten-export) The symbol "NetworkFrame" needs to be exported by the entry point index.d.ts
+    // Warning: (ae-forgotten-export) The symbol "NetworkWindow" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    open(frame?: NetworkFrame): NetworkWindow;
     // (undocumented)
     reset(): void;
     // (undocumented)
-    start(cdp: CDPClient): void;
+    start(cdp: CDPClient, ownsChildSession?: (sessionId: string) => boolean, frameForContext?: (sessionId: string | undefined, contextId: number) => string | undefined): void;
     // (undocumented)
     stop(cdp: CDPClient): void;
 }
@@ -1483,6 +1518,26 @@ export interface NormalizedProviderSelector {
 
 // @public
 export function normalizeProviderSelector(selector: string): NormalizedProviderSelector;
+
+// @public (undocumented)
+export interface ObservationFailure {
+    // (undocumented)
+    kind: 'network' | 'http';
+    // (undocumented)
+    method?: string;
+    // (undocumented)
+    origin?: string;
+    // (undocumented)
+    status?: number;
+}
+
+// @public (undocumented)
+export interface ObservationPageError {
+    // (undocumented)
+    kind: 'exception';
+    // (undocumented)
+    origin?: string;
+}
 
 // @public
 export interface OperationContext {
@@ -1551,6 +1606,7 @@ export interface OwnerActionCapabilities {
 export interface OwnerActionContext {
     // (undocumented)
     assertCurrent?(): void;
+    cancelPointerPress?(sessionId: string): Promise<void>;
     // (undocumented)
     grant: OwnerGrant;
     // (undocumented)
@@ -1750,6 +1806,11 @@ export class Page {
         result: T;
         errors: PageError[];
     }>;
+    // Warning: (ae-forgotten-export) The symbol "SnapshotRefState" needs to be exported by the entry point index.d.ts
+    // Warning: (ae-forgotten-export) The symbol "SnapshotRefStore" needs to be exported by the entry point index.d.ts
+    //
+    // @internal
+    configureSnapshotRefs(state: SnapshotRefState, store: SnapshotRefStore): void;
     cookies(urls?: string[]): Promise<Cookie[]>;
     deleteCookie(options: DeleteCookieOptions): Promise<void>;
     deleteCookies(cookies: DeleteCookieOptions[]): Promise<void>;
@@ -1799,6 +1860,7 @@ export class Page {
     // (undocumented)
     getLastStaleRecovery(): StaleRecoveryDiagnostics | undefined;
     getLocalStorage(key: string): Promise<string | null>;
+    getNetworkIdleDiagnostics(): NetworkIdleDiagnostics | undefined;
     getReadinessDiagnostics(): ReadinessDiagnostics | undefined;
     getSessionStorage(key: string): Promise<string | null>;
     // (undocumented)
@@ -1821,9 +1883,8 @@ export class Page {
     onConsole(handler: ConsoleHandler): Promise<() => void>;
     onDialog(handler: DialogHandler | null): Promise<void>;
     onError(handler: ErrorHandler): Promise<() => void>;
-    press(key: string, options?: {
+    press(key: string, options?: ActionOptions & {
         modifiers?: Array<'Control' | 'Shift' | 'Alt' | 'Meta'>;
-        timeout?: number;
     }): Promise<void>;
     reload(options?: ActionOptions): Promise<void>;
     removeLocalStorage(key: string): Promise<void>;
@@ -1841,6 +1902,8 @@ export class Page {
         minConfidence?: number;
         testIdAttributes?: string[];
     }): Promise<RankedCandidate[]>;
+    // @internal
+    resolveRefSelector(selector: string, requireProof?: boolean): Promise<ElementInfo | null>;
     review(): Promise<ReviewResult>;
     route(urlPattern: string, options: RouteOptions): Promise<() => void>;
     screenshot(options?: {
@@ -1867,9 +1930,7 @@ export class Page {
     setupAudio(): Promise<void>;
     setUserAgent(options: string | UserAgentOptions): Promise<void>;
     setViewport(options: ViewportOptions): Promise<void>;
-    shortcut(combo: string, options?: {
-        timeout?: number;
-    }): Promise<void>;
+    shortcut(combo: string, options?: ActionOptions): Promise<void>;
     snapshot(options?: SnapshotOptions): Promise<PageSnapshot>;
     submit(selector: string | string[], options?: SubmitOptions): Promise<boolean>;
     switchToFrame(selector: string | string[], options?: ActionOptions): Promise<boolean>;
@@ -1881,7 +1942,7 @@ export class Page {
     uncheck(selector: string | string[], options?: ActionOptions): Promise<boolean>;
     url(): Promise<string>;
     waitFor(selector: string | string[], options?: WaitForOptions): Promise<boolean>;
-    waitForDownload(trigger: () => Promise<void>, options?: ActionOptions): Promise<Download>;
+    waitForDownload(trigger: () => Promise<void>, options?: WaitForDownloadOptions): Promise<Download>;
     waitForNavigation(options?: ActionOptions & {
         expectedUrl?: string;
     }): Promise<boolean>;
@@ -1916,6 +1977,8 @@ export interface PageOptions {
 export interface PageSnapshot {
     accessibilityTree: SnapshotNode[];
     interactiveElements: InteractiveElement[];
+    refRevision?: number;
+    removedRefs?: string[];
     text: string;
     timestamp: string;
     title: string;
@@ -2590,7 +2653,7 @@ export type ResourceType = 'Document' | 'Stylesheet' | 'Image' | 'Media' | 'Font
 // @public
 export function restoreCookieState(page: CookieStatePage, state: CookieState): Promise<CookieRestoreResult>;
 
-// @public
+// @public (undocumented)
 export interface RetryDecision {
     // Warning: (ae-forgotten-export) The symbol "RetryDecisionReason" needs to be exported by the entry point index.d.ts
     //
@@ -2815,12 +2878,18 @@ export function shouldRetry(options: ShouldRetryOptions): RetryDecision;
 export interface ShouldRetryOptions {
     attempt: number;
     // (undocumented)
+    cancelled?: boolean;
+    // (undocumented)
     dangerous: boolean;
+    // (undocumented)
+    deadlineExceeded?: boolean;
     // (undocumented)
     dispatchState?: DispatchState;
     // (undocumented)
     effect: ActionEffect;
     maxAttempts: number;
+    // (undocumented)
+    outcomeStatus?: OutcomeStatus;
     // (undocumented)
     retrySafe?: boolean;
 }
@@ -2832,7 +2901,7 @@ export interface SnapshotNode {
     disabled?: boolean;
     name?: string;
     properties?: Record<string, unknown>;
-    ref: string;
+    ref?: string;
     role: string;
     value?: string;
 }
@@ -2935,6 +3004,7 @@ export interface Step {
     method?: 'enter' | 'click' | 'enter+click';
     modifiers?: Array<'Control' | 'Shift' | 'Alt' | 'Meta'>;
     name?: string;
+    observeTimeoutMs?: number;
     option?: string | string[];
     optional?: boolean;
     payload?: string | Record<string, unknown>;
@@ -2951,6 +3021,7 @@ export interface Step {
     // (undocumented)
     stableForMs?: number;
     state?: string;
+    strictTarget?: ActionOptions['strictTarget'];
     targetCount?: number;
     targetId?: string;
     textMode?: TextMatchMode;
@@ -2970,6 +3041,33 @@ export interface Step {
     x?: number;
     // (undocumented)
     y?: number;
+}
+
+// @public (undocumented)
+export interface StepObservation {
+    delta?: {
+        changes: Array<DeltaChange['kind']>;
+    };
+    // (undocumented)
+    elapsedMs: number;
+    // (undocumented)
+    failedRequests: number;
+    // (undocumented)
+    failures: ObservationFailure[];
+    // (undocumented)
+    incomplete: boolean;
+    // (undocumented)
+    networkHistoryUnavailable: boolean;
+    // (undocumented)
+    overflow: boolean;
+    // (undocumented)
+    pageErrorCount: number;
+    // (undocumented)
+    pageErrors: ObservationPageError[];
+    // (undocumented)
+    pendingRequests: number;
+    // (undocumented)
+    samples: number;
 }
 
 // @public (undocumented)
@@ -3003,11 +3101,11 @@ export interface StepResult {
         selector: string;
         reason: string;
     }>;
-    // Warning: (ae-forgotten-export) The symbol "FailureReason" needs to be exported by the entry point index.d.ts
     failureReason?: FailureReason;
     hints?: FailureHint[];
     index: number;
     matchedConditions?: MatchedCondition[];
+    observation?: StepObservation;
     outcomeStatus?: OutcomeStatus;
     receipt?: ActionReceipt;
     result?: unknown;
@@ -3038,11 +3136,18 @@ export function submitAndVerify(page: Page, options: SubmitAndVerifyOptions): Pr
 // @public (undocumented)
 export interface SubmitAndVerifyOptions {
     dangerous?: boolean;
+    deadline?: number;
     expectAll?: Condition[];
     expectAny?: Condition[];
     failIf?: Condition[];
     method?: 'enter' | 'click' | 'enter+click';
+    observeTimeoutMs?: number;
+    // (undocumented)
+    pollInterval?: number;
     selector: string | string[];
+    // (undocumented)
+    signal?: AbortSignal;
+    strictTarget?: SubmitOptions['strictTarget'];
     timeout?: number;
     waitForNavigation?: boolean | 'auto';
 }
@@ -3052,7 +3157,11 @@ export interface SubmitAndVerifyResult {
     durationMs: number;
     error?: string;
     matchedConditions: MatchedCondition[];
+    // (undocumented)
+    observation?: StepObservation;
     outcomeStatus: OutcomeStatus;
+    // (undocumented)
+    receipt?: ActionReceipt;
     retrySafe: boolean;
     submitted: boolean;
 }
@@ -3264,7 +3373,7 @@ export interface UploadResult {
     visibleInUI?: boolean;
 }
 
-// @public
+// @public (undocumented)
 export type UrlMatchMode = 'exact' | 'origin_path' | 'glob' | 'contains';
 
 // @public (undocumented)
@@ -3311,7 +3420,7 @@ export function validateRecordingManifest(manifest: RecordingManifest, artifactD
 // @public (undocumented)
 export function validateSteps(steps: unknown[]): ValidationResult;
 
-// @public
+// @public (undocumented)
 export interface ValidationError {
     // (undocumented)
     field: string;
@@ -3350,19 +3459,33 @@ export function waitForAnyElement(cdp: CDPClient, selectors: string[], options?:
     waitedMs: number;
 }>;
 
+// @public (undocumented)
+export interface WaitForDownloadOptions extends ActionOptions {
+    adapter?: DownloadAdapter;
+    ctx?: OperationContext;
+}
+
 // @public
 export function waitForElement(cdp: CDPClient, selector: string, options?: WaitOptions): Promise<WaitResult>;
 
 // Warning: (ae-forgotten-export) The symbol "NavigationOptions" needs to be exported by the entry point index.d.ts
+// Warning: (ae-forgotten-export) The symbol "NavigationTrigger" needs to be exported by the entry point index.d.ts
 //
 // @public
-export function waitForNavigation(cdp: CDPClient, options?: NavigationOptions): Promise<WaitResult>;
+export function waitForNavigation(cdp: CDPClient, options?: NavigationOptions & {
+    targetId?: string;
+    onCancel?: (timeout: number) => void;
+}, trigger?: NavigationTrigger): Promise<WaitResult>;
 
 // @public
 export function waitForNetworkIdle(cdp: CDPClient, options?: {
     timeout?: number;
     idleTime?: number;
-}): Promise<WaitResult>;
+    deadline?: number;
+    signal?: AbortSignal;
+}): Promise<WaitResult & {
+    networkIdle: NetworkIdleDiagnostics;
+}>;
 
 // @public (undocumented)
 export interface WaitForOptions extends ActionOptions {
@@ -3373,6 +3496,7 @@ export interface WaitForOptions extends ActionOptions {
 // @public
 export function waitForReady(cdp: CDPClient, options?: WaitForReadyOptions & {
     refMap?: Record<string, number>;
+    deadline?: number;
 }): Promise<WaitResult>;
 
 // @public (undocumented)
@@ -3391,7 +3515,11 @@ export interface WaitForReadyOptions extends ActionOptions {
 // @public (undocumented)
 export interface WaitOptions {
     contextId?: number;
+    deadline?: number;
+    fastFail?: boolean;
     pollInterval?: number;
+    // (undocumented)
+    signal?: AbortSignal;
     state?: WaitState;
     timeout?: number;
 }
@@ -3495,10 +3623,16 @@ export interface WorkflowStepSummary {
     error?: string;
     // (undocumented)
     executionId?: string;
+    // (undocumented)
+    failureReason?: StepResult['failureReason'];
+    // (undocumented)
+    observation?: StepResult['observation'];
     outcomeEvidence?: string[];
     outcomeStatus?: string;
     // (undocumented)
     receipt?: StepResult['receipt'];
+    // (undocumented)
+    retryDecisionReason?: StepResult['retryDecisionReason'];
     retrySafe?: boolean;
     step: number;
     success: boolean;
@@ -3523,12 +3657,12 @@ export interface WorkflowSummary {
 
 // Warnings were encountered during analysis:
 //
-// dist/index.d.ts:383:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
-// dist/page-DnVO1fdi.d.ts:1433:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
-// dist/page-DnVO1fdi.d.ts:1434:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
-// dist/page-DnVO1fdi.d.ts:1435:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
-// dist/providers.d.ts:78:9 - (ae-forgotten-export) The symbol "LocalBrowserCandidate" needs to be exported by the entry point index.d.ts
-// dist/providers.d.ts:79:9 - (ae-forgotten-export) The symbol "LocalDiscoveryFailure" needs to be exported by the entry point index.d.ts
+// dist/index.d.ts:384:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
+// dist/page-BzHk_i8V.d.ts:1514:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
+// dist/page-BzHk_i8V.d.ts:1515:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
+// dist/page-BzHk_i8V.d.ts:1516:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
+// dist/providers.d.ts:79:9 - (ae-forgotten-export) The symbol "LocalBrowserCandidate" needs to be exported by the entry point index.d.ts
+// dist/providers.d.ts:80:9 - (ae-forgotten-export) The symbol "LocalDiscoveryFailure" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)
 

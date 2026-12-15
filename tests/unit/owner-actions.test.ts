@@ -58,6 +58,20 @@ function fixture(policy: Partial<OwnerActionPolicy> = {}) {
         };
       if (method === 'DOM.querySelectorAll') return { nodeIds: [3] };
       if (method === 'DOM.resolveNode') return { object: { objectId: 'node' } };
+      if (method === 'DOM.describeNode') return { node: { backendNodeId: 3 } };
+      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 3, frameId: 'main' };
+      if (method === 'Page.getLayoutMetrics')
+        return {
+          cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
+          cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 },
+        };
+      if (method === 'Runtime.callFunctionOn') {
+        const declaration = String(params?.['functionDeclaration']);
+        if (declaration.includes('setPointerCapture')) return { result: { objectId: 'capture' } };
+        if (declaration.includes('capture.verify')) return { result: { value: true } };
+        if (declaration.includes('ownerDocument.visibilityState'))
+          return { result: { value: 'visible' } };
+      }
       if (method === 'Runtime.callFunctionOn')
         return {
           result: {
@@ -195,6 +209,38 @@ describe('owner authoritative actions', () => {
     await expect(shadow.prepare()).rejects.toThrow('forbidden');
     expect(shadow.inputs).toHaveLength(0);
   });
+  for (const cleanupFails of [false, true]) {
+    test(`cleanup of a confirmed press uses the pinned owner session (failure=${cleanupFails})`, async () => {
+      const f = fixture();
+      const p = await f.prepare();
+      const a = (await f.call('authorize', { preparedId: p.preparedId })) as OwnerApproval;
+      const cleaned: string[] = [];
+      let pressed = false;
+      const receipt = (await f.call(
+        'dispatch',
+        { approvalId: a.approvalId },
+        {
+          ...f.context,
+          async send(method, params, session) {
+            if (pressed) throw new Error('expired owner IPC deadline');
+            if (params?.['type'] === 'mousePressed') pressed = true;
+            return f.context.send(method, params, session);
+          },
+          async cancelPointerPress(session) {
+            cleaned.push(session);
+            if (cleanupFails) throw new Error('cleanup did not reach browser');
+          },
+        }
+      )) as OwnerActionReceipt;
+      expect(cleaned).toEqual(['session']);
+      expect(receipt).toMatchObject({
+        dispatchState: 'dispatched',
+        retrySafe: false,
+        reason: cleanupFails ? 'pointer_cleanup_failed' : 'dispatch_failed',
+      });
+      expect(receipt.inputEventsSent).toHaveLength(cleanupFails ? 2 : 3);
+    });
+  }
   test('postsend uncertainty produces nonretryable receipt and approval is consumed', async () => {
     const f = fixture();
     const p = await f.prepare();

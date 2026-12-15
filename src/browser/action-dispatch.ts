@@ -1,5 +1,12 @@
 import type { ActionReceipt, DispatchState } from './types.ts';
 
+export interface ActionObserver {
+  capture(): Promise<void>;
+  arm(): void;
+}
+
+export const actionObservers = new WeakMap<object, ActionObserver>();
+
 /**
  * Tracks the side-effect boundary for one logical browser action.
  *
@@ -13,6 +20,9 @@ export class ActionDispatch {
   private retrySafe = true;
   private inputEventsSent: string[] = [];
   private navigationObserved = false;
+  private baselineReady = false;
+
+  constructor(private readonly observer?: ActionObserver) {}
 
   get state(): DispatchState {
     return this.dispatchState;
@@ -22,8 +32,19 @@ export class ActionDispatch {
     return this.dispatchState === 'not_dispatched' && this.retrySafe;
   }
 
+  get hasSentInput(): boolean {
+    return this.inputEventsSent.length > 0;
+  }
+
   get hasPotentiallyDispatched(): boolean {
     return this.dispatchState !== 'not_dispatched';
+  }
+
+  /** Capture after settling the target, before its final receiver/identity check. */
+  async captureBeforeInput(): Promise<void> {
+    if (!this.observer || this.hasPotentiallyDispatched) return;
+    await this.observer.capture();
+    this.baselineReady = true;
   }
 
   /**
@@ -37,6 +58,11 @@ export class ActionDispatch {
     options: { effectful?: boolean } = {}
   ): Promise<T> {
     const effectful = options.effectful !== false;
+    if (effectful && !this.hasPotentiallyDispatched && this.observer) {
+      if (!this.baselineReady) await this.captureBeforeInput();
+      this.baselineReady = false;
+      this.observer.arm();
+    }
     try {
       const result = await operation();
       this.record(eventName, effectful, false);
@@ -54,6 +80,10 @@ export class ActionDispatch {
       }
       throw error;
     }
+  }
+
+  preventRetry(): void {
+    this.retrySafe = false;
   }
 
   observeNavigation(): void {

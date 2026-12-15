@@ -1,3 +1,4 @@
+import { targetingProblem } from './strict-target.ts';
 /**
  * Step validation for batch executor
  *
@@ -5,6 +6,8 @@
  * from AI agents with actionable, specific feedback.
  */
 
+import { isHttpMethod } from '../utils/strings.ts';
+import { POSITIVE_EXPECTATION_REQUIRED } from './conditions.ts';
 import type { ActionEffect, ActionType } from './types.ts';
 
 // --- Types ---
@@ -459,6 +462,8 @@ const KNOWN_STEP_FIELDS = new Set([
   'expectAll',
   'failIf',
   'dangerous',
+  'strictTarget',
+  'observeTimeoutMs',
   'effect',
   'anchor',
   'files',
@@ -775,7 +780,31 @@ export function validateSteps(steps: unknown[]): ValidationResult {
           field: 'dangerous',
           message: `"dangerous" expected boolean, got ${typeof obj['dangerous']}.`,
         });
+      } else if (
+        obj['dangerous'] &&
+        ![obj['expectAny'], obj['expectAll']].some(
+          (conditions) => Array.isArray(conditions) && conditions.length > 0
+        )
+      ) {
+        errors.push({ stepIndex: i, field: 'expectAny', message: POSITIVE_EXPECTATION_REQUIRED });
       }
+    }
+    for (const field of ['observeTimeoutMs', 'pollInterval'] as const) {
+      const value = obj[field];
+      if (
+        value !== undefined &&
+        (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+      ) {
+        errors.push({
+          stepIndex: i,
+          field,
+          message: `"${field}" must be a non-negative finite number.`,
+        });
+      }
+    }
+    const targetProblem = targetingProblem(action, obj['strictTarget'], obj['dangerous'] === true);
+    if (targetProblem) {
+      errors.push({ stepIndex: i, field: 'strictTarget', message: targetProblem });
     }
     if ('effect' in obj && obj['effect'] !== undefined) {
       const validEffects: ActionEffect[] = ['observe', 'idempotent', 'at_most_once'];
@@ -869,6 +898,34 @@ export function validateSteps(steps: unknown[]): ValidationResult {
                   field: condField,
                   message: `"${condField}[${ci}].kind" must be one of: ${validKinds.join(', ')}. Got "${condObj['kind']}".`,
                 });
+              } else if (condObj['kind'] === 'networkResponse') {
+                const pattern = condObj['urlPattern'];
+                const method = condObj['method'];
+                const status = condObj['status'];
+                const invalid = [
+                  typeof pattern !== 'string' || !pattern.trim()
+                    ? ['urlPattern', 'a non-empty string']
+                    : undefined,
+                  method !== undefined && !isHttpMethod(method)
+                    ? ['method', 'an HTTP method']
+                    : undefined,
+                  status !== undefined &&
+                  (typeof status !== 'number' ||
+                    !Number.isInteger(status) ||
+                    status < 100 ||
+                    status > 599)
+                    ? ['status', 'an HTTP status code from 100 to 599']
+                    : undefined,
+                ];
+                for (const issue of invalid) {
+                  if (!issue) continue;
+                  const [field, expected] = issue;
+                  errors.push({
+                    stepIndex: i,
+                    field: condField,
+                    message: `"${condField}[${ci}].${field}" must be ${expected}.`,
+                  });
+                }
               }
             }
           }

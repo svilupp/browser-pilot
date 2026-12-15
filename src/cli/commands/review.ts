@@ -1,6 +1,5 @@
-import { attachSession, resolveSession } from '../attach.ts';
+import { resolveSession, withSnapshotRead } from '../attach.ts';
 import { output } from '../output.ts';
-import { updateSession } from '../session.ts';
 
 const REVIEW_HELP = `
 bp review - Extract structured business state from the current page
@@ -118,18 +117,12 @@ export async function reviewCommand(
   }
 
   const session = await resolveSession(globalOptions.session);
-  const { browser, page } = await attachSession(session, { trace: globalOptions.trace });
-
-  try {
+  await withSnapshotRead(session, globalOptions.trace, async (page) => {
     const review = await page.review();
 
     output(
       globalOptions.format === 'json' ? review : formatReviewPretty(review),
       globalOptions.format
     );
-
-    await updateSession(session.id, { currentUrl: review.url });
-  } finally {
-    await browser.disconnect();
-  }
+  });
 }

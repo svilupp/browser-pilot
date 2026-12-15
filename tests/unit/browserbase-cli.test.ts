@@ -96,7 +96,7 @@ describe('CLI provider lifecycle', () => {
           const session = await provider.createSession(options.session);
           assert.equal(session.wsUrl, remote.connectUrl);
           if (!alive) throw new Error('session ended on disconnect');
-          const page = { targetId: 'stable-target', url: async () => currentUrl, text: async () => 'preserved document' };
+          const page = { configureSnapshotRefs() {}, targetId: 'stable-target', url: async () => currentUrl, text: async () => 'preserved document' };
           const browser = {
             wsUrl: session.wsUrl, sessionId: session.sessionId, metadata: session.metadata,
             page: async (_url, options) => {

@@ -19,6 +19,9 @@ export interface WorkflowStepSummary {
   outcomeEvidence?: string[];
   /** Whether safe to retry */
   retrySafe?: boolean;
+  retryDecisionReason?: StepResult['retryDecisionReason'];
+  failureReason?: StepResult['failureReason'];
+  observation?: StepResult['observation'];
   dispatchState?: string;
   attempts?: number;
   actionId?: string;
@@ -112,7 +115,7 @@ function summarizeConditions(conditions: MatchedCondition[]): string[] {
   return conditions
     .filter((c) => c.detail)
     .map((c) => {
-      const status = c.matched ? '\u2713' : '\u2717';
+      const status = c.incomplete ? '?' : c.matched ? '\u2713' : '\u2717';
       return `${status} ${c.detail}`;
     });
 }
@@ -129,10 +132,11 @@ export function buildWorkflowSummary(result: BatchResult): WorkflowSummary {
       durationMs: s.durationMs,
     };
 
-    if (s.outcomeStatus) {
-      step.outcomeStatus = s.outcomeStatus;
-      step.retrySafe = s.retrySafe;
-    }
+    if (s.outcomeStatus) step.outcomeStatus = s.outcomeStatus;
+    if (s.retrySafe !== undefined) step.retrySafe = s.retrySafe;
+    if (s.retryDecisionReason) step.retryDecisionReason = s.retryDecisionReason;
+    if (s.failureReason) step.failureReason = s.failureReason;
+    if (s.observation) step.observation = s.observation;
     if (s.dispatchState) step.dispatchState = s.dispatchState;
     if (s.attempts !== undefined) step.attempts = s.attempts;
     if (s.actionId) step.actionId = s.actionId;

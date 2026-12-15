@@ -32,6 +32,8 @@ interface PageSnapshot {
   timestamp: string;
   accessibilityTree: SnapshotNode[];
   interactiveElements: InteractiveElement[];
+  refRevision?: number;
+  removedRefs?: string[];
   text: string;
 }
 
@@ -39,7 +41,7 @@ interface SnapshotNode {
   role: string;       // e.g., 'button', 'link', 'textbox'
   name?: string;      // Accessible name
   value?: string;     // Current value (for inputs)
-  ref: string;        // Reference ID (e.g., 'e1', 'e2')
+  ref?: string;       // Only nodes with tracked identities receive a ref
   children?: SnapshotNode[];
   disabled?: boolean;
   checked?: boolean;
@@ -136,12 +138,21 @@ What action should we take next to accomplish the user's goal?
 
 ### Reference IDs
 
-Each element has a unique `ref` (e.g., `e1`, `e2`). Use these for targeting:
+Use `ref:e9` only in the session and document that issued it. A snapshot can omit or retire a ref when a node disappears, changes meaning or leaves the active set. Reordering controls must never redirect an old ref to another control. After a reload, target switch or stale-ref failure, capture again and verify the intended record.
+
+Start a fresh named session when upgrading from an older allocator or rolling back. Discard old snapshot output. A matching URL alone cannot establish that the document and node are still the same. Reconcile any uncertain write before continuing.
+
+Check `node.ref` before indexing a structural tree node. Use `refRevision` to identify the published capture and `removedRefs` to discard retired entries. When Chrome reports an active modal, the default snapshot limits choices to that dialog.
+
+For a strict action, pair the ref with a unique CSS scope keyed to the intended record. The scope is required even when a ref appears alongside CSS alternatives. Browser Pilot checks that the ref belongs to that scope when resolving the target and again before input. This protects writes when a virtualized list reuses the same control for another record.
+
+Find the ref in the latest snapshot.
 
 ```typescript
-// LLM outputs: "Click on e9 (the Search button)"
+// LLM outputs: "Click on e9 (the Save button for order 42)"
 const el = snapshot.interactiveElements.find(e => e.ref === 'e9');
-await page.click(el.selector);
+if (!el) throw new Error('Capture a fresh snapshot');
+await page.click(`ref:${el.ref}`, { strictTarget: { within: "[data-order-id='42']" } });
 ```
 
 ### Compact Format for Token Efficiency
@@ -262,7 +273,7 @@ const text = await page.text('.article');
 ## Tips for AI Integration
 
 1. **Include the URL and title** for context
-2. **Use refs for targeting** - they're stable within a page load (CLI caches refs per session+URL after snapshot)
+2. **Use refs for targeting** within their original session and document. Use durable selectors for saved workflows.
 3. **Filter to interactive elements** for action selection
 4. **Include disabled state** to avoid clicking disabled buttons
 5. **Use text format** for conversational AI, JSON for tool-based AI

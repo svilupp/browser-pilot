@@ -202,7 +202,7 @@ export function formatDiffPretty(diff: SnapshotDiff): string {
   // Added elements
   for (const node of diff.changes.added) {
     const name = node.name ? ` "${node.name}"` : '';
-    lines.push(`  + [${node.ref}] ${node.role}${name} (new)`);
+    lines.push(`  + ${node.ref ? `[${node.ref}] ` : ''}${node.role}${name} (new)`);
   }
 
   // Changed elements
@@ -221,7 +221,7 @@ export function formatDiffPretty(diff: SnapshotDiff): string {
   // Removed elements
   for (const node of diff.changes.removed) {
     const name = node.name ? ` "${node.name}"` : '';
-    lines.push(`  - [${node.ref}] ${node.role}${name} (removed)`);
+    lines.push(`  - ${node.ref ? `[${node.ref}] ` : ''}${node.role}${name} (removed)`);
   }
 
   lines.push('');

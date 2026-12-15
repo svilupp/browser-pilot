@@ -19,7 +19,7 @@ import {
 interface CreateTestHarnessOptions {
   chromePath?: string;
   port?: number;
-  userDataDir?: string | false;
+  userDataDir?: string;
   discoveryEnv?: Record<string, string>;
   cleanupPaths?: string[];
 }
@@ -171,7 +171,9 @@ export async function createTestHarness(
 
   // 2. Launch Chrome with debugging
   const chromePath = options.chromePath ?? resolveChromePath();
-  const userDataDir = options.userDataDir === false ? false : options.userDataDir;
+  // Omission lets chrome-launcher create and remove a private profile.
+  // Passing false instead shares the default profile across test processes.
+  const { userDataDir } = options;
   const chrome = await chromeLauncher.launch({
     chromePath,
     chromeFlags: [
@@ -190,7 +192,7 @@ export async function createTestHarness(
         : []),
     ],
     port: options.port,
-    userDataDir: userDataDir ?? false,
+    userDataDir,
   });
 
   console.log(`  Chrome launched on port ${chrome.port}`);
@@ -215,7 +217,7 @@ export async function createTestHarness(
     baseUrl,
     chrome,
     server,
-    userDataDir: userDataDir === false ? undefined : userDataDir,
+    userDataDir,
     devToolsActivePortFile,
     discoveryEnv: options.discoveryEnv,
     homeDir: options.discoveryEnv?.['HOME'],

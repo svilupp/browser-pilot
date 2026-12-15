@@ -75,7 +75,6 @@ beforeAll(async () => {
       '--hide-scrollbars',
       `--host-resolver-rules=MAP ${APEX_HOST} 127.0.0.1,MAP *.${APEX_HOST} 127.0.0.1`,
     ],
-    userDataDir: false,
   });
 
   const wsUrl = await getWebSocketUrlWithRetry(`localhost:${chrome.port}`);

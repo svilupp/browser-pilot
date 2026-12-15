@@ -171,7 +171,6 @@ export async function createCrossOriginHarness(
   const chrome = await chromeLauncher.launch({
     chromePath: options.chromePath ?? resolveChromePath(),
     chromeFlags: [...CROSS_ORIGIN_CHROME_FLAGS, ...(options.extraChromeFlags ?? [])],
-    userDataDir: false,
   });
   console.log(`  Chrome launched on port ${chrome.port} (--site-per-process)`);
 

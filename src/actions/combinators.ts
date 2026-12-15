@@ -4,7 +4,8 @@ import { now as clockNow } from '../runtime/clock.ts';
  */
 
 import type { Page } from '../browser/page.ts';
-import { evaluateCondition, type NetworkResponseTracker } from './conditions.ts';
+import { DEFAULT_POLL_INTERVAL_MS, sleepWithinDeadline } from '../core/budget.ts';
+import { type ConditionContext, evaluateCondition } from './conditions.ts';
 import type { Condition, MatchedCondition } from './types.ts';
 
 export interface CombinatorResult {
@@ -20,7 +21,7 @@ export interface CombinatorResult {
 export async function conditionAny(
   conditions: Condition[],
   page: Page,
-  context?: { networkTracker?: NetworkResponseTracker; beforeSignature?: string }
+  context?: ConditionContext
 ): Promise<CombinatorResult> {
   const results: MatchedCondition[] = [];
   let winnerIndex: number | undefined;
@@ -46,7 +47,7 @@ export async function conditionAny(
 export async function conditionAll(
   conditions: Condition[],
   page: Page,
-  context?: { networkTracker?: NetworkResponseTracker; beforeSignature?: string }
+  context?: ConditionContext
 ): Promise<CombinatorResult> {
   const results: MatchedCondition[] = [];
   let allMatched = true;
@@ -69,9 +70,10 @@ export async function conditionAll(
 export async function conditionNot(
   condition: Condition,
   page: Page,
-  context?: { networkTracker?: NetworkResponseTracker; beforeSignature?: string }
+  context?: ConditionContext
 ): Promise<CombinatorResult> {
   const result = await evaluateCondition(condition, page, context);
+  if (result.incomplete) return { matched: false, matchedConditions: [result] };
   return {
     matched: !result.matched,
     matchedConditions: [
@@ -93,29 +95,23 @@ export async function conditionNot(
 export async function conditionRace(
   conditions: Condition[],
   page: Page,
-  options: {
+  options: ConditionContext & {
     timeout?: number;
     pollInterval?: number;
-    networkTracker?: NetworkResponseTracker;
-    beforeSignature?: string;
+    signal?: AbortSignal;
   } = {}
 ): Promise<CombinatorResult> {
-  const { timeout = 10000, pollInterval = 200, networkTracker, beforeSignature } = options;
-  const context = { networkTracker, beforeSignature };
-  const startTime = clockNow();
-  const deadline = startTime + timeout;
-
-  // Immediate check
-  const immediate = await conditionAny(conditions, page, context);
-  if (immediate.matched) return immediate;
-
-  // Polling loop
-  while (clockNow() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, pollInterval));
-    const result = await conditionAny(conditions, page, context);
-    if (result.matched) return result;
-  }
-
-  // Timeout — return last evaluation
-  return await conditionAny(conditions, page, context);
+  const { timeout = 10000, pollInterval = DEFAULT_POLL_INTERVAL_MS } = options;
+  const signal = options.signal ?? options.budget?.signal;
+  const deadline = Math.min(
+    clockNow() + (timeout === 0 ? DEFAULT_POLL_INTERVAL_MS : timeout),
+    options.budget?.deadline ?? Infinity
+  );
+  const context = { ...options, budget: { deadline, signal } };
+  let result: CombinatorResult;
+  do {
+    result = await conditionAny(conditions, page, context);
+    if (result.matched || timeout === 0) break;
+  } while (await sleepWithinDeadline(pollInterval, deadline, signal));
+  return result;
 }

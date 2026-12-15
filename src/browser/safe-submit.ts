@@ -3,13 +3,22 @@ import { now as clockNow } from '../runtime/clock.ts';
  * Safe submit — submit with verification and outcome classification
  */
 
+import { hasPositiveExpectation, POSITIVE_EXPECTATION_REQUIRED } from '../actions/conditions.ts';
 import {
-  captureStateSignature,
-  evaluateOutcome,
-  NetworkResponseTracker,
-} from '../actions/conditions.ts';
-import type { Condition, MatchedCondition, OutcomeStatus } from '../actions/types.ts';
+  observationConfigError,
+  observationNotStarted,
+  prepareObservation,
+} from '../actions/observation.ts';
+import type {
+  Condition,
+  MatchedCondition,
+  OutcomeStatus,
+  StepObservation,
+} from '../actions/types.ts';
+import { remainingTime } from '../core/budget.ts';
+import { actionObservers } from './action-dispatch.ts';
 import type { Page } from './page.ts';
+import type { ActionReceipt, SubmitOptions } from './types.ts';
 
 export interface SubmitAndVerifyOptions {
   /** Form selector to submit */
@@ -24,8 +33,16 @@ export interface SubmitAndVerifyOptions {
   failIf?: Condition[];
   /** Whether this is a dangerous/irreversible action */
   dangerous?: boolean;
-  /** Timeout for the entire operation */
+  /** Require a stable submit target, optionally inside a unique CSS scope. */
+  strictTarget?: SubmitOptions['strictTarget'];
+  /** Input timeout, independent of the verification budget */
   timeout?: number;
+  /** Verification timeout. Zero takes one immediate sample. */
+  observeTimeoutMs?: number;
+  pollInterval?: number;
+  /** Absolute host deadline in epoch milliseconds. */
+  deadline?: number;
+  signal?: AbortSignal;
   /** Whether to wait for navigation after submit */
   waitForNavigation?: boolean | 'auto';
 }
@@ -43,6 +60,8 @@ export interface SubmitAndVerifyResult {
   durationMs: number;
   /** Error if submit failed mechanically */
   error?: string;
+  receipt?: ActionReceipt;
+  observation?: StepObservation;
 }
 
 /**
@@ -56,80 +75,73 @@ export async function submitAndVerify(
   const {
     selector,
     method = 'enter+click',
-    expectAny,
-    expectAll,
-    failIf,
     dangerous = false,
     timeout = 30000,
     waitForNavigation = 'auto',
+    deadline: hostDeadline = Infinity,
+    signal,
   } = options;
 
   const startTime = clockNow();
+  const actionDeadline = Math.min(startTime + timeout, hostDeadline);
+  const refusal = (error: string): SubmitAndVerifyResult => ({
+    submitted: false,
+    outcomeStatus: 'failed',
+    matchedConditions: [],
+    retrySafe: !dangerous,
+    durationMs: clockNow() - startTime,
+    error,
+    receipt: { dispatchState: 'not_dispatched', retrySafe: !dangerous, inputEventsSent: [] },
+    observation: observationNotStarted(
+      options,
+      signal?.aborted || remainingTime(actionDeadline) === 0
+    ),
+  });
+  if (dangerous && !hasPositiveExpectation(options)) return refusal(POSITIVE_EXPECTATION_REQUIRED);
+  if (!Number.isFinite(timeout) || timeout < 0)
+    return refusal('timeout must be a non-negative finite number.');
+  const invalidObservation = observationConfigError(options);
+  if (invalidObservation) return refusal(invalidObservation);
+  if (signal?.aborted || remainingTime(actionDeadline) === 0)
+    return refusal('Submit cancelled or timed out before dispatch');
 
-  // Determine if we need network tracking or state signature
-  const allConditions = [...(expectAny ?? []), ...(expectAll ?? []), ...(failIf ?? [])];
-  const needsNetwork = allConditions.some((c) => c.kind === 'networkResponse');
-  const needsSignature = allConditions.some((c) => c.kind === 'stateSignatureChanges');
-
-  let networkTracker: NetworkResponseTracker | undefined;
-  let beforeSignature: string | undefined;
-
-  if (needsNetwork) {
-    networkTracker = new NetworkResponseTracker();
-    networkTracker.start(page.cdpClient);
-  }
-  if (needsSignature) {
-    beforeSignature = await captureStateSignature(page);
-  }
-
+  const prepared = prepareObservation(page, options, actionDeadline, signal);
   try {
-    // Perform the submit
-    await page.submit(selector, {
-      timeout,
+    const remaining = remainingTime(actionDeadline);
+    if (signal?.aborted || remaining === 0)
+      return refusal('Submit cancelled or timed out before dispatch');
+    const submitOptions: SubmitOptions = {
+      timeout: remaining,
       method,
       waitForNavigation,
-    });
-
-    // Stop network tracker
-    if (networkTracker) networkTracker.stop(page.cdpClient);
-
-    // If no conditions specified, just return success
-    if (allConditions.length === 0) {
-      return {
-        submitted: true,
-        outcomeStatus: 'success',
-        matchedConditions: [],
-        retrySafe: !dangerous,
-        durationMs: clockNow() - startTime,
-      };
+      strictTarget: options.strictTarget ?? (dangerous ? true : undefined),
+      signal,
+    };
+    if (prepared) actionObservers.set(submitOptions, prepared.observer);
+    let submitted = false;
+    let error: string | undefined;
+    page.resetLastActionReceipt?.();
+    try {
+      submitted = await page.submit(selector, submitOptions);
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
     }
-
-    // Evaluate outcome
-    const outcome = await evaluateOutcome(page, {
-      expectAny,
-      expectAll,
-      failIf,
-      dangerous,
-      networkTracker,
-      beforeSignature,
-    });
-
+    const receipt = page.getLastActionReceipt?.();
+    const dispatched = receipt && receipt.dispatchState !== 'not_dispatched';
+    const verified = await prepared?.observe(hostDeadline, submitted || Boolean(dispatched));
     return {
-      submitted: true,
-      outcomeStatus: outcome.outcomeStatus,
-      matchedConditions: outcome.matchedConditions,
-      retrySafe: outcome.retrySafe,
+      submitted,
+      outcomeStatus:
+        verified?.outcome?.outcomeStatus ??
+        (submitted ? 'success' : dangerous && dispatched ? 'unsafe_to_retry' : 'failed'),
+      matchedConditions: verified?.outcome?.matchedConditions ?? [],
+      retrySafe: receipt?.retrySafe ?? !dangerous,
       durationMs: clockNow() - startTime,
+      error,
+      receipt,
+      observation: verified?.observation,
     };
-  } catch (error) {
-    if (networkTracker) networkTracker.stop(page.cdpClient);
-    return {
-      submitted: false,
-      outcomeStatus: 'failed',
-      matchedConditions: [],
-      retrySafe: !dangerous,
-      durationMs: clockNow() - startTime,
-      error: error instanceof Error ? error.message : String(error),
-    };
+  } finally {
+    prepared?.close();
   }
 }

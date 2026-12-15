@@ -6,8 +6,7 @@
  */
 
 import { NodeArtifactSink, type NodeArtifactSinkOptions } from '../../artifacts/node.ts';
-import type { Clock, SecretsPort } from '../../core/ports.ts';
-import { now } from '../../runtime/clock.ts';
+import type { SecretsPort } from '../../core/ports.ts';
 import { getEnv } from '../../runtime/env.ts';
 import {
   loadCookieStateFile,
@@ -17,33 +16,8 @@ import {
 
 export { NodeArtifactSink, type NodeArtifactSinkOptions };
 export { loadCookieStateFile, resolveCookieStateRef, saveCookieStateFile };
-
-function abortReason(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
-  return reason instanceof Error ? reason : new Error(String(reason ?? 'Aborted'));
-}
-
-/** Real time source: `Date.now()`-based clock with cancellable `setTimeout` sleeps. */
-export const nodeClock: Clock = {
-  now,
-  sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(abortReason(signal));
-        return;
-      }
-      const onAbort = (): void => {
-        clearTimeout(timer);
-        reject(signal ? abortReason(signal) : new Error('Aborted'));
-      };
-      const timer = setTimeout(() => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
-  },
-};
+export { systemClock as nodeClock } from '../../runtime/clock.ts';
+export { createNodeDownloadAdapter, type NodeDownloadAdapterOptions } from './download.ts';
 
 /**
  * Env-backed secrets. Reads through `src/runtime/env.ts`, so `setEnvOverrides`

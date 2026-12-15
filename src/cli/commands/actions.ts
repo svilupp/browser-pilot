@@ -145,13 +145,22 @@ COMMON OPTIONS (all actions)
   "timeout": 5000        Override default timeout (ms)
   "optional": true       Don't fail if element not found
 
+VERIFIED WRITES
+  "strictTarget": true              Require all matching selectors to agree
+  "strictTarget": {"within":"#row"} Require one matching container
+  "dangerous": true                 Require strict targeting and fresh positive evidence
+  "observeTimeoutMs": 2000          Bound post-action verification separately from retry
+  Use expectAll for both a networkResponse (method, urlPattern, status) and a
+  textChanges condition scoped to the record. Check failIf for rejection.
+  If retrySafe is false, read the record before taking further action.
+
 REF SELECTORS (from snapshot)
   After taking a snapshot, use refs directly:
     bp snapshot -s dev --format text   # Shows: button "Submit" ref:e4
     bp exec '{"action":"click","selector":"ref:e4"}'
 
-  Refs are stable until navigation. Prefix with "ref:" to use.
-  CLI caches refs per session+URL after snapshot, so they can be reused across exec calls.
+  Use refs only in the session and document that issued them. After a stale
+  ref or a reload, take a new snapshot and check the intended record again.
   Example: {"action":"fill","selector":"ref:e23","value":"hello"}
 
 TEXT / ROLE SELECTORS
@@ -162,7 +171,7 @@ TEXT / ROLE SELECTORS
 
 MULTI-SELECTOR PATTERN
   All selectors accept arrays: ["#id", ".class", "[aria-label=X]"]
-  Tries each in order until one succeeds.
+  Ordinary actions use the first matching selector. Ambiguous writes stop.
   Combine refs with CSS fallbacks: ["ref:e4", "#submit", ".btn"]
 
 SELECTOR PRIORITY (Most to Least Reliable)

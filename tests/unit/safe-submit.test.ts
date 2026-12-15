@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import type { Page } from '../../src/browser/page.ts';
 import { submitAndVerify } from '../../src/browser/safe-submit.ts';
 
@@ -28,6 +28,24 @@ function createMockPage(
 }
 
 describe('submitAndVerify', () => {
+  it('passes an explicit or implied strict target through to Page.submit', async () => {
+    const page = createMockPage();
+    const submit = spyOn(page, 'submit');
+    const conditions = [{ kind: 'textAppears' as const, selector: '#status', text: 'Success' }];
+    for (const strictTarget of [undefined, { within: '#order-42' }]) {
+      await submitAndVerify(page, {
+        selector: '.save',
+        dangerous: true,
+        strictTarget,
+        expectAll: conditions,
+      });
+      expect(submit).toHaveBeenLastCalledWith(
+        '.save',
+        expect.objectContaining({ strictTarget: strictTarget ?? true })
+      );
+    }
+  });
+
   it('returns success with expectAny condition met', async () => {
     const page = createMockPage({ url: 'http://example.com/thanks', text: 'Thank you' });
 
@@ -63,6 +81,7 @@ describe('submitAndVerify', () => {
     const result = await submitAndVerify(page, {
       selector: 'form',
       dangerous: true,
+      expectAll: [{ kind: 'elementVisible', selector: '#confirmed' }],
     });
 
     expect(result.submitted).toBe(false);
@@ -95,7 +114,7 @@ describe('submitAndVerify', () => {
     expect(result.retrySafe).toBe(true);
   });
 
-  it('returns failed with retrySafe false when dangerous and failIf matches', async () => {
+  it('refuses a dangerous submit with only a failure condition', async () => {
     const page = createMockPage({ text: 'Error: payment declined' });
 
     const result = await submitAndVerify(page, {
@@ -104,9 +123,10 @@ describe('submitAndVerify', () => {
       failIf: [{ kind: 'textAppears', text: 'Error:' }],
     });
 
-    expect(result.submitted).toBe(true);
+    expect(result.submitted).toBe(false);
     expect(result.outcomeStatus).toBe('failed');
     expect(result.retrySafe).toBe(false);
+    expect(result.receipt?.dispatchState).toBe('not_dispatched');
   });
 
   it('tracks durationMs', async () => {

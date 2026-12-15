@@ -65,6 +65,8 @@ export async function useTargetCommand(
     const updated = await updateSessionTargetBinding(session.id, {
       targetId,
       currentUrl,
+      expectedIncarnation: requestedSession.incarnation,
+      expectedRevision: requestedSession.metadata?.bindingRevision ?? 0,
       ...(nextCdpSessionId ? { cdpSessionId: nextCdpSessionId } : {}),
     });
 

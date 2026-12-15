@@ -70,6 +70,28 @@ function writeSessionRecord(filePath: string, session: Record<string, unknown>):
   }
 }
 
+async function updateDaemonSessionRecord(
+  filePath: string,
+  expected: { incarnation?: unknown; wsUrl: string },
+  update: (session: Record<string, unknown>) => void
+): Promise<void> {
+  const release = await acquireFileLock(`${filePath}.lock`);
+  try {
+    const session = parseSessionRecord(fs.readFileSync(filePath, 'utf-8'));
+    if (
+      !session ||
+      session['incarnation'] !== expected.incarnation ||
+      session['wsUrl'] !== expected.wsUrl
+    ) {
+      throw new Error('Session changed while daemon was starting');
+    }
+    update(session);
+    writeSessionRecord(filePath, session);
+  } finally {
+    await release();
+  }
+}
+
 function parseArgs(args: string[]): { sessionId: string; idleTimeoutMs?: number } {
   const id = args[0];
   if (!id) {
@@ -135,12 +157,12 @@ function printVersion(): void {
 
 function readSessionData(filePath: string): {
   wsUrl: string;
+  incarnation?: unknown;
   targetId?: string;
   daemonId?: string;
   wsBearerTokenEnv?: string;
   cloudflareRequest?: SessionData['cloudflareRequest'];
   providerSessionId?: string;
-  bootstrapState?: SessionData['bootstrapState'];
 } {
   const raw = fs.readFileSync(filePath, 'utf-8');
   const session = parseSessionRecord(raw);
@@ -153,9 +175,9 @@ function readSessionData(filePath: string): {
     transport && typeof transport['daemonId'] === 'string' ? transport['daemonId'] : undefined;
   return {
     wsUrl: session['wsUrl'],
+    incarnation: session['incarnation'],
     cloudflareRequest: session['cloudflareRequest'] as SessionData['cloudflareRequest'],
     providerSessionId: session['providerSessionId'] as string | undefined,
-    bootstrapState: session['bootstrapState'] as SessionData['bootstrapState'],
     targetId,
     daemonId,
     wsBearerTokenEnv:
@@ -233,11 +255,14 @@ async function main(): Promise<void> {
         timeout: 30000,
         headers: resolveWsHeaders(sessionData.wsBearerTokenEnv),
       });
-    if (!sessionData.providerSessionId && sessionData.bootstrapState !== 'queued')
-      throw new Error('SESSION_LOST: allocation outcome unknown; refusing to allocate again');
-    const raw = parseSessionRecord(fs.readFileSync(sessionFilePath, 'utf-8'))!;
-    raw['bootstrapState'] = 'allocation_started';
-    writeSessionRecord(sessionFilePath, raw);
+    let takeOwnership = false;
+    await updateDaemonSessionRecord(sessionFilePath, sessionData, (session) => {
+      if (!sessionData.providerSessionId && session['bootstrapState'] !== 'queued')
+        throw new Error('SESSION_LOST: allocation outcome unknown; refusing to allocate again');
+      const metadata = session['metadata'];
+      takeOwnership = isRecord(metadata) && metadata['ownership'] === 'owned';
+      session['bootstrapState'] = 'allocation_started';
+    });
     const request = sessionData.cloudflareRequest;
     ownedBrowser = await connectBrowser({
       ...request,
@@ -246,38 +271,42 @@ async function main(): Promise<void> {
         ...(sessionData.providerSessionId
           ? {
               providerSessionId: sessionData.providerSessionId,
-              takeOwnership:
-                raw['metadata'] &&
-                (raw['metadata'] as Record<string, unknown>)['ownership'] === 'owned',
+              takeOwnership,
             }
           : {}),
       },
     } as Parameters<typeof connectBrowser>[0]);
-    sessionData.wsUrl = ownedBrowser.wsUrl;
-    sessionData.providerSessionId = ownedBrowser.sessionId;
-    raw['wsUrl'] = ownedBrowser.wsUrl;
-    raw['providerSessionId'] = ownedBrowser.sessionId;
-    raw['metadata'] = {
-      ...(isRecord(raw['metadata']) ? raw['metadata'] : {}),
-      ...ownedBrowser.metadata,
-    };
-    raw['bootstrapState'] = 'ready';
-    writeSessionRecord(sessionFilePath, raw);
+    const { wsUrl, sessionId, metadata } = ownedBrowser;
+    await updateDaemonSessionRecord(sessionFilePath, sessionData, (session) => {
+      session['wsUrl'] = wsUrl;
+      session['providerSessionId'] = sessionId;
+      session['metadata'] = {
+        ...(isRecord(session['metadata']) ? session['metadata'] : {}),
+        ...metadata,
+      };
+      session['bootstrapState'] = 'ready';
+    });
+    sessionData.wsUrl = wsUrl;
+    sessionData.providerSessionId = sessionId;
     return ownedBrowser.cdpClient;
-  })().catch((err) => {
+  })().catch(async (err) => {
     if (
       err instanceof Error &&
       'providerCleanup' in err &&
       isRecord(err.providerCleanup) &&
       typeof err.providerCleanup['sessionId'] === 'string'
     ) {
-      const record = parseSessionRecord(fs.readFileSync(sessionFilePath, 'utf-8'));
-      if (record) {
-        record['providerSessionId'] = err.providerCleanup['sessionId'];
-        record['providerCleanup'] = err.providerCleanup;
-        record['metadata'] = { ownership: 'owned' };
-        writeSessionRecord(sessionFilePath, record);
-      }
+      const cleanup = err.providerCleanup;
+      await updateDaemonSessionRecord(sessionFilePath, sessionData, (session) => {
+        session['providerSessionId'] = cleanup['sessionId'];
+        session['providerCleanup'] = cleanup;
+        session['metadata'] = {
+          ...(isRecord(session['metadata']) ? session['metadata'] : {}),
+          ownership: 'owned',
+        };
+      }).catch((error: unknown) =>
+        daemonLog('warn', `Failed to save provider cleanup: ${String(error)}`)
+      );
     }
     daemonLog('error', `Failed to connect to Chrome: ${err}`);
     closeDaemonLog();
@@ -339,15 +368,15 @@ async function main(): Promise<void> {
       resolveBinding: async (sessionId) => {
         const { loadSession } = await import('../cli/session.ts');
         const current = await loadSession(sessionId);
-        if (current.daemon?.socketPath !== socketPath)
+        if (current.daemon?.socketPath !== socketPath || current.daemon.pid !== process.pid)
           throw new Error('Owner session binding mismatch');
         return current.metadata?.bindingRevision ?? 0;
       },
       handback: async (sessionId, targetId, currentUrl, _epoch, expectedRevision) => {
-        const { loadSession, listSessions, updateSessionTargetBinding, updateSession } =
+        const { loadSession, listSessions, updateSessionTargetBinding, invalidateSessionRefs } =
           await import('../cli/session.ts');
         const current = await loadSession(sessionId);
-        if (current.daemon?.socketPath !== socketPath)
+        if (current.daemon?.socketPath !== socketPath || current.daemon.pid !== process.pid)
           throw new Error('Owner session binding mismatch');
         const updated = await updateSessionTargetBinding(sessionId, {
           targetId,
@@ -355,10 +384,17 @@ async function main(): Promise<void> {
           invalidateRefs: true,
           expectedRevision,
           expectedSocketPath: socketPath,
+          expectedDaemonPid: process.pid,
+          expectedIncarnation: current.incarnation,
         });
         for (const alias of await listSessions()) {
-          if (alias.id !== sessionId && alias.daemon?.socketPath === socketPath)
-            await updateSession(alias.id, { metadata: { refCache: undefined } });
+          if (
+            alias.id !== sessionId &&
+            alias.daemon?.socketPath === socketPath &&
+            alias.daemon.pid === process.pid
+          ) {
+            await invalidateSessionRefs(alias);
+          }
         }
         return updated.metadata?.bindingRevision ?? 0;
       },
@@ -381,20 +417,22 @@ async function main(): Promise<void> {
     heartbeatPath: `${sessionFilePath}.heartbeat`,
   };
 
-  let releaseSessionLock: (() => Promise<void>) | undefined;
   try {
-    releaseSessionLock = await acquireFileLock(`${sessionFilePath}.lock`);
-    const raw = fs.readFileSync(sessionFilePath, 'utf-8');
-    const session = parseSessionRecord(raw);
-    if (!session) throw new Error('Invalid session JSON shape');
-    session['schemaVersion'] = 1;
-    session['daemon'] = { ...daemonInfo };
-    writeSessionRecord(sessionFilePath, session);
+    await updateDaemonSessionRecord(sessionFilePath, sessionData, (session) => {
+      if (session['targetId'] !== sessionData.targetId) daemonInfo.cdpSessionId = undefined;
+      session['schemaVersion'] = 1;
+      session['daemon'] = { ...daemonInfo };
+    });
     daemonLog('info', 'Daemon info written to session file');
   } catch (err) {
     daemonLog('error', `Failed to update session file with daemon info: ${String(err)}`);
-  } finally {
-    await releaseSessionLock?.();
+    await daemonServer.close();
+    await cdp.close();
+    closeDaemonLog();
+    process.exitCode = 1;
+    clearTimeout(orphanTimer);
+    idleTimer.stop();
+    return;
   }
 
   // Start heartbeat
