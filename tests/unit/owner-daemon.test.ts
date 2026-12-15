@@ -241,6 +241,47 @@ test('an expired owner request can only clear the pointer on its admitted sessio
   expect(sends).toHaveLength(1);
 });
 
+test('a typed gesture that finishes cleanup after disconnect releases the lease journal', async () => {
+  const pressed = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const cleared = Promise.withResolvers<void>();
+  let revoked = 0;
+  const events: unknown[] = [];
+  const f = fixture((async (_method, params) => {
+    events.push(params?.['type']);
+    return {};
+  }) as CDPClient['send']);
+  await open(f.path, f.cdp, {
+    ownerActions: {
+      rawAllowed: false,
+      async revoke() {
+        revoked++;
+      },
+      async dispatch(_method, _params, context) {
+        await context.send('Input.dispatchMouseEvent', { type: 'mousePressed' }, 'pinned');
+        pressed.resolve();
+        await finish.promise;
+        await context.cancelPointerPress!('pinned');
+        cleared.resolve();
+        return { dispatchState: 'dispatched', retrySafe: false, reason: 'dispatch_failed' };
+      },
+    },
+  });
+  const a = await client(f.path);
+  const b = await client(f.path);
+  await a.send('daemon.acquireLease');
+  const pending = a.send('owner.action.dispatch', {}).catch(() => {});
+  await pressed.promise;
+  await a.close();
+  await pending;
+  await expect(b.send('daemon.acquireLease')).rejects.toThrow('session_busy');
+  finish.resolve();
+  await cleared.promise;
+  await b.send('daemon.acquireLease');
+  expect(events).toEqual(['mousePressed', 'mouseMoved']);
+  expect(revoked).toBe(1);
+});
+
 test('unconfirmed pointer cleanup quarantines even an acknowledged owner press', async () => {
   const f = fixture((async () => ({})) as CDPClient['send']);
   await open(f.path, f.cdp, {

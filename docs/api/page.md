@@ -32,7 +32,7 @@ await page.goto('https://example.com', { timeout: 60000 });
 - `options.timeout?: number` - Timeout in ms (default: 30000)
 - `options.signal?: AbortSignal` - Cancel the navigation wait
 
-Aborting before dispatch prevents navigation. Once Chrome has received the command, the load can still commit. For example, another attachment may have started navigating the same tab. Read the current URL and check the active document before continuing.
+Aborting before dispatch prevents navigation. After dispatch, Browser Pilot asks Chrome to stop only when the command returned the active loader ID. A pending navigation can still commit, even after the wait rejects. Read the current URL and check the active document before continuing.
 
 ### url()
 

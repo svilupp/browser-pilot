@@ -442,7 +442,7 @@ export async function waitForNavigation(
     let clientRedirectUrl: string | undefined;
     let commandDispatched = false;
     // null means the event stream no longer identifies one navigation we can stop.
-    const observedStarts = new Map<string, { loaderId: string; url: string } | null>();
+    const observedStarts = new Map<string, string | null>();
 
     const close = () => {
       if (finished) return false;
@@ -561,13 +561,13 @@ export async function waitForNavigation(
         if (event.kind === 'start') {
           observedStarts.set(
             event.frameId,
-            event.loaderId && (!observedStart || observedStart.loaderId === event.loaderId)
-              ? event
+            event.loaderId && (!observedStart || observedStart === event.loaderId)
+              ? event.loaderId
               : null
           );
         } else if (
           event.kind === 'sameDocument' ||
-          (event.kind === 'commit' && observedStart && event.loaderId !== observedStart.loaderId)
+          (event.kind === 'commit' && observedStart && event.loaderId !== observedStart)
         ) {
           observedStarts.set(event.frameId, null);
         }
@@ -677,17 +677,11 @@ export async function waitForNavigation(
 
     if (signal) {
       const onAbort = () => {
-        // Chrome can announce a load before getFrameTree answers. Accept only a
-        // start on the pinned page target in that interval, never a child frame.
-        const mainFrame = frameId ?? options.targetId;
-        const observedStart = mainFrame ? observedStarts.get(mainFrame) : undefined;
+        // stopLoading affects the whole tab. Another attachment can start the
+        // same URL, so only a loader returned by our command proves ownership.
         const canStop =
-          observedStart &&
-          (navigateReply
-            ? observedStart.loaderId === navigateReply.loaderId
-            : expectedUrl &&
-              observedStart.loaderId !== initialLoader &&
-              matchesNavigationUrl(observedStart.url, expectedUrl));
+          navigateReply?.loaderId &&
+          observedStarts.get(navigateReply.frameId) === navigateReply.loaderId;
         fail(signal.reason);
         const remaining = commandOptions().timeout;
         if (canStop && remaining > 0) options.onCancel?.(remaining);

@@ -391,6 +391,7 @@ export async function startDaemonServer(
           } finally {
             owner.finish(admission, uncertain);
             if (uncertain) passive.revoke(socket, 'owner_uncertain');
+            cleanupIdle(socket);
           }
         } else if (request.method === 'daemon.acquireLease') {
           cleanup.drainObservers(!owner.active);

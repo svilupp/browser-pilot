@@ -190,43 +190,27 @@ describe('Page navigation', () => {
     expect(first.handlers.size).toBe(0);
   });
 
-  test('canceling stops an owned slow navigation while its command reply is pending', async () => {
-    const started = Promise.withResolvers<void>();
-    const { page, send } = navigationFixture((emit, options) => {
-      emit('Page.frameStartedNavigating', { frameId: 'main', loaderId: 'owned', url: destination });
-      started.resolve();
-      return pendingNavigate(options);
-    });
-    const controller = new AbortController();
-    const pending = page.goto(destination, { signal: controller.signal, timeout: 1000 });
-    await started.promise;
-    controller.abort(new Error('owned navigation canceled'));
-
-    await expect(pending).rejects.toThrow('owned navigation canceled');
-    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(1);
-  });
-
   test.each([
+    'main',
     'target-1',
     'child',
-  ])('cancellation while frame metadata is pending checks the pinned target (%s)', async (frameId) => {
+  ])('one same-URL start on %s does not prove a pending command owns the loader', async (frameId) => {
     const started = Promise.withResolvers<void>();
     const { page, send } = navigationFixture(
       (emit, options) => {
-        emit('Page.frameStartedNavigating', { frameId, loaderId: 'pending', url: destination });
+        // Another attachment is the only one to report a start. Our command has no reply.
+        emit('Page.frameStartedNavigating', { frameId, loaderId: 'foreign', url: destination });
         started.resolve();
         return pendingNavigate(options);
       },
-      new Promise(() => {})
+      frameId === 'main' ? undefined : new Promise(() => {})
     );
     const controller = new AbortController();
     const pending = page.goto(destination, { signal: controller.signal, timeout: 1000 });
     await started.promise;
-    controller.abort(new Error('navigation canceled before metadata'));
-    await expect(pending).rejects.toThrow('navigation canceled before metadata');
-    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(
-      frameId === 'target-1' ? 1 : 0
-    );
+    controller.abort(new Error('navigation canceled without loader identity'));
+    await expect(pending).rejects.toThrow('navigation canceled without loader identity');
+    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(0);
   });
 
   test('canceling without a matching main-frame loader only cancels the local wait', async () => {

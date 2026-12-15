@@ -71,40 +71,24 @@ afterAll(async () => {
 
 const url = (path: string) => new URL(path, fixture.server.url).href;
 
-test('canceling an in-flight batch goto stops the pending navigation before it commits', async () => {
+test('canceling a pending batch goto stops dependent actions even if Chrome later commits', async () => {
   const page = await harness.browser.newPage();
   const controlUrl = url('/cancellation-control');
   await page.goto(controlUrl, { timeout: 2000 });
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const stopped = Promise.withResolvers<void>();
-  const observed = Promise.withResolvers<void>();
   let requests = 0;
   const delayed = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
-    async fetch() {
+    async fetch(request) {
+      if (new URL(request.url).pathname !== '/') return new Response(null, { status: 204 });
       requests++;
       started.resolve();
       await release.promise;
       return Response.redirect(url('/late-navigation'));
     },
   });
-  const cdp = page.cdpClient;
-  let requestId: unknown;
-  const sent = (params: Record<string, unknown>) => {
-    const request = params['request'] as { url?: string } | undefined;
-    if (request?.url === delayed.url.href) {
-      requestId = params['requestId'];
-      observed.resolve();
-    }
-  };
-  const failed = (params: Record<string, unknown>) => {
-    if (requestId && params['requestId'] === requestId && params['canceled'] === true)
-      stopped.resolve();
-  };
-  cdp.on('Network.requestWillBeSent', sent);
-  cdp.on('Network.loadingFailed', failed);
   try {
     const controller = new AbortController();
     const pending = page.batch(
@@ -114,14 +98,9 @@ test('canceling an in-flight batch goto stops the pending navigation before it c
       ],
       { signal: controller.signal, onFail: 'continue' }
     );
-    // The server can receive the request before the tab's navigation events
-    // reach this client. Cancel after both sides have observed the owned load.
-    await withinBudget(Promise.all([started.promise, observed.promise]), { timeout: 2000 });
+    await withinBudget(started.promise, { timeout: 2000 });
     controller.abort(new Error('batch navigation canceled'));
-    await withinBudget(stopped.promise, { timeout: 1000 });
-    release.resolve();
-
-    expect(await pending).toMatchObject({
+    expect(await withinBudget(pending, { timeout: 1000 })).toMatchObject({
       success: false,
       stoppedAtIndex: 0,
       steps: [
@@ -133,10 +112,65 @@ test('canceling an in-flight batch goto stops the pending navigation before it c
         },
       ],
     });
-    expect(await page.url()).toBe(controlUrl);
-    expect(requests).toBe(1);
     expect(fixture.requests.has('GET /late-navigation')).toBe(false);
+    // The pending command has no loader identity. The in-flight load may commit.
+    const committed = Promise.withResolvers<void>();
+    const observeCommit = (event: Record<string, unknown>) => {
+      if ((event['frame'] as { url?: string })?.url === url('/late-navigation'))
+        committed.resolve();
+    };
+    page.cdpClient.on('Page.frameNavigated', observeCommit);
+    try {
+      release.resolve();
+      await withinBudget(committed.promise, { timeout: 2000 });
+      expect(await page.url()).toBe(url('/late-navigation'));
+    } finally {
+      page.cdpClient.off('Page.frameNavigated', observeCommit);
+    }
+    expect(requests).toBe(1);
     expect(fixture.requests.has('GET /after-cancel')).toBe(false);
+  } finally {
+    release.resolve();
+    await delayed.stop(true);
+  }
+});
+
+test('canceling a command-bound loader stops its outstanding resource', async () => {
+  const page = await harness.browser.newPage();
+  const started = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const delayed = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname !== '/image')
+        return new Response('<img src="/image">', { headers: { 'Content-Type': 'text/html' } });
+      started.resolve();
+      await release.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  const cdp = page.cdpClient;
+  let requestId: unknown;
+  const sent = (params: Record<string, unknown>) => {
+    const request = params['request'] as { url?: string } | undefined;
+    if (request?.url === new URL('/image', delayed.url).href) requestId = params['requestId'];
+  };
+  const failed = (params: Record<string, unknown>) => {
+    if (requestId && params['requestId'] === requestId && params['canceled'] === true)
+      stopped.resolve();
+  };
+  cdp.on('Network.requestWillBeSent', sent);
+  cdp.on('Network.loadingFailed', failed);
+  try {
+    const controller = new AbortController();
+    const pending = page.goto(delayed.url.href, { timeout: 5000, signal: controller.signal });
+    await withinBudget(started.promise, { timeout: 2000 });
+    expect(await page.url()).toBe(delayed.url.href);
+    controller.abort(new Error('cancel owned load'));
+    await expect(pending).rejects.toThrow('cancel owned load');
+    await withinBudget(stopped.promise, { timeout: 1500 });
   } finally {
     release.resolve();
     cdp.off('Network.requestWillBeSent', sent);
