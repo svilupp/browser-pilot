@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { mkdtemp, open, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Browser } from '../../browser/browser.ts';
@@ -10,6 +10,7 @@ import { sessionScopeConnection } from '../../cdp/session-scope.ts';
 import { withinBudget } from '../../core/budget.ts';
 import type { OperationContext } from '../../core/execution.ts';
 import { CapabilityError } from '../../core/ports.ts';
+import { systemClock } from '../../runtime/clock.ts';
 
 export interface NodeDownloadAdapterOptions {
   /** The host must own this direct local Chrome connection and its disposable default context. */
@@ -19,6 +20,10 @@ export interface NodeDownloadAdapterOptions {
 }
 
 const CLEANUP_TIMEOUT = 1000;
+const STAGING_CHECK_INTERVAL = 20;
+const STAGING_QUIET_CHECKS = 6;
+const STAGING_MAX_CHECKS = 25;
+const REMOVE_STAGING = { recursive: true, force: true, maxRetries: 3, retryDelay: 10 } as const;
 const GUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 function budget(ctx: OperationContext) {
@@ -48,20 +53,46 @@ function isLocalChrome(browser: Browser): boolean {
   }
 }
 
+async function removeStagedFiles(directory: string): Promise<void> {
+  await rm(directory, REMOVE_STAGING);
+  let absentChecks = 0;
+  for (let check = 0; check < STAGING_MAX_CHECKS; check++) {
+    await systemClock.sleep(STAGING_CHECK_INTERVAL);
+    const present = await lstat(directory).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      }
+    );
+    if (present) {
+      await rm(directory, REMOVE_STAGING);
+      absentChecks = 0;
+    } else if (++absentChecks === STAGING_QUIET_CHECKS) {
+      return;
+    }
+  }
+  throw new CapabilityError('download', 'Chrome continued recreating download staging');
+}
+
 class DownloadStaging {
   readonly frames = new Set<string>();
   readonly ready: Promise<string>;
   private readonly lifetime = new AbortController();
-  private directory?: string;
+  private root?: string;
   private configured = false;
 
-  constructor(readonly cdp: CDPClient) {
+  constructor(
+    readonly cdp: CDPClient,
+    readonly contextId: string
+  ) {
     this.ready = this.prepare();
   }
 
   private async prepare(): Promise<string> {
-    const directory = await mkdtemp(resolve(tmpdir(), 'browser-pilot-download-'));
-    this.directory = directory;
+    this.root = await mkdtemp(resolve(tmpdir(), 'browser-pilot-download-'));
+    const directory = join(this.root, 'files');
+    await mkdir(directory, { mode: 0o700 });
     if (this.lifetime.signal.aborted)
       throw new CapabilityError('download', 'Download staging released');
     this.configured = true;
@@ -84,23 +115,36 @@ class DownloadStaging {
   async close(): Promise<void> {
     this.lifetime.abort();
     await this.ready.catch(() => {});
+    let denied = !this.configured;
     try {
       // Keep late in-page downloads out of Chrome's ambient download directory.
-      if (this.configured && this.cdp.isConnected)
+      if (this.configured) {
+        if (!this.cdp.isConnected)
+          throw new CapabilityError(
+            'download',
+            'Chrome disconnected before confirming download cleanup'
+          );
         await this.cdp.send(
           'Browser.setDownloadBehavior',
           { behavior: 'deny', eventsEnabled: false },
           null,
           { timeout: CLEANUP_TIMEOUT }
         );
+        denied = true;
+      }
     } finally {
-      if (this.directory)
-        await rm(this.directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+      if (this.root) {
+        // Chrome can recreate its destination after the terminal event. Keep the
+        // parent private until both Chrome and filesystem cleanup succeed.
+        if (this.configured) await removeStagedFiles(join(this.root, 'files'));
+        if (denied) await rm(this.root, REMOVE_STAGING);
+      }
     }
   }
 }
 
 interface BrowserDownloads {
+  owner: symbol;
   staging?: DownloadStaging;
   closing?: Promise<void>;
   seenGuids: Set<string>;
@@ -108,7 +152,23 @@ interface BrowserDownloads {
 }
 
 const browsers = new WeakMap<CDPClient, BrowserDownloads>();
-const activeContexts = new Map<string, CDPClient>();
+const activeContexts = new Map<string, symbol>();
+
+function closeStaging(state: BrowserDownloads, staging: DownloadStaging): Promise<void> {
+  state.closing ??= staging.close().then(
+    () => {
+      state.staging = undefined;
+      state.closing = undefined;
+      activeContexts.delete(staging.contextId);
+    },
+    (error: unknown) => {
+      // Preserve the context reservation and let the owner retry cleanup on its next capture.
+      state.closing = undefined;
+      throw error;
+    }
+  );
+  return state.closing;
+}
 
 async function readGuidFile(
   directory: string,
@@ -334,14 +394,23 @@ export function createNodeDownloadAdapter(options: NodeDownloadAdapterOptions): 
 
       let state = browsers.get(cdp);
       if (!state) {
-        state = { seenGuids: new Set(), uncertainFrames: new Set() };
+        state = { owner: Symbol(), seenGuids: new Set(), uncertainFrames: new Set() };
         browsers.set(cdp, state);
       }
-      if (state.closing) await withinBudget(state.closing, budget(ctx));
+      const previous = state.staging;
+      if (previous && previous.contextId !== defaultBrowserContextId)
+        throw new CapabilityError(
+          'download',
+          'Owned Chrome context changed during download staging'
+        );
+      if (previous?.frames.size === 0) {
+        const cleanupBudget = budget(ctx);
+        await withinBudget(closeStaging(state, previous), cleanupBudget);
+      }
       budget(ctx);
       const owner = activeContexts.get(defaultBrowserContextId);
       if (
-        (owner && owner !== cdp) ||
+        (owner && owner !== state.owner) ||
         state.staging?.frames.has(frameId) ||
         state.uncertainFrames.has(frameId)
       )
@@ -350,26 +419,20 @@ export function createNodeDownloadAdapter(options: NodeDownloadAdapterOptions): 
           'Another download may belong to this frame or context'
         );
 
-      state.staging ??= new DownloadStaging(cdp);
+      state.staging ??= new DownloadStaging(cdp, defaultBrowserContextId);
       const staging = state.staging;
-      activeContexts.set(defaultBrowserContextId, cdp);
+      activeContexts.set(defaultBrowserContextId, state.owner);
       staging.frames.add(frameId);
+      let captured = false;
       try {
-        return await captureDownload(staging, frameId, request, maxBytes, ctx, state);
+        const result = await captureDownload(staging, frameId, request, maxBytes, ctx, state);
+        captured = true;
+        return result;
       } finally {
         staging.frames.delete(frameId);
         if (staging.frames.size === 0) {
-          state.staging = undefined;
-          const closing = staging
-            .close()
-            .finally(() => {
-              activeContexts.delete(defaultBrowserContextId);
-            })
-            .then(() => {
-              state.closing = undefined;
-            });
-          state.closing = closing;
-          await closing;
+          const closing = closeStaging(state, staging);
+          await (captured ? closing : closing.catch(() => {}));
         }
       }
     },

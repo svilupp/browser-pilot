@@ -1,7 +1,11 @@
 import type { ActionReceipt, DispatchState } from './types.ts';
 
-/** Arms an attempt's observation at its first effectful operation. */
-export const actionObservers = new WeakMap<object, () => void>();
+export interface ActionObserver {
+  capture(): Promise<void>;
+  arm(): void;
+}
+
+export const actionObservers = new WeakMap<object, ActionObserver>();
 
 /**
  * Tracks the side-effect boundary for one logical browser action.
@@ -16,8 +20,9 @@ export class ActionDispatch {
   private retrySafe = true;
   private inputEventsSent: string[] = [];
   private navigationObserved = false;
+  private baselineReady = false;
 
-  constructor(private readonly onEffect?: () => void) {}
+  constructor(private readonly observer?: ActionObserver) {}
 
   get state(): DispatchState {
     return this.dispatchState;
@@ -35,6 +40,13 @@ export class ActionDispatch {
     return this.dispatchState !== 'not_dispatched';
   }
 
+  /** Capture after settling the target, before its final receiver/identity check. */
+  async captureBeforeInput(): Promise<void> {
+    if (!this.observer || this.hasPotentiallyDispatched) return;
+    await this.observer.capture();
+    this.baselineReady = true;
+  }
+
   /**
    * Send one CDP input operation and record whether it crossed the effectful
    * boundary. If CDP reports an error, the operation may still have reached
@@ -46,8 +58,12 @@ export class ActionDispatch {
     options: { effectful?: boolean } = {}
   ): Promise<T> {
     const effectful = options.effectful !== false;
+    if (effectful && !this.hasPotentiallyDispatched && this.observer) {
+      if (!this.baselineReady) await this.captureBeforeInput();
+      this.baselineReady = false;
+      this.observer.arm();
+    }
     try {
-      if (effectful && !this.hasPotentiallyDispatched) this.onEffect?.();
       const result = await operation();
       this.record(eventName, effectful, false);
       return result;

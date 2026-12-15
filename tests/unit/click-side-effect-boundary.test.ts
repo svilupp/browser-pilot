@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { shouldRetry } from '../../src/actions/conditions.ts';
 import { BatchExecutor } from '../../src/actions/executor.ts';
 import { validateSteps } from '../../src/actions/validate.ts';
-import { ActionDispatch } from '../../src/browser/action-dispatch.ts';
+import { ActionDispatch, actionObservers } from '../../src/browser/action-dispatch.ts';
 import type { Page } from '../../src/browser/page.ts';
 import { Page as RealPage } from '../../src/browser/page.ts';
 import type { ActionReceipt } from '../../src/browser/types.ts';
@@ -50,8 +50,13 @@ function createExecutorPage(options: {
     getLastActionTargetMetadata() {
       return null;
     },
-    async click() {
+    async click(_selector: unknown, actionOptions: object) {
       calls.push('click');
+      const observer = actionObservers.get(actionOptions);
+      if (observer) {
+        await observer.capture();
+        observer.arm();
+      }
       if (options.click) {
         await options.click(page);
         return true;
@@ -110,7 +115,8 @@ describe('ActionDispatch', () => {
 
 function createClickPage(
   failAt?: 'mousePressed' | 'mouseReleased',
-  visibilityState: 'visible' | 'hidden' = 'visible'
+  visibilityState: 'visible' | 'hidden' = 'visible',
+  onPress?: () => void
 ) {
   const inputEvents: string[] = [];
   const calls: string[] = [];
@@ -181,9 +187,15 @@ function createClickPage(
       }
       if (method === 'Input.dispatchMouseEvent') {
         const eventName = params?.['type'] as string;
+        if (params?.['x'] === -1) {
+          expect(params).toMatchObject({ type: 'mouseMoved', y: -1, button: 'none', buttons: 0 });
+          inputEvents.push('mouseCanceled');
+          return {};
+        }
         inputEvents.push(eventName);
         expect(params).toMatchObject({ x: 60, y: 30 });
         if (eventName === failAt) throw new Error(`injected failure at ${eventName}`);
+        if (eventName === 'mousePressed') onPress?.();
         return {};
       }
       return {};
@@ -207,11 +219,11 @@ describe('Page click dispatch boundary', () => {
 
     await expect(fixture.page.click('#button')).rejects.toThrow('injected failure');
 
-    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed']);
+    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseCanceled']);
     expect(fixture.page.getLastActionReceipt()).toEqual({
       dispatchState: 'uncertain',
       retrySafe: false,
-      inputEventsSent: ['mouseMoved', 'mousePressed'],
+      inputEventsSent: ['mouseMoved', 'mousePressed', 'mouseCanceled'],
     });
   });
 
@@ -220,7 +232,12 @@ describe('Page click dispatch boundary', () => {
 
     await expect(fixture.page.click('#button')).rejects.toThrow('injected failure');
 
-    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(fixture.inputEvents).toEqual([
+      'mouseMoved',
+      'mousePressed',
+      'mouseReleased',
+      'mouseCanceled',
+    ]);
     expect(fixture.page.getLastActionReceipt()?.dispatchState).toBe('uncertain');
     expect(fixture.page.getLastActionReceipt()?.retrySafe).toBe(false);
   });
@@ -231,9 +248,22 @@ describe('Page click dispatch boundary', () => {
       'injected failure'
     );
     expect(fixture.navigationListeners.size).toBe(0);
-    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed']);
+    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseCanceled']);
     expect(fixture.page.getLastActionReceipt()).toMatchObject({
       dispatchState: 'uncertain',
+      retrySafe: false,
+    });
+  });
+
+  test('clears a pressed pointer even after the action signal aborts', async () => {
+    const controller = new AbortController();
+    const fixture = createClickPage(undefined, 'visible', () => controller.abort());
+    await expect(
+      fixture.page.click('#button', { strictTarget: true, signal: controller.signal })
+    ).rejects.toThrow('Action cancelled before dispatch');
+    expect(fixture.inputEvents).toEqual(['mouseMoved', 'mousePressed', 'mouseCanceled']);
+    expect(fixture.page.getLastActionReceipt()).toMatchObject({
+      dispatchState: 'dispatched',
       retrySafe: false,
     });
   });

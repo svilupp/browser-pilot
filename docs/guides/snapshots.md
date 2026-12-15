@@ -144,13 +144,15 @@ Start a fresh named session when upgrading from an older allocator or rolling ba
 
 Check `node.ref` before indexing a structural tree node. Use `refRevision` to identify the published capture and `removedRefs` to discard retired entries. When Chrome reports an active modal, the default snapshot limits choices to that dialog.
 
+For a strict action, pair the ref with a unique CSS scope keyed to the intended record. The scope is required even when a ref appears alongside CSS alternatives. Browser Pilot checks that the ref belongs to that scope when resolving the target and again before input. This protects writes when a virtualized list reuses the same control for another record.
+
 Find the ref in the latest snapshot.
 
 ```typescript
-// LLM outputs: "Click on e9 (the Search button)"
+// LLM outputs: "Click on e9 (the Save button for order 42)"
 const el = snapshot.interactiveElements.find(e => e.ref === 'e9');
 if (!el) throw new Error('Capture a fresh snapshot');
-await page.click(`ref:${el.ref}`, { strictTarget: true });
+await page.click(`ref:${el.ref}`, { strictTarget: { within: "[data-order-id='42']" } });
 ```
 
 ### Compact Format for Token Efficiency

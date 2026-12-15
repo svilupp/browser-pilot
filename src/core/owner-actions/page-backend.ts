@@ -1,5 +1,5 @@
 import { ActionabilityError } from '../../browser/actionability.ts';
-import { verifyPointerReceiver } from '../../browser/pointer-receiver.ts';
+import { cancelPointerPress, verifyPointerReceiver } from '../../browser/pointer-receiver.ts';
 import { now as clockNow } from '../../runtime/clock.ts';
 import { decodeObject, jsonBoolean, jsonNumber, jsonString, parseJson } from '../../utils/json.ts';
 import { CapabilityError } from '../ports.ts';
@@ -323,13 +323,32 @@ export class OwnerPageBackend {
               button: 'left',
               clickCount: 1,
             });
-            await effect('Input.dispatchMouseEvent', {
-              type: 'mouseReleased',
-              x,
-              y,
-              button: 'left',
-              clickCount: 1,
-            });
+            const cancel = async (): Promise<boolean> => {
+              try {
+                await cancelPointerPress(this.send.bind(this));
+                receipt.inputEventsSent.push('Input.dispatchMouseEvent');
+                return true;
+              } catch {
+                return false;
+              }
+            };
+            try {
+              if (!(await this.current(bound))) {
+                receipt.reason = (await cancel()) ? 'stale_evidence' : 'pointer_cleanup_failed';
+                return receipt;
+              }
+              await verifyReceiver();
+              await effect('Input.dispatchMouseEvent', {
+                type: 'mouseReleased',
+                x,
+                y,
+                button: 'left',
+                clickCount: 1,
+              });
+            } catch (error) {
+              if (!(await cancel())) return { ...receipt, reason: 'pointer_cleanup_failed' };
+              throw error;
+            }
           }
         } else if (action.kind === 'type' || action.kind === 'fill' || action.kind === 'press') {
           await effect('DOM.focus', { objectId });

@@ -353,6 +353,8 @@ export async function pollSelectors(
 export interface NavigationOptions {
   /** Timeout in milliseconds */
   timeout?: number;
+  /** Cancel the wait and any pending navigation commands. */
+  signal?: AbortSignal;
   /** Include same-document navigation (pushState, anchors) */
   allowSameDocument?: boolean;
   /** Lifecycle milestone correlated to the main-frame navigation. */
@@ -404,10 +406,17 @@ function matchesNavigationUrl(actual?: string, expected?: string): boolean {
 /** Arm before dispatch and correlate milestones to the active main-frame loader. */
 export async function waitForNavigation(
   cdp: CDPClient,
-  options: NavigationOptions & { targetId?: string } = {},
+  options: NavigationOptions & { targetId?: string; onCancel?: (timeout: number) => void } = {},
   trigger?: NavigationTrigger
 ): Promise<WaitResult> {
-  const { timeout = 30000, allowSameDocument = true, waitUntil = 'load', expectedUrl } = options;
+  const {
+    timeout = 30000,
+    allowSameDocument = true,
+    waitUntil = 'load',
+    expectedUrl,
+    signal,
+  } = options;
+  signal?.throwIfAborted();
   if (timeout <= 0) return { success: false, waitedMs: 0 };
   const startedAt = clockNow();
   const controller = new AbortController();
@@ -643,6 +652,17 @@ export async function waitForNavigation(
       cleanup.push(() => cdp.offAny(onTargetEvent));
     }
 
+    if (signal) {
+      const onAbort = () => {
+        fail(signal.reason);
+        const remaining = commandOptions().timeout;
+        if (remaining > 0) options.onCancel?.(remaining);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      cleanup.push(() => signal.removeEventListener('abort', onAbort));
+      if (signal.aborted) return onAbort();
+    }
+
     // This probe is queued before the trigger. Page.navigate supplies stronger
     // identity and can finish even if this probe is still outstanding.
     void cdp
@@ -665,6 +685,7 @@ export async function waitForNavigation(
       command = Promise.resolve()
         .then(() => {
           if (finished) return;
+          signal?.throwIfAborted();
           const budget = commandOptions();
           if (budget.timeout <= 0) return done(false);
           return trigger(budget, () => done(false));
@@ -947,6 +968,11 @@ export async function waitForNetworkIdle(
       );
     }
     while (remainingTime(deadline) > 0 && !signal?.aborted) {
+      // Target loss clears the pinned session's ledger. An empty ledger
+      // after teardown is incomplete evidence, never a quiet page.
+      if ((existing && clientNetwork.get(cdp) !== existing) || cdp.isConnected === false) {
+        return result(false, true);
+      }
       const activity = tracker.activity;
       const quietRemaining = remainingTime(Math.max(startTime, activity.lastActivity) + idleTime);
       const trackingIdle = activity.pendingRequests === 0 && !activity.incomplete;

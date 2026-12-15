@@ -233,6 +233,86 @@ test('O1 both callers distinguish a fresh save, stale text and terminal rejectio
   }
 }, 16000);
 
+for (const caller of ['batch', 'submit'] as const) {
+  for (const mode of ['delayed no-op', 'immediate save'] as const) {
+    test(`dispatch baseline for ${caller}: ${mode}`, async () => {
+      const delayed = mode === 'delayed no-op';
+      await startOrder({ delay: delayed ? 400 : 0 });
+      if (delayed) {
+        await page.evaluate(`(() => {
+          const button = document.querySelector('#order-42 .save');
+          button.hidden = true;
+          button.onclick = () => log.push('no-op');
+          log.push('prior');
+          void fetch('/orders/42/save', {method: 'POST'}).then(r => r.json()).then(() => {
+            button.nextElementSibling.textContent = 'Saved';
+            setTimeout(() => { button.hidden = false; }, 100);
+          });
+        })()`);
+      }
+      const options = {
+        selector: save,
+        dangerous: true,
+        timeout: 1800,
+        observeTimeoutMs: 350,
+        pollInterval: 25,
+        expectAll: delayed ? [transition] : [transition, postResponse(200)],
+      };
+      const result =
+        caller === 'batch'
+          ? (await page.batch([{ action: 'click', ...options }])).steps[0]!
+          : await submitAndVerify(page, { ...options, method: 'click', waitForNavigation: false });
+      const handlers = await page.evaluate<string[]>('log');
+      const posts = site.posts.get('42');
+      console.log('dispatch baseline', {
+        caller,
+        mode,
+        outcome: result.outcomeStatus,
+        handlers,
+        posts,
+      });
+      expect(handlers).toEqual(delayed ? ['prior', 'no-op'] : ['42']);
+      expect(posts).toBe(1);
+      expect(result.receipt?.dispatchState).toBe('dispatched');
+      expect(result.retrySafe).toBe(false);
+      expect(result.outcomeStatus).toBe(delayed ? 'unsafe_to_retry' : 'success');
+    });
+  }
+}
+
+test('dispatch baseline leaves the receiver check after the observation read', async () => {
+  await startOrder();
+  await page.evaluate(`(() => {
+    const label = document.querySelector('#order-42 .status');
+    Object.defineProperty(label, 'innerText', { get() {
+      const rect = document.querySelector('#order-42 .save').getBoundingClientRect();
+      const cover = document.createElement('div');
+      cover.style.cssText = 'position:fixed;z-index:999;left:' + rect.left + 'px;top:' + rect.top +
+        'px;width:' + rect.width + 'px;height:' + rect.height + 'px;background:white';
+      cover.onpointerdown = () => log.push('cover');
+      document.body.appendChild(cover);
+      return label.textContent;
+    }});
+  })()`);
+  const step = (
+    await page.batch([
+      {
+        action: 'click',
+        selector: save,
+        dangerous: true,
+        timeout: 1200,
+        expectAll: [transition],
+      },
+    ])
+  ).steps[0]!;
+  expect(step).toMatchObject({
+    success: false,
+    failureReason: 'covered',
+    receipt: { dispatchState: 'not_dispatched', inputEventsSent: ['mouseMoved'] },
+  });
+  await checkOrderCounts(0);
+});
+
 async function until(read: () => boolean) {
   const deadline = performance.now() + 1800;
   while (!read() && performance.now() < deadline) await Bun.sleep(12);

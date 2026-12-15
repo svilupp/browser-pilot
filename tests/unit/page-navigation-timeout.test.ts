@@ -19,7 +19,7 @@ function navigationFixture(
       if (method === 'Page.getFrameTree') {
         return frameTree ?? { frameTree: { frame: { id: 'main', loaderId: 'old-loader' } } };
       }
-      if (method === 'Page.navigate') return navigate(emit);
+      if (method === 'Page.navigate' || method === 'Page.reload') return navigate(emit);
       throw new Error(`Unexpected command ${method}`);
     }
   );
@@ -51,6 +51,105 @@ const redirectStart = {
 };
 
 describe('Page navigation', () => {
+  test('reload ignores a stale same-document event and waits for the new loader', async () => {
+    const { page, handlers, emit } = navigationFixture((notify) => {
+      notify('Page.navigatedWithinDocument', { frameId: 'main', url: `${destination}#old` });
+      notify('Page.frameStartedNavigating', {
+        ...result,
+        url: destination,
+        navigationType: 'reload',
+      });
+    });
+    const pending = page.reload({ timeout: 1000, waitUntil: 'load' });
+    await Bun.sleep(10);
+    expect(page.getLastNavigationMilestone()).toBeUndefined();
+    emit('Page.frameNavigated', commit);
+    emit('Page.lifecycleEvent', load);
+    await pending;
+    expect(page.getLastNavigationMilestone()).toBe('load');
+    expect(handlers.size).toBe(0);
+  });
+
+  test.each([
+    'before calling',
+    'before dispatch',
+  ] as const)('canceling goto %s sends no navigation command', async (when) => {
+    const { page, handlers, send } = navigationFixture(() => result);
+    const controller = new AbortController();
+    const reason = new Error('caller canceled navigation');
+    if (when === 'before calling') controller.abort(reason);
+    const pending = page.goto(destination, { signal: controller.signal });
+    controller.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(
+      send.mock.calls.some(
+        ([method]) => method === 'Page.navigate' || method === 'Page.stopLoading'
+      )
+    ).toBe(false);
+    if (when === 'before calling') expect(send).not.toHaveBeenCalled();
+    expect(handlers.size).toBe(0);
+  });
+
+  test('canceling a direct navigation wait releases its handlers without stopping the browser', async () => {
+    const { page, handlers, send } = navigationFixture(() => result);
+    const controller = new AbortController();
+    const reason = new Error('caller canceled the wait');
+    const pending = page.waitForNavigation({ signal: controller.signal, timeout: 5000 });
+    expect(handlers.size).toBeGreaterThan(0);
+    controller.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(handlers.size).toBe(0);
+    expect(send.mock.calls.map(([method]) => method)).toEqual(['Page.getFrameTree']);
+    expect(send.mock.calls[0]?.[3]?.signal?.aborted).toBe(true);
+  });
+
+  test('canceling an older goto leaves the newer navigation in flight', async () => {
+    const bothDispatched = Promise.withResolvers<void>();
+    let dispatched = 0;
+    const { page, send } = navigationFixture(() => {
+      if (++dispatched === 2) bothDispatched.resolve();
+      return result;
+    });
+    const older = new AbortController();
+    const newer = new AbortController();
+    const first = page.goto(destination, { signal: older.signal });
+    const second = page.goto(`${destination}/newer`, { signal: newer.signal });
+    await bothDispatched.promise;
+
+    older.abort(new Error('older navigation canceled'));
+    await expect(first).rejects.toThrow('older navigation canceled');
+    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(0);
+
+    newer.abort(new Error('newer navigation canceled'));
+    await expect(second).rejects.toThrow('newer navigation canceled');
+    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(1);
+  });
+
+  test('batch cancellation reaches an armed navigation wait and stops later steps', async () => {
+    const { page, handlers, send } = navigationFixture(() => result);
+    const controller = new AbortController();
+    const pending = page.batch(
+      [
+        { action: 'wait', waitFor: 'navigation', timeout: 1000 },
+        { action: 'goto', url: destination },
+      ],
+      { signal: controller.signal, onFail: 'continue' }
+    );
+    await Bun.sleep(10);
+    expect(handlers.size).toBeGreaterThan(0);
+    controller.abort(new Error('batch wait canceled'));
+
+    expect(await pending).toMatchObject({
+      success: false,
+      stoppedAtIndex: 0,
+      steps: [{ success: false, error: 'batch wait canceled', retryDecisionReason: 'cancelled' }],
+    });
+    expect(handlers.size).toBe(0);
+    expect(send.mock.calls.map(([method]) => method)).toEqual(['Page.getFrameTree']);
+  });
+
   test('binds an early redirected commit to the command reply even with pending frame metadata', async () => {
     const { page, handlers, send } = navigationFixture(
       (emit) => {

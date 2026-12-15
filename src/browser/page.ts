@@ -67,6 +67,7 @@ import {
   US_KEYBOARD,
 } from './keyboard.ts';
 import {
+  cancelPointerPress,
   getPointerViewport,
   type PointerPoint,
   verifyPointerReceiver,
@@ -513,14 +514,15 @@ export class Page {
 
   private actionDeadline?: number;
   private actionTargetGroup?: string;
-  /** Original pinned view for host ownership checks. */
-  private readonly downloadCDP: CDPClient;
+  /** Original pinned session for host ownership checks and bounded input cleanup. */
+  private readonly pinnedCDP: CDPClient;
   private actionSignal?: AbortSignal;
+  private navigationDispatch?: symbol;
   private readonly pageSubscriptions: Array<() => void> = [];
   private frameIdentityError?: import('../core/ports.ts').CapabilityError;
   private readonly recordingIo?: import('../actions/types.ts').RecordingIo;
   constructor(cdp: CDPClient, targetId: string, options: PageInitOptions = {}) {
-    this.downloadCDP = cdp;
+    this.pinnedCDP = cdp;
     this.capabilities = new CapabilityCache(
       options.browserGeneration ?? targetId,
       options.engineRevision
@@ -958,9 +960,8 @@ export class Page {
                   this.dropOopifSession(sessionId);
                 }
                 this.resetFrameState();
-                if (method === 'Target.detachedFromTarget' || method === 'Inspector.detached') {
-                  this.dispose();
-                }
+                // CDP ends the pinned session on both detach and crash.
+                this.dispose();
               } else {
                 this.dropOopifSession(lostSession);
               }
@@ -1227,7 +1228,7 @@ export class Page {
     const { timeout = DEFAULT_TIMEOUT } = options;
 
     await this.navigate(
-      options,
+      { ...options, allowSameDocument: false },
       async (budget) => {
         await this.cdp.send('Page.reload', undefined, undefined, budget);
       },
@@ -1249,11 +1250,14 @@ export class Page {
 
   private async navigateHistory(offset: -1 | 1, options: ActionOptions): Promise<void> {
     const { timeout = DEFAULT_TIMEOUT } = options;
+    const signal = options.signal ?? this.actionSignal;
+    signal?.throwIfAborted();
     const deadline = clockNow() + timeout;
     const history = await this.cdp.send<{
       currentIndex: number;
       entries: Array<{ id: number; url: string }>;
-    }>('Page.getNavigationHistory', undefined, undefined, { timeout });
+    }>('Page.getNavigationHistory', undefined, undefined, { timeout, signal });
+    signal?.throwIfAborted();
     const entry = history.entries[history.currentIndex + offset];
     if (!entry) return;
 
@@ -1273,13 +1277,31 @@ export class Page {
   }
 
   private async navigate(
-    options: ActionOptions & { expectedUrl?: string },
+    options: ActionOptions & { expectedUrl?: string; allowSameDocument?: boolean },
     trigger: NonNullable<Parameters<typeof waitForNav>[2]>,
     timeoutMessage: string
   ): Promise<void> {
+    (options.signal ?? this.actionSignal)?.throwIfAborted();
+    const navigation = Symbol();
     try {
-      if (!(await this.observeNavigation(options, trigger))) throw new TimeoutError(timeoutMessage);
+      const observed = await this.observeNavigation(
+        options,
+        (budget, stopWaiting) => {
+          this.navigationDispatch = navigation;
+          return trigger(budget, stopWaiting);
+        },
+        (timeout) => {
+          // A newer navigation on this Page may already own the browser load.
+          if (this.navigationDispatch === navigation) {
+            void this.cdp
+              .send('Page.stopLoading', undefined, undefined, { timeout })
+              .catch(() => {});
+          }
+        }
+      );
+      if (!observed) throw new TimeoutError(timeoutMessage);
     } finally {
+      if (this.navigationDispatch === navigation) this.navigationDispatch = undefined;
       // Even a lost command reply can leave the selected frame on an old document.
       this.resetFrameState();
     }
@@ -1505,6 +1527,7 @@ export class Page {
           ]);
           const isSpecialInput = tagName === 'input' && specialInputTypes.has(inputType);
 
+          if (isSpecialInput) await dispatch.captureBeforeInput();
           if (options.strictTarget) await this.verifyActionTarget(element);
           if (isSpecialInput) {
             // Special inputs: set value directly + dispatch events
@@ -1530,6 +1553,7 @@ export class Page {
               await this.settleKeyboardFocus(element, dispatch);
             }
             await this.selectEditableContent(objectId);
+            await dispatch.captureBeforeInput();
             if (options.strictTarget) await this.verifyActionTarget(element, true);
 
             if (value === '') {
@@ -1640,6 +1664,7 @@ export class Page {
           if (options.strictTarget) await this.settleKeyboardFocus(element, dispatch);
           const beforeState = await this.readEditableState(objectId);
 
+          if (text.length > 0) await dispatch.captureBeforeInput();
           for (const char of text) {
             if (options.strictTarget) await this.verifyActionTarget(element, true);
             const def = US_KEYBOARD[char];
@@ -1971,6 +1996,7 @@ export class Page {
 
           const isForm = isFormElement.result.value;
           const submit = async () => {
+            if (isForm) await dispatch.captureBeforeInput();
             await this.verifyActionTarget(element);
             if (isForm) {
               await dispatch.send(
@@ -1988,6 +2014,8 @@ export class Page {
               await this.cdp.send('DOM.focus', { objectId });
               if (method === 'enter') {
                 if (options.strictTarget) await this.settleKeyboardFocus(element, dispatch);
+                await dispatch.captureBeforeInput();
+                if (options.strictTarget) await this.verifyActionTarget(element, true);
                 await this.pressInternal('Enter', undefined, dispatch);
               } else {
                 await this.verifyActionTarget(element);
@@ -2076,6 +2104,7 @@ export class Page {
       }
       const focusPos = await this.getElementPosition({ objectId: element.objectId });
       if (focusPos) this.setLastActionPosition(focusPos.center, focusPos.bbox);
+      await dispatch.captureBeforeInput();
       await this.verifyActionTarget(element);
       await dispatch.send(
         () => this.cdp.send('DOM.focus', { objectId: element.objectId }),
@@ -2105,6 +2134,7 @@ export class Page {
               timeout: options.timeout ?? DEFAULT_TIMEOUT,
             });
             const point = await this.preparePointer(element);
+            await dispatch.captureBeforeInput();
             await this.checkPointer(element, point);
             await this.movePointer(point, dispatch, true);
           } catch (error) {
@@ -3576,9 +3606,12 @@ export class Page {
   }
 
   private async observeNavigation(
-    options: ActionOptions & { expectedUrl?: string },
-    trigger?: Parameters<typeof waitForNav>[2]
+    options: ActionOptions & { expectedUrl?: string; allowSameDocument?: boolean },
+    trigger?: Parameters<typeof waitForNav>[2],
+    onCancel?: (timeout: number) => void
   ): Promise<boolean> {
+    const signal = options.signal ?? this.actionSignal;
+    signal?.throwIfAborted();
     const timeout = Math.max(
       0,
       Math.min(options.timeout ?? DEFAULT_TIMEOUT, (this.actionDeadline ?? Infinity) - clockNow())
@@ -3589,8 +3622,11 @@ export class Page {
         this.cdp,
         {
           timeout,
+          signal,
+          onCancel,
           waitUntil: options.waitUntil,
           expectedUrl: options.expectedUrl,
+          allowSameDocument: options.allowSameDocument,
           targetId: this._targetId,
         },
         trigger
@@ -4673,7 +4709,7 @@ export class Page {
         admit();
         return adapter.capture(
           {
-            cdp: this.downloadCDP,
+            cdp: this.pinnedCDP,
             targetId: this.targetId,
             trigger: async () => {
               admit();
@@ -6010,6 +6046,12 @@ export class Page {
         if (!match) throw new TargetIdentityError('replaced', 'Strict ref is no longer live');
         refs.set(selector, await this.resolveObjectId(match.nodeId, this.actionTargetGroup));
       }
+      if (refs.size && strictTarget === true) {
+        throw new TargetIdentityError(
+          'ambiguous_target',
+          'Strict ref selectors require a record-specific strictTarget.within scope'
+        );
+      }
       const match = await this.sampleActionElement(list, strictTarget, option, refs);
       if (match) return match;
     } else if (list.length !== runtime.length) {
@@ -6724,6 +6766,7 @@ export class Page {
     // Keep the legacy background activation for ordinary clicks. Strict clicks
     // use native input only after the same receiver proof as a visible tab.
     if (result.value === 'hidden' && !options.strictTarget) {
+      await dispatch.captureBeforeInput();
       await this.verifyActionTarget(control ?? element);
       await dispatch.send(
         () =>
@@ -6756,9 +6799,10 @@ export class Page {
     const point = await this.preparePointer(element);
     await check(point);
     await this.movePointer(point, dispatch);
+    await dispatch.captureBeforeInput();
     await check(point);
-    for (const type of ['mousePressed', 'mouseReleased'] as const) {
-      await dispatch.send(
+    const sendMouse = (type: 'mousePressed' | 'mouseReleased') =>
+      dispatch.send(
         () =>
           this.cdp.send('Input.dispatchMouseEvent', {
             ...point,
@@ -6770,6 +6814,31 @@ export class Page {
           }),
         type
       );
+    let pressed = false;
+    try {
+      await sendMouse('mousePressed');
+      pressed = true;
+      // A mousedown handler can rekey or replace a retained target.
+      await check(point);
+      await sendMouse('mouseReleased');
+    } catch (error) {
+      if (pressed || dispatch.state === 'uncertain') {
+        // Cleanup uses the original pinned session so an expired action or
+        // aborted signal cannot suppress clearing the pressed pointer.
+        await dispatch
+          .send(
+            () =>
+              cancelPointerPress((method, params) =>
+                this.pinnedCDP.send(method, params, undefined, { timeout: 500 })
+              ),
+            'mouseCanceled',
+            { effectful: false }
+          )
+          .catch(() => {
+            reportDiagnostic('warn', 'action', 'Could not clear the pressed pointer');
+          });
+      }
+      throw error;
     }
   }
 

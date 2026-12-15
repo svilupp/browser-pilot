@@ -3473,6 +3473,7 @@ export function waitForElement(cdp: CDPClient, selector: string, options?: WaitO
 // @public
 export function waitForNavigation(cdp: CDPClient, options?: NavigationOptions & {
     targetId?: string;
+    onCancel?: (timeout: number) => void;
 }, trigger?: NavigationTrigger): Promise<WaitResult>;
 
 // @public
@@ -3656,9 +3657,9 @@ export interface WorkflowSummary {
 // Warnings were encountered during analysis:
 //
 // dist/index.d.ts:384:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
-// dist/page-CdaznR9B.d.ts:1511:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
-// dist/page-CdaznR9B.d.ts:1512:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
-// dist/page-CdaznR9B.d.ts:1513:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
+// dist/page-BzHk_i8V.d.ts:1514:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
+// dist/page-BzHk_i8V.d.ts:1515:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
+// dist/page-BzHk_i8V.d.ts:1516:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
 // dist/providers.d.ts:79:9 - (ae-forgotten-export) The symbol "LocalBrowserCandidate" needs to be exported by the entry point index.d.ts
 // dist/providers.d.ts:80:9 - (ae-forgotten-export) The symbol "LocalDiscoveryFailure" needs to be exported by the entry point index.d.ts
 

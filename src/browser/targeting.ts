@@ -146,7 +146,9 @@ function bpActionTarget(selectors, within, strict, option, refs, allowOpacityZer
     const scopes = within ? bpQueryAll(document, within) : [document];
     if (scopes.length > 1) return ambiguity('Strict target scope matches more than one container', scopes);
     const scope = scopes[0];
-    if (!scope) return null;
+    if (!scope) return refs.length
+      ? { status: 'replaced', message: 'Strict ref record scope is no longer present' }
+      : null;
 
     let element;
     const matched = [];
@@ -165,7 +167,12 @@ function bpActionTarget(selectors, within, strict, option, refs, allowOpacityZer
         continue;
       }
       if (candidates.length > 1) return ambiguity('Selector matches more than one eligible element: ' + locator.selector, candidates);
-      if (!candidates.length) continue;
+      if (!candidates.length) {
+        if (locator.refIndex !== undefined) {
+          return { status: 'replaced', message: 'Strict ref no longer matches its record scope' };
+        }
+        continue;
+      }
       if (element && element !== candidates[0]) {
         return ambiguity('Strict target selectors match different elements', [element, candidates[0]]);
       }

@@ -13,7 +13,7 @@ import { targetingProblem } from './strict-target.ts';
  * Batch action executor
  */
 
-import { actionObservers } from '../browser/action-dispatch.ts';
+import { type ActionObserver, actionObservers } from '../browser/action-dispatch.ts';
 import {
   getHighlightLabel,
   injectActionHighlight,
@@ -426,7 +426,7 @@ export class BatchExecutor {
             if (!signal?.aborted) stepResult.failureReason = 'timeout';
             break;
           }
-          const prepared = await prepareObservation(this.page, step, deadline, signal);
+          const prepared = prepareObservation(this.page, step, deadline, signal);
           const attemptNumber = attempt + 1;
           const actionId = createActionId(executionId, i, attempt);
           let actionError: Error | undefined;
@@ -466,7 +466,7 @@ export class BatchExecutor {
                 Math.min(actionTimeout, left),
                 deadline,
                 signal,
-                prepared?.arm
+                prepared?.observer
               );
             } catch (error) {
               actionError = error instanceof Error ? error : new Error(String(error));
@@ -617,8 +617,9 @@ export class BatchExecutor {
           (stepResult.failureReason === 'ambiguous_target' ||
             stepResult.failureReason === 'replaced' ||
             stepResult.outcomeStatus === 'unsafe_to_retry' ||
-            ((onFail === 'stop' || step.strictTarget !== undefined || step.dangerous) &&
-              !step.optional)))
+            onFail === 'stop' ||
+            step.strictTarget !== undefined ||
+            step.dangerous))
       ) {
         stoppedAtIndex = i;
         break;
@@ -626,9 +627,9 @@ export class BatchExecutor {
     }
 
     const totalDurationMs = clockNow() - startTime;
-    const allSuccess =
-      stoppedAtIndex === undefined &&
-      results.every((result) => result.success || steps[result.index]?.optional);
+    // A confirmed optional miss already returned a skipped action. Never
+    // waive a rejected write, failed assertion or transport error here.
+    const allSuccess = stoppedAtIndex === undefined && results.every((result) => result.success);
     let recordingManifest: string | undefined;
     if (recording) {
       recordingManifest = await this.writeRecordingManifest(
@@ -849,7 +850,7 @@ export class BatchExecutor {
     timeout: number,
     deadline: number,
     signal?: AbortSignal,
-    armObservation?: () => void
+    observer?: ActionObserver
   ): Promise<{
     selectorUsed?: string;
     value?: unknown;
@@ -868,7 +869,7 @@ export class BatchExecutor {
       ...(signal ? { signal } : {}),
     };
     const observed = <T extends object>(options: T): T => {
-      if (armObservation) actionObservers.set(options, armObservation);
+      if (observer) actionObservers.set(options, observer);
       return options;
     };
     if (
@@ -882,15 +883,20 @@ export class BatchExecutor {
         'submit',
         'press',
         'shortcut',
+        'focus',
+        'hover',
       ].includes(step.action)
     ) {
-      armObservation?.();
+      if (observer) {
+        await observer.capture();
+        observer.arm();
+      }
     }
 
     switch (step.action) {
       case 'goto': {
         if (!step.url) throw new Error('goto requires url');
-        await this.page.goto(step.url, { timeout, optional, waitUntil: step.waitUntil });
+        await this.page.goto(step.url, { ...actionOptions, waitUntil: step.waitUntil });
         return {};
       }
 
@@ -1051,7 +1057,7 @@ export class BatchExecutor {
 
       case 'focus': {
         if (!step.selector) throw new Error('focus requires selector');
-        await this.page.focus(step.selector, actionOptions);
+        await this.page.focus(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
@@ -1060,7 +1066,7 @@ export class BatchExecutor {
 
       case 'hover': {
         if (!step.selector) throw new Error('hover requires selector');
-        await this.page.hover(step.selector, actionOptions);
+        await this.page.hover(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
@@ -1105,7 +1111,7 @@ export class BatchExecutor {
           return {};
         }
         if (step.waitFor === 'navigation') {
-          await this.page.waitForNavigation({ timeout, optional, waitUntil: step.waitUntil });
+          await this.page.waitForNavigation({ ...actionOptions, waitUntil: step.waitUntil });
           return {};
         }
         if (step.waitFor === 'networkIdle') {

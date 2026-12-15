@@ -71,7 +71,7 @@ export function observationConfigError(options: ObservationOptions): string | un
   return undefined;
 }
 
-export async function prepareObservation(
+export function prepareObservation(
   page: Page,
   options: ObservationOptions,
   deadline: number,
@@ -80,49 +80,52 @@ export async function prepareObservation(
   const conditions = conditionsFor(options);
   if (conditions.length === 0 && options.observeTimeoutMs === undefined) return undefined;
 
-  const budget = { deadline, signal };
-  const beforeMatches = new Map<Condition, boolean>();
-  const beforeState = await captureBeforeState(page, conditions, budget);
-  const beforeSignature = conditions.some(
-    (c) => c.kind === 'stateSignatureChanges' && c.mode !== 'structure'
-  )
-    ? await captureStateSignature(page, budget)
-    : undefined;
-  const beforeStructureSignature = conditions.some(
-    (c) => c.kind === 'stateSignatureChanges' && c.mode === 'structure'
-  )
-    ? await readStructureSignature(page, budget).catch(() => undefined)
-    : undefined;
-  if (options.dangerous) {
-    const seen = new Map<string, boolean | undefined>();
-    for (const condition of [...(options.expectAll ?? []), ...(options.expectAny ?? [])]) {
-      if (
-        !hasScopedState(condition) ||
-        condition.kind === 'textChanges' ||
-        condition.kind === 'fieldChanged'
-      )
-        continue;
-      const key = JSON.stringify(condition);
-      if (!seen.has(key)) {
-        const before = await evaluateCondition(condition, page, { budget });
-        seen.set(key, before.incomplete ? undefined : before.matched);
-      }
-      const matched = seen.get(key);
-      if (matched !== undefined) beforeMatches.set(condition, matched);
-    }
-  }
-
   const source = pageObservation.get(page);
   const window = source?.tracker.open(source.frame());
-  const context: ConditionContext = {
-    beforeState,
-    beforeSignature,
-    beforeStructureSignature,
-    beforeMatches,
-    networkWindow: window,
-  };
+  const context: ConditionContext = { networkWindow: window };
   return {
-    arm: () => window?.arm(),
+    observer: {
+      capture: async () => {
+        const budget = { deadline, signal };
+        const beforeMatches = new Map<Condition, boolean>();
+        const beforeState = await captureBeforeState(page, conditions, budget);
+        const beforeSignature = conditions.some(
+          (c) => c.kind === 'stateSignatureChanges' && c.mode !== 'structure'
+        )
+          ? await captureStateSignature(page, budget)
+          : undefined;
+        const beforeStructureSignature = conditions.some(
+          (c) => c.kind === 'stateSignatureChanges' && c.mode === 'structure'
+        )
+          ? await readStructureSignature(page, budget).catch(() => undefined)
+          : undefined;
+        if (options.dangerous) {
+          const seen = new Map<string, boolean | undefined>();
+          for (const condition of [...(options.expectAll ?? []), ...(options.expectAny ?? [])]) {
+            if (
+              !hasScopedState(condition) ||
+              condition.kind === 'textChanges' ||
+              condition.kind === 'fieldChanged'
+            )
+              continue;
+            const key = JSON.stringify(condition);
+            if (!seen.has(key)) {
+              const before = await evaluateCondition(condition, page, { budget });
+              seen.set(key, before.incomplete ? undefined : before.matched);
+            }
+            const matched = seen.get(key);
+            if (matched !== undefined) beforeMatches.set(condition, matched);
+          }
+        }
+        Object.assign(context, {
+          beforeState,
+          beforeSignature,
+          beforeStructureSignature,
+          beforeMatches,
+        });
+      },
+      arm: () => window?.arm(),
+    },
     close: () => {
       if (window) source?.tracker.close(window);
     },

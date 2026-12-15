@@ -272,8 +272,8 @@ const result = await page.batch([
   { action: 'click', selector: '#main-action' },
 ]);
 
-// If cookie banner doesn't exist, step 0 returns success: false
-// but execution continues, and overall result can still be success: true
+// An absent banner is skipped before input. A rejected or uncertain
+// dangerous write stops the workflow even with optional: true.
 ```
 
 ## Timeouts

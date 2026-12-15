@@ -65,6 +65,34 @@ test('exec and run verify one scoped write with retries disabled', async () => {
       });
     }
 
+    // An absent optional target may be skipped, a submitted write cannot.
+    site.posts.clear();
+    site.orders.clear();
+    site.response.status = 503;
+    await exec([{ action: 'goto', url: `${site.base}/orders` }]);
+    const optionalSave = { ...JSON.parse(recipe)[0], optional: true };
+    const dependent = { action: 'evaluate', value: "window.log.push('dependent')" };
+    await Bun.write(file, JSON.stringify([optionalSave, dependent]));
+    const rejected = await cli('run', file, '-s', 'orders', '--on-fail', 'continue');
+    expect(rejected.exitCode).toBe(1);
+    expect(rejected.json).toMatchObject({
+      success: false,
+      stoppedAtIndex: 0,
+      steps: [{ success: false, outcomeStatus: 'failed', dispatchState: 'dispatched' }],
+    });
+    expect((await exec([{ action: 'evaluate', value: 'window.log' }])).json).toMatchObject({
+      steps: [{ result: ['42'] }],
+    });
+    expect([...site.posts]).toEqual([['42', 1]]);
+    await Bun.write(file, JSON.stringify([{ ...optionalSave, selector: '.absent' }, dependent]));
+    const absent = await cli('run', file, '-s', 'orders');
+    expect(absent.exitCode).toBe(0);
+    expect(absent.json).toMatchObject({
+      success: true,
+      steps: [{ dispatchState: 'not_dispatched' }, { success: true }],
+    });
+    expect([...site.posts]).toEqual([['42', 1]]);
+
     // Match both rows. Neither the refusal nor a subsequent read may cause another write.
     site.posts.clear();
     await Bun.write(file, recipe.replace("[data-order-id='42']", '[data-order-id]'));

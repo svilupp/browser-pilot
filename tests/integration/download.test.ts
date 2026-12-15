@@ -274,6 +274,8 @@ test('rejects oversized Chrome downloads and removes private staging', async () 
   expect(requests.limited).toBe(1);
   expect(stagingPaths).toHaveLength(1);
   await expect(lstat(stagingPaths[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
+  await Bun.sleep(150);
+  await expect(lstat(stagingPaths[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
   console.log('Download byte limit', {
     triggers,
     requests: requests.limited,

@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { FakeClock } from '../../src/adapters/memory/index.ts';
 import { createNodeDownloadAdapter } from '../../src/adapters/node/index.ts';
 import type { CDPClient } from '../../src/cdp/client.ts';
@@ -15,8 +15,7 @@ const firstGuid = '00000000-0000-4000-8000-000000000001';
 const secondGuid = '00000000-0000-4000-8000-000000000002';
 const frame = 'page-frame';
 
-function fixture(maxBytes?: number) {
-  const context = randomUUID();
+function fixture(maxBytes?: number, context = randomUUID()) {
   const onAny = new Set<Parameters<CDPClient['onAny']>[0]>();
   const preparing = Promise.withResolvers<void>();
   const cancelling = Promise.withResolvers<void>();
@@ -28,6 +27,7 @@ function fixture(maxBytes?: number) {
   let directory = '';
   let configGate: Promise<void> | undefined;
   let deferCancellation = false;
+  const denyErrors: Error[] = [];
   const emit = (method: string, params: Record<string, unknown>, session?: string) => {
     for (const handler of onAny) handler(method, params, session);
   };
@@ -53,6 +53,7 @@ function fixture(maxBytes?: number) {
             preparing.resolve();
             await configGate;
           }
+          if (params?.['behavior'] === 'deny' && denyErrors.length > 0) throw denyErrors.shift();
           return {};
         case 'Browser.cancelDownload':
           if (!deferCancellation)
@@ -74,6 +75,7 @@ function fixture(maxBytes?: number) {
   return {
     adapter,
     page,
+    context,
     calls,
     onAny,
     get directory() {
@@ -88,6 +90,9 @@ function fixture(maxBytes?: number) {
     },
     stallConfiguration(gate: Promise<void>) {
       configGate = gate;
+    },
+    failDenials(...errors: Error[]) {
+      denyErrors.push(...errors);
     },
     begin(guid: string, frameId = frame, session?: string) {
       emit(
@@ -105,6 +110,7 @@ function fixture(maxBytes?: number) {
 async function expectCleanup(f: ReturnType<typeof fixture>) {
   expect(f.onAny.size).toBe(0);
   await expect(lstat(f.directory)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(lstat(dirname(f.directory))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(f.calls.at(-1)).toEqual({
     method: 'Browser.setDownloadBehavior',
     params: { behavior: 'deny', eventsEnabled: false },
@@ -200,7 +206,7 @@ test('host deadline beats delayed setup and releases staging when Chrome replies
   await expect(download).rejects.toMatchObject({ capability: 'deadline' });
   expect(triggers).toBe(0);
   setup.resolve();
-  await waitUntil(() => !existsSync(f.directory), { interval: 5 });
+  await waitUntil(() => !existsSync(dirname(f.directory)), { interval: 5 });
   await expectCleanup(f);
   expect(clock.pendingSleeps).toBe(0);
   expect(triggers).toBe(0);
@@ -233,7 +239,7 @@ test.each([
   await cancelling;
   expect(existsSync(f.directory)).toBe(true);
   f.progress(firstGuid, { state: 'canceled' });
-  await waitUntil(() => !existsSync(f.directory), { interval: 5 });
+  await waitUntil(() => !existsSync(dirname(f.directory)), { interval: 5 });
   await expectCleanup(f);
   expect(f.calls).toContainEqual({
     method: 'Browser.cancelDownload',
@@ -296,6 +302,109 @@ test('keeps staging until a canceled oversized transfer stops writing', async ()
     capability: 'download',
     message: 'Download exceeds the 1-byte limit',
   });
+  await expectCleanup(f);
+});
+
+test('removes staging recreated after Chrome reports a terminal download', async () => {
+  const f = fixture(1);
+  const result = f.page
+    .waitForDownload(
+      async () => {
+        f.begin(firstGuid);
+        f.progress(firstGuid, { state: 'canceled', totalBytes: 2 });
+      },
+      { adapter: f.adapter, timeout: 3000 }
+    )
+    .catch((error: unknown) => error);
+  await f.preparing;
+  await waitUntil(() => !existsSync(f.directory), { interval: 5 });
+  try {
+    expect((await lstat(dirname(f.directory))).isDirectory()).toBe(true);
+    await mkdir(f.directory, { recursive: true, mode: 0o700 });
+    await writeFile(join(f.directory, `${firstGuid}.crdownload`), Uint8Array.of(1, 2));
+    expect(await result).toMatchObject({
+      capability: 'download',
+      message: 'Download exceeds the 1-byte limit',
+    });
+    await expectCleanup(f);
+  } finally {
+    await rm(f.directory, { recursive: true, force: true });
+  }
+});
+
+test('retries failed cleanup before another capture can use the context', async () => {
+  const f = fixture();
+  const denyError = new Error('Chrome deny failed');
+  f.failDenials(denyError, denyError);
+  let triggers = 0;
+  const capture = (guid: string) =>
+    f.page.waitForDownload(
+      async () => {
+        triggers++;
+        f.begin(guid);
+        await writeFile(join(f.directory, guid), 'exact');
+        f.progress(guid);
+      },
+      { adapter: f.adapter }
+    );
+  expect(await capture(firstGuid).catch((error: unknown) => error)).toBe(denyError);
+  const formerDirectory = f.directory;
+  await expect(lstat(formerDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+
+  const other = fixture(undefined, f.context);
+  const blocked = await other.page
+    .waitForDownload(
+      async () => {
+        triggers++;
+        throw new Error('Another connection must stay fenced');
+      },
+      { adapter: other.adapter }
+    )
+    .catch((error: unknown) => error);
+  expect(blocked).toMatchObject({ capability: 'download' });
+  expect(other.calls.some((call) => call.method === 'Browser.setDownloadBehavior')).toBe(false);
+
+  expect(await capture(secondGuid).catch((error: unknown) => error)).toBe(denyError);
+  expect(triggers).toBe(1);
+  const recovered = await capture(secondGuid);
+  expect(new TextDecoder().decode(await recovered.content())).toBe('exact');
+  expect(triggers).toBe(2);
+  expect(
+    f.calls
+      .filter((call) => call.method === 'Browser.setDownloadBehavior')
+      .map((call) => call.params?.['behavior'])
+  ).toEqual(['allowAndName', 'deny', 'deny', 'deny', 'allowAndName', 'deny']);
+  await expect(lstat(dirname(formerDirectory))).rejects.toMatchObject({ code: 'ENOENT' });
+  await expectCleanup(f);
+});
+
+test('preserves the trigger error when staging cleanup also fails', async () => {
+  const f = fixture();
+  const primary = new Error('Trigger failed');
+  f.failDenials(new Error('Chrome deny also failed'));
+  const rejected = await f.page
+    .waitForDownload(
+      async () => {
+        f.begin(firstGuid);
+        f.progress(firstGuid);
+        throw primary;
+      },
+      { adapter: f.adapter }
+    )
+    .catch((error: unknown) => error);
+  expect(rejected).toBe(primary);
+  await expect(lstat(f.directory)).rejects.toMatchObject({ code: 'ENOENT' });
+  const oldRoot = dirname(f.directory);
+  const recovered = await f.page.waitForDownload(
+    async () => {
+      f.begin(secondGuid);
+      await writeFile(join(f.directory, secondGuid), 'recovered');
+      f.progress(secondGuid);
+    },
+    { adapter: f.adapter }
+  );
+  expect(new TextDecoder().decode(await recovered.content())).toBe('recovered');
+  await expect(lstat(oldRoot)).rejects.toMatchObject({ code: 'ENOENT' });
   await expectCleanup(f);
 });
 

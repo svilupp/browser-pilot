@@ -15,6 +15,20 @@ interface Viewport {
 
 type Send = (method: string, params?: Record<string, unknown>) => Promise<unknown>;
 
+/** Chromium clears the pressed mouse and capture state on a buttonless move. */
+export function cancelPointerPress(send: Send): Promise<unknown> {
+  // Keep the move outside the viewport. A mouseReleased event can still click
+  // the captured element, even offscreen or with clickCount set to zero.
+  return send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: -1,
+    y: -1,
+    button: 'none',
+    buttons: 0,
+    modifiers: 0,
+  });
+}
+
 export async function getPointerViewport(send: Send): Promise<Viewport> {
   const { cssLayoutViewport: viewport, cssVisualViewport: visual } = (await send(
     'Page.getLayoutMetrics'

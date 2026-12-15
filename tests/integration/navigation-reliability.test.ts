@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { withinBudget } from '../../src/core/budget.ts';
 import { createTestHarness, destroyHarness, type TestHarness } from '../utils/harness.ts';
 
 function createNavigationFixture() {
@@ -69,6 +70,74 @@ afterAll(async () => {
 });
 
 const url = (path: string) => new URL(path, fixture.server.url).href;
+
+test('canceling an in-flight batch goto stops the pending navigation before it commits', async () => {
+  const page = await harness.browser.newPage();
+  const controlUrl = url('/cancellation-control');
+  await page.goto(controlUrl, { timeout: 2000 });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  let requests = 0;
+  const delayed = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch() {
+      requests++;
+      started.resolve();
+      await release.promise;
+      return Response.redirect(url('/late-navigation'));
+    },
+  });
+  const cdp = page.cdpClient;
+  let requestId: unknown;
+  const sent = (params: Record<string, unknown>) => {
+    const request = params['request'] as { url?: string } | undefined;
+    if (request?.url === delayed.url.href) requestId = params['requestId'];
+  };
+  const failed = (params: Record<string, unknown>) => {
+    if (requestId && params['requestId'] === requestId && params['canceled'] === true)
+      stopped.resolve();
+  };
+  cdp.on('Network.requestWillBeSent', sent);
+  cdp.on('Network.loadingFailed', failed);
+  try {
+    const controller = new AbortController();
+    const pending = page.batch(
+      [
+        { action: 'goto', url: delayed.url.href, timeout: 5000 },
+        { action: 'goto', url: url('/after-cancel') },
+      ],
+      { signal: controller.signal, onFail: 'continue' }
+    );
+    await withinBudget(started.promise, { timeout: 2000 });
+    controller.abort(new Error('batch navigation canceled'));
+    await withinBudget(stopped.promise, { timeout: 1000 });
+    release.resolve();
+
+    expect(await pending).toMatchObject({
+      success: false,
+      stoppedAtIndex: 0,
+      steps: [
+        {
+          success: false,
+          attempts: 1,
+          error: 'batch navigation canceled',
+          retryDecisionReason: 'cancelled',
+        },
+      ],
+    });
+    expect(await page.url()).toBe(controlUrl);
+    expect(requests).toBe(1);
+    expect(fixture.requests.has('GET /late-navigation')).toBe(false);
+    expect(fixture.requests.has('GET /after-cancel')).toBe(false);
+  } finally {
+    release.resolve();
+    cdp.off('Network.requestWillBeSent', sent);
+    cdp.off('Network.loadingFailed', failed);
+    await delayed.stop(true);
+  }
+});
 
 test('goto rejects a refused loopback connection and an attachment download', async () => {
   const page = await harness.browser.newPage();

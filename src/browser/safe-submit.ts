@@ -105,7 +105,7 @@ export async function submitAndVerify(
   if (signal?.aborted || remainingTime(actionDeadline) === 0)
     return refusal('Submit cancelled or timed out before dispatch');
 
-  const prepared = await prepareObservation(page, options, actionDeadline, signal);
+  const prepared = prepareObservation(page, options, actionDeadline, signal);
   try {
     const remaining = remainingTime(actionDeadline);
     if (signal?.aborted || remaining === 0)
@@ -117,7 +117,7 @@ export async function submitAndVerify(
       strictTarget: options.strictTarget ?? (dangerous ? true : undefined),
       signal,
     };
-    if (prepared) actionObservers.set(submitOptions, prepared.arm);
+    if (prepared) actionObservers.set(submitOptions, prepared.observer);
     let submitted = false;
     let error: string | undefined;
     page.resetLastActionReceipt?.();

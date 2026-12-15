@@ -148,6 +148,31 @@ describe('Page.dispose / close (BUG A: listener leak)', () => {
     expect(mockClient.anyHandlers).toHaveLength(0);
   });
 
+  for (const ended of ['detach', 'crash']) {
+    it(`rejects a pending idle wait when its target ends by ${ended}`, async () => {
+      const mockClient = createMockCDPClient();
+      const page = new Page(mockClient.client, 'target-A');
+      await page.init();
+      const emit = (method: string, params: Record<string, unknown>) => {
+        for (const handler of [...mockClient.anyHandlers])
+          handler(method, params, 'page-A-session');
+      };
+      emit('Network.requestWillBeSent', {
+        requestId: 'upload',
+        frameId: 'A',
+        request: { method: 'POST', url: 'https://fixture.test/submit' },
+      });
+      const started = performance.now();
+      const waiting = page.waitForNetworkIdle({ timeout: 2000, idleTime: 30 });
+      if (ended === 'crash') emit('Inspector.targetCrashed', {});
+      else emitDetach(mockClient.anyHandlers, 'page-A-session');
+      await expect(waiting).rejects.toThrow();
+      expect(performance.now() - started).toBeLessThan(700);
+      expect(page.getNetworkIdleDiagnostics()?.incomplete).toBe(true);
+      expect(mockClient.anyHandlers).toHaveLength(0);
+    });
+  }
+
   it('a disposed page ignores later attach events (no registry writes)', async () => {
     const mockClient = createMockCDPClient();
     const page = new Page(mockClient.client, 'target-A');

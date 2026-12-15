@@ -192,7 +192,7 @@ export interface Step {
   /** Step-specific timeout override (ms) */
   timeout?: number;
 
-  /** Should this step's failure be ignored? */
+  /** Allow an absent target to be skipped before input. Failed writes still fail the batch. */
   optional?: boolean;
 
   /** Submit method; enter+click selects one dispatch and never sends both. */
