@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking changes
+
+- Browser writes verify the intended control and stop without replay when the outcome
+  is uncertain. Dangerous actions require positive outcome evidence. Snapshot refs
+  may be absent, strict refs require record scope, and downloads require a host
+  adapter. ([#40](https://github.com/svilupp/browser-pilot/pull/40))
+
 ## [0.10.0] - 2026-12-15
 
 ### Added
