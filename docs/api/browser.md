@@ -168,11 +168,12 @@ const sessionId = browser.sessionId;
 
 ### metadata
 
-Get provider-specific metadata.
+Get provider-specific metadata. It can include sensitive viewer URLs. Keep
+these out of logs and use [live preview links](../providers.md#live-preview-links)
+for on-demand access.
 
 ```typescript
-console.log(browser.metadata);
-// { debugUrl: "https://...", liveUrl: "https://..." }
+const status = browser.metadata?.['status'];
 ```
 
 ### isConnected

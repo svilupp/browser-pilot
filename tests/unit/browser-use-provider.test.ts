@@ -47,6 +47,44 @@ describe('BrowserUseProvider', () => {
     };
   }
 
+  test('requests the current session-wide viewer with explicit opt-in', async () => {
+    const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
+    const session = makeSession();
+    mockFetch(session);
+    await expect(provider.getLiveView(' ', { interactive: true })).rejects.toThrow('session ID');
+    await expect(provider.getLiveView(session.id, {})).rejects.toThrow('--interactive');
+    for (const options of [
+      { targetId: 'tab' },
+      { mode: 'tab' as const },
+      { expiresInSeconds: 60 },
+    ]) {
+      await expect(
+        provider.getLiveView(session.id, { interactive: true, ...options })
+      ).rejects.toThrow('session-wide');
+    }
+    expect(await provider.getLiveView(session.id, { interactive: true })).toEqual({
+      access: 'interactive',
+      mode: 'session',
+      url: session.liveUrl,
+    });
+    expect(capturedUrl).toBe(`${BASE_URL}/browsers/${session.id}`);
+    expect(capturedInit).toMatchObject({
+      redirect: 'error',
+      headers: { 'X-Browser-Use-API-Key': FAKE_API_KEY },
+    });
+    for (const changes of [
+      { id: 'other' },
+      { status: 'stopped' },
+      { liveUrl: null },
+      { liveUrl: 'javascript:alert(1)' },
+    ]) {
+      mockFetch(makeSession(changes));
+      await expect(provider.getLiveView(session.id, { interactive: true })).rejects.toThrow(
+        'live view'
+      );
+    }
+  });
+
   // ── Session creation ────────────────────────────────────────────────
 
   describe('createSession', () => {

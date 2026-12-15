@@ -317,6 +317,8 @@ export type {
   CloudflareChromiumOptions,
   CloudflareEngine,
   CloudflareKitesurfOptions,
+  LiveView,
+  LiveViewOptions,
   ProviderConnection,
   ProviderId,
   ProviderSelection,

@@ -52,6 +52,34 @@ export interface Provider {
   createSession(options?: CreateSessionOptions): Promise<ProviderSession>;
   /** Resume an existing session by ID */
   resumeSession?(sessionId: string): Promise<ProviderSession>;
+  /** Get a sensitive viewer URL for an existing allocation without connecting to CDP. */
+  getLiveView?(sessionId: string, options: LiveViewOptions): Promise<LiveView>;
+}
+
+/** Viewer scope and permissions for an existing provider session. */
+export interface LiveViewOptions {
+  /** Exact CDP page target. Required by Cloudflare and Browserbase. */
+  targetId?: string;
+  /** Defaults to tab. Browser Use only offers a session-wide viewer. */
+  mode?: 'tab' | 'full' | 'devtools';
+  /** Allow a viewer with control. Otherwise require provider-enforced read-only access. */
+  interactive?: boolean;
+  /** Requested link lifetime in seconds. Does not extend the browser session. */
+  expiresInSeconds?: number;
+}
+
+/** A private, provider-hosted browser preview. */
+export interface LiveView {
+  /** Treat as a credential. Never persist this URL in session metadata or logs. */
+  url: string;
+  /** Interactive links can grant control to anyone who has the link. */
+  access: 'readonly' | 'interactive';
+  /** Browser Use returns its session viewer. Other providers support page-specific modes. */
+  mode: 'tab' | 'full' | 'devtools' | 'session';
+  /** The requested CDP page, absent for a session-wide viewer. */
+  targetId?: string;
+  /** Requested expiry. Cloudflare applies it to starting the viewer connection. */
+  expiresInSeconds?: number;
 }
 
 export interface CreateSessionOptions {

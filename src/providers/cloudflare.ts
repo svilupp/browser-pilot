@@ -1,10 +1,14 @@
 import { withinBudget } from '../core/budget.ts';
 import { CapabilityError, type SecretsPort } from '../core/ports.ts';
+import { isRecord } from '../utils/json.ts';
+import { liveViewPage, requestLiveView, validateLiveViewSession, viewerUrl } from './live-view.ts';
 import { normalizeProviderSelector } from './selector.ts';
 import type {
   CloudflareChromiumOptions,
   CloudflareEngine,
   ConnectOptions,
+  LiveView,
+  LiveViewOptions,
   Provider,
   ProviderReleaseResult,
   ProviderSession,
@@ -71,17 +75,26 @@ export function resolveCloudflareOptions(
       'provider-config',
       'Cloudflare provider conflicts with direct URL/header modes'
     );
-  const canonicalAccount = secrets?.get('CLOUDFLARE_ACCOUNT_ID');
-  const canonicalToken = secrets?.get('CLOUDFLARE_API_TOKEN');
-  const useCanonical = canonicalAccount !== undefined || canonicalToken !== undefined;
-  const accountId =
-    options.cloudflare?.accountId ??
-    (useCanonical ? canonicalAccount : secrets?.get('CF_ACCOUNT_ID'));
-  const apiKey = options.apiKey ?? (useCanonical ? canonicalToken : secrets?.get('CF_API_KEY'));
+  // Select one credential pair. Never fill a missing half from another account.
+  let accountId = options.cloudflare?.accountId;
+  let apiKey = options.apiKey;
+  for (const [accountName, tokenName] of [
+    ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN'],
+    ['CF_ACCOUNT_ID', 'CF_API_KEY'],
+    ['CLOUDFLARE_BROWSER_ACCOUNT_ID', 'CLOUDFLARE_BROWSER_API_TOKEN'],
+  ] as const) {
+    const account = secrets?.get(accountName);
+    const token = secrets?.get(tokenName);
+    if (account !== undefined || token !== undefined) {
+      accountId ??= account;
+      apiKey ??= token;
+      break;
+    }
+  }
   if (!accountId || !apiKey)
     throw new CapabilityError(
       'secrets',
-      'Cloudflare requires accountId and apiKey, or CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN (aliases CF_ACCOUNT_ID / CF_API_KEY).'
+      'Cloudflare requires accountId and apiKey, or CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN (aliases CF_ACCOUNT_ID / CF_API_KEY or CLOUDFLARE_BROWSER_ACCOUNT_ID / CLOUDFLARE_BROWSER_API_TOKEN).'
     );
   return {
     ...options.cloudflare,
@@ -144,6 +157,48 @@ export class CloudflareProvider implements Provider {
   private endpoint(sessionId: string): string {
     return `${this.base}/${encodeURIComponent(sessionId)}`;
   }
+
+  /** Generate a signed Browser Run link, read-only unless explicitly interactive. */
+  async getLiveView(sessionId: string, options: LiveViewOptions): Promise<LiveView> {
+    validateLiveViewSession(sessionId);
+    if (this.options.engine === 'kitesurf')
+      throw new Error('Cloudflare live view requires a Chromium allocation ID');
+    const page = liveViewPage(options, 3600);
+    const access = options.interactive === true ? 'interactive' : 'readonly';
+    const data = await requestLiveView(
+      'Cloudflare',
+      `${this.endpoint(sessionId)}/live_view`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.options.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          targetId: page.targetId,
+          mode: page.mode,
+          expiresInMs: page.expiresInSeconds * 1000,
+          guardrails: access === 'readonly' ? { mode: access } : undefined,
+        }),
+      },
+      this.options.timeout,
+      this.http
+    );
+    const confirmed = data['options'];
+    if (data['id'] !== page.targetId || !isRecord(confirmed) || confirmed['mode'] !== page.mode)
+      throw new Error('Cloudflare did not confirm the requested live view target and mode');
+    const guardrails = confirmed['guardrails'];
+    const confirmedAccess =
+      isRecord(guardrails) && guardrails['mode'] === 'readonly' ? 'readonly' : 'interactive';
+    if (confirmedAccess !== access)
+      throw new Error('Cloudflare did not confirm the requested live view access');
+    return {
+      ...page,
+      access,
+      url: viewerUrl(data['devtoolsFrontendUrl'], this.options.apiKey, 'https://live.browser.run'),
+    };
+  }
+
   private session(
     sessionId: string | undefined,
     owned: boolean,

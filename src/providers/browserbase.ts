@@ -6,8 +6,17 @@
 import type { Clock } from '../core/ports.ts';
 import { now } from '../runtime/clock.ts';
 import { isRecord } from '../utils/json.ts';
+import {
+  liveViewPage,
+  requestLiveView,
+  requireInteractive,
+  validateLiveViewSession,
+  viewerUrl,
+} from './live-view.ts';
 import type {
   CreateSessionOptions,
+  LiveView,
+  LiveViewOptions,
   Provider,
   ProviderReleaseResult,
   ProviderSession,
@@ -314,6 +323,29 @@ export class BrowserBaseProvider implements Provider {
       projectId,
       status: details.status,
     });
+  }
+
+  /** Select a single page from the provider's interactive debugger links. */
+  async getLiveView(sessionId: string, options: LiveViewOptions): Promise<LiveView> {
+    validateLiveViewSession(sessionId);
+    requireInteractive('Browserbase', options);
+    const page = liveViewPage(options, 21600);
+    if (page.mode === 'full') throw new Error('Browserbase supports only tab and devtools modes');
+    const data = await requestLiveView(
+      'Browserbase',
+      `${this.baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/debug?expiresIn=${page.expiresInSeconds}`,
+      { headers: this.headers(false) },
+      this.requestTimeoutMs
+    );
+    const pages = data['pages'];
+    // Top-level debugger URLs can point to a different tab.
+    const target: unknown = Array.isArray(pages)
+      ? pages.find((item: unknown) => isRecord(item) && item['id'] === page.targetId)
+      : undefined;
+    if (!isRecord(target))
+      throw new Error('Browserbase live view target not found. Check "bp targets".');
+    const key = page.mode === 'devtools' ? 'debuggerUrl' : 'debuggerFullscreenUrl';
+    return { ...page, access: 'interactive', url: viewerUrl(target[key], this.apiKey) };
   }
 
   /** Release a session by ID without opening a CDP connection; pending cleanup can be retried. */

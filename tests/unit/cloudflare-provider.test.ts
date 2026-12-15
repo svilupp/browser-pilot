@@ -26,6 +26,22 @@ function provider(responses: Array<Response | Error>, extra = {}) {
 }
 
 describe('Cloudflare provider contract', () => {
+  test('browser-specific credentials work as a pair and never complete a partial pair', async () => {
+    const values: Record<string, string> = {
+      CLOUDFLARE_BROWSER_ACCOUNT_ID: 'account',
+      CLOUDFLARE_BROWSER_API_TOKEN: 'browser-token',
+    };
+    const ports = { secrets: { get: (name: string) => values[name] } };
+    const p = createProvider({ provider: 'cloudflare' }, ports);
+    expect((await p.resumeSession!('allocation')).connection).toEqual({
+      kind: 'url',
+      url: ws,
+      headers: { Authorization: 'Bearer browser-token' },
+    });
+    values['CLOUDFLARE_ACCOUNT_ID'] = 'another';
+    expect(() => createProvider({ provider: 'cloudflare' }, ports)).toThrow('CLOUDFLARE_API_TOKEN');
+  });
+
   test('selector normalization distinguishes defaults from explicit constraints', () => {
     expect(normalizeProviderSelector('cloudflare')).toEqual({
       provider: 'cloudflare',
@@ -160,6 +176,111 @@ describe('Cloudflare provider contract', () => {
     expect(a).toMatchObject({ status: 'cleanup_pending' });
     expect(calls).toHaveLength(1);
     expect(await session.close()).toMatchObject({ status: 'already_released' });
+  });
+});
+
+describe('Cloudflare live view', () => {
+  const url = 'https://live.browser.run/ui/view?mode=tab&wss=signed';
+  const reply = {
+    id: 'tab-2',
+    options: { mode: 'tab', guardrails: { mode: 'readonly' } },
+    devtoolsFrontendUrl: url,
+    webSocketDebuggerUrl: 'wss://sensitive',
+  };
+
+  test('requests a short-lived read-only link for the exact target without allocating', async () => {
+    const { p, calls } = provider([Response.json(reply)]);
+    expect(await p.getLiveView('a/b', { targetId: 'tab-2' })).toEqual({
+      url,
+      mode: 'tab',
+      access: 'readonly',
+      expiresInSeconds: 300,
+      targetId: 'tab-2',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      url: `${base}/a%2Fb/live_view`,
+      init: {
+        method: 'POST',
+        redirect: 'error',
+        headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' },
+      },
+    });
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      targetId: 'tab-2',
+      mode: 'tab',
+      expiresInMs: 300000,
+      guardrails: { mode: 'readonly' },
+    });
+  });
+
+  test('only explicit interactive requests omit the guardrail', async () => {
+    const { p, calls } = provider([
+      Response.json({
+        ...reply,
+        options: { mode: 'full' },
+        devtoolsFrontendUrl: url.replace('mode=tab', 'mode=full'),
+      }),
+    ]);
+    const view = await p.getLiveView('id', {
+      targetId: 'tab-2',
+      mode: 'full',
+      interactive: true,
+      expiresInSeconds: 60,
+    });
+    expect(view.access).toBe('interactive');
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      targetId: 'tab-2',
+      mode: 'full',
+      expiresInMs: 60000,
+    });
+  });
+
+  test('rejects unsupported options before any request', async () => {
+    const { p, calls } = provider([]);
+    await expect(p.getLiveView(' ', { targetId: 'tab' })).rejects.toThrow('session ID');
+    await expect(p.getLiveView('id', {})).rejects.toThrow('target');
+    for (const expiresInSeconds of [59, 3601, 60.1]) {
+      await expect(p.getLiveView('id', { targetId: 'tab', expiresInSeconds })).rejects.toThrow(
+        'expiry'
+      );
+    }
+    expect(calls).toHaveLength(0);
+    const kite = provider([], { engine: 'kitesurf' });
+    await expect(kite.p.getLiveView('id', { targetId: 'tab' })).rejects.toThrow('Chromium');
+    expect(kite.calls).toHaveLength(0);
+  });
+
+  test('fails closed on mismatched target, mode, access, or an unsafe URL', async () => {
+    const { p: restricted } = provider([Response.json(reply)]);
+    await expect(
+      restricted.getLiveView('id', { targetId: 'tab-2', interactive: true })
+    ).rejects.toThrow('access');
+    for (const changes of [
+      { id: 'other' },
+      { options: { ...reply.options, mode: 'full' } },
+      { options: { mode: 'tab' } },
+      { devtoolsFrontendUrl: 'https://other.example/?jwt=signed' },
+      { devtoolsFrontendUrl: 'https://live.browser.run/?key=secret' },
+      { devtoolsFrontendUrl: 'wss://live.browser.run/' },
+    ]) {
+      const { p } = provider([Response.json({ ...reply, ...changes })]);
+      await expect(p.getLiveView('id', { targetId: 'tab-2' })).rejects.toThrow(/confirm|invalid/);
+    }
+  });
+
+  test('provider failures never echo the response, credentials or signed links', async () => {
+    for (const failure of [
+      new Error('secret'),
+      new Response('secret', { status: 403 }),
+      new Response('secret'),
+    ]) {
+      const { p, calls } = provider([failure]);
+      const error = await p.getLiveView('id', { targetId: 'tab-2' }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(Error);
+      expect(String(error)).not.toContain('secret');
+      expect(calls).toHaveLength(1);
+    }
   });
 });
 

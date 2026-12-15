@@ -3,8 +3,16 @@
  * https://browser-use.com/
  */
 
+import {
+  requestLiveView,
+  requireInteractive,
+  validateLiveViewSession,
+  viewerUrl,
+} from './live-view.ts';
 import type {
   CreateSessionOptions,
+  LiveView,
+  LiveViewOptions,
   Provider,
   ProviderReleaseResult,
   ProviderSession,
@@ -135,6 +143,26 @@ export class BrowserUseProvider implements Provider {
     }
 
     return this.toProviderSession(session);
+  }
+
+  /** Retrieve the current session viewer without reopening a CDP connection. */
+  async getLiveView(sessionId: string, options: LiveViewOptions): Promise<LiveView> {
+    validateLiveViewSession(sessionId);
+    requireInteractive('Browser Use', options);
+    if (
+      options.targetId !== undefined ||
+      options.mode !== undefined ||
+      options.expiresInSeconds !== undefined
+    )
+      throw new Error('Browser Use offers a session-wide viewer with provider-managed expiry only');
+    const data = await requestLiveView(
+      'Browser Use',
+      `${this.baseUrl}/browsers/${encodeURIComponent(sessionId)}`,
+      { headers: { 'X-Browser-Use-API-Key': this.apiKey } }
+    );
+    if (data['id'] !== sessionId || data['status'] !== 'active' || !data['liveUrl'])
+      throw new Error('Browser Use has no live viewer for this session');
+    return { mode: 'session', access: 'interactive', url: viewerUrl(data['liveUrl'], this.apiKey) };
   }
 
   private toProviderSession(session: BrowserUseSession): ProviderSession {

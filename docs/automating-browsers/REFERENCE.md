@@ -10,6 +10,7 @@ For simple, reusable, low-cost automation on top of browser-pilot, use the compa
 - Inspect page state: `snapshot`, `page`, `forms`, `text`, `diagnose`
 - Act in the browser: `exec`, `run`
 - Select an exact tab: `use-target`
+- Watch a cloud browser with [`bp live -s <name>`](../cli.md#live-preview). Use the initial Cloudflare Chromium tab for a read-only preview. Background tabs can stream blank frames. Browserbase and Browser Use require `--interactive`.
 - Capture a manual demo: `record`
 - Analyze behavior over time: `trace`
 - Exercise voice/media: `audio`

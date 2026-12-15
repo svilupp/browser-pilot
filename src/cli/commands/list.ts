@@ -17,6 +17,7 @@ import {
   type SessionData,
 } from '../session.ts';
 import { getSessionLogger, type LogEntry } from '../session-logger.ts';
+import { liveViewHint } from './live.ts';
 
 const HELP = `
 bp list - List sessions and view action logs
@@ -44,6 +45,7 @@ Examples:
   bp list -s voice-agent --log-tail 5  # Last 5 actions
   bp list -s voice-agent --log-path    # Get log file path for analysis
   bp list -s voice-agent --info        # Full session details + log stats
+  bp live -s shop                      # Print a private Cloudflare preview link
 
   # AI agent debugging workflow:
   cat $(bp list -s voice-agent --log-path)   # Read full action log
@@ -53,7 +55,6 @@ interface ListOptions {
   logPath?: boolean;
   logTail?: number;
   info?: boolean;
-  help?: boolean;
 }
 
 function parseListArgs(args: string[]): ListOptions {
@@ -74,8 +75,6 @@ function parseListArgs(args: string[]): ListOptions {
       }
     } else if (arg === '--info') {
       options.info = true;
-    } else if (arg === '-h' || arg === '--help') {
-      options.help = true;
     }
   }
 
@@ -98,15 +97,14 @@ function formatLogEntry(entry: LogEntry): string {
 
 export async function listCommand(
   args: string[],
-  globalOptions: { session?: string; format?: 'json' | 'pretty'; trace?: boolean }
+  globalOptions: { session?: string; format?: 'json' | 'pretty'; trace?: boolean; help?: boolean }
 ): Promise<void> {
-  const listOptions = parseListArgs(args);
-
-  if (listOptions.help) {
+  if (globalOptions.help) {
     console.log(HELP);
     return;
   }
 
+  const listOptions = parseListArgs(args);
   // Handle --log-path, --log-tail, --info (require a session)
   if (listOptions.logPath || listOptions.logTail !== undefined || listOptions.info) {
     let session: SessionData | null;
@@ -149,11 +147,13 @@ export async function listCommand(
 
     if (listOptions.info) {
       const stats = logger.getLogStats();
+      const liveViewCommand = liveViewHint(session);
 
       if (globalOptions.format === 'json') {
         output(
           {
             session,
+            liveViewCommand,
             logStats: stats,
             lifecycle: {
               provider: session.provider,
@@ -173,6 +173,7 @@ export async function listCommand(
 
       console.log(`Session: ${session.id}\n`);
       console.log(`  Provider: ${session.provider}`);
+      if (liveViewCommand) console.log(`  Live preview: ${liveViewCommand}`);
       console.log(`  Created: ${new Date(session.createdAt).toLocaleString()}`);
       console.log(`  Last activity: ${new Date(session.lastActivity).toLocaleString()}`);
       console.log(`  URL: ${session.currentUrl}`);
@@ -210,7 +211,10 @@ export async function listCommand(
   }
 
   if (globalOptions.format === 'json') {
-    output(fresh, 'json');
+    output(
+      fresh.map((session) => ({ ...session, liveViewCommand: liveViewHint(session) })),
+      'json'
+    );
     return;
   }
 
@@ -239,6 +243,8 @@ export async function listCommand(
       : 'none';
     console.log(`  ${session.id}`);
     console.log(`    Provider: ${session.provider}`);
+    const liveViewCommand = liveViewHint(session);
+    if (liveViewCommand) console.log(`    Live preview: ${liveViewCommand}`);
     console.log(`    URL: ${session.currentUrl}`);
     console.log(`    Last activity: ${age}`);
     console.log(`    Daemon: ${daemonStatus}`);

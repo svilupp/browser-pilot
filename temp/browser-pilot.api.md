@@ -180,7 +180,7 @@ export interface AwaitReplyOptions {
     where?: Record<string, unknown>;
 }
 
-// @public
+// @public (undocumented)
 export class BatchExecutor {
     constructor(page: Page);
     execute(steps: Step[], options?: BatchOptions): Promise<BatchResult>;
@@ -227,6 +227,7 @@ export class BrowserBaseProvider implements Provider {
     constructor(options: BrowserBaseOptions);
     // (undocumented)
     createSession(options?: CreateSessionOptions): Promise<ProviderSession>;
+    getLiveView(sessionId: string, options: LiveViewOptions): Promise<LiveView>;
     // (undocumented)
     readonly name = "browserbase";
     releaseSession(sessionId: string): Promise<ProviderReleaseResult>;
@@ -316,6 +317,7 @@ export class BrowserUseProvider implements Provider {
     constructor(options: BrowserUseOptions);
     // (undocumented)
     createSession(options?: CreateSessionOptions): Promise<ProviderSession>;
+    getLiveView(sessionId: string, options: LiveViewOptions): Promise<LiveView>;
     // (undocumented)
     readonly name = "browser-use";
     // (undocumented)
@@ -551,6 +553,7 @@ export class CloudflareProvider implements Provider {
     constructor(options: CloudflareProviderOptions);
     // (undocumented)
     createSession(): Promise<ProviderSession>;
+    getLiveView(sessionId: string, options: LiveViewOptions): Promise<LiveView>;
     // (undocumented)
     readonly name = "cloudflare";
     // (undocumented)
@@ -1380,6 +1383,23 @@ export interface KeyValuePair {
 export function listSockets(cdp: CDPClient, realms: EmitRealm[]): Promise<SocketCandidate[]>;
 
 // @public
+export interface LiveView {
+    access: 'readonly' | 'interactive';
+    expiresInSeconds?: number;
+    mode: 'tab' | 'full' | 'devtools' | 'session';
+    targetId?: string;
+    url: string;
+}
+
+// @public
+export interface LiveViewOptions {
+    expiresInSeconds?: number;
+    interactive?: boolean;
+    mode?: 'tab' | 'full' | 'devtools';
+    targetId?: string;
+}
+
+// @public
 export interface LocalEndpointRequest {
     // (undocumented)
     channel?: ChromeChannel;
@@ -2016,6 +2036,7 @@ export interface PreparedAction {
 // @public (undocumented)
 export interface Provider {
     createSession(options?: CreateSessionOptions): Promise<ProviderSession>;
+    getLiveView?(sessionId: string, options: LiveViewOptions): Promise<LiveView>;
     readonly name: string;
     resumeSession?(sessionId: string): Promise<ProviderSession>;
 }
@@ -3014,7 +3035,7 @@ export interface StructureSignatureOptions {
 // @public
 export function submitAndVerify(page: Page, options: SubmitAndVerifyOptions): Promise<SubmitAndVerifyResult>;
 
-// @public
+// @public (undocumented)
 export interface SubmitAndVerifyOptions {
     dangerous?: boolean;
     expectAll?: Condition[];
@@ -3173,7 +3194,7 @@ export interface TracerOptions {
 // @public
 export function transcribe(audio: CaptureResult, options?: TranscribeOptions): Promise<TranscribeResult>;
 
-// @public
+// @public (undocumented)
 export interface TranscribeOptions {
     apiKey?: string;
     language?: string;
@@ -3387,7 +3408,7 @@ export interface WaitResult {
     waitedMs: number;
 }
 
-// @public
+// @public (undocumented)
 export type WaitState = 'visible' | 'hidden' | 'attached' | 'detached';
 
 // @public (undocumented)
@@ -3502,10 +3523,10 @@ export interface WorkflowSummary {
 
 // Warnings were encountered during analysis:
 //
-// dist/index.d.ts:390:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
-// dist/page-CRESxuLk.d.ts:1437:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
-// dist/page-CRESxuLk.d.ts:1438:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
-// dist/page-CRESxuLk.d.ts:1439:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
+// dist/index.d.ts:383:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
+// dist/page-DnVO1fdi.d.ts:1433:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
+// dist/page-DnVO1fdi.d.ts:1434:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
+// dist/page-DnVO1fdi.d.ts:1435:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
 // dist/providers.d.ts:78:9 - (ae-forgotten-export) The symbol "LocalBrowserCandidate" needs to be exported by the entry point index.d.ts
 // dist/providers.d.ts:79:9 - (ae-forgotten-export) The symbol "LocalDiscoveryFailure" needs to be exported by the entry point index.d.ts
 

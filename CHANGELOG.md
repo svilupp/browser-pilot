@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.0] - 2026-12-15
+
+### Added
+
+- [`bp live`](docs/cli.md#live-preview) gets private preview links on demand for Cloudflare Chromium, Browserbase and Browser Use. Cloudflare defaults to read-only.
+
 ## [0.9.0] - 2026-11-26
 
 ### Added
