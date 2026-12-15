@@ -20,7 +20,7 @@ const page3 = await browser.newPage();    // Always creates new
 
 ### goto(url, options?)
 
-Navigate to a URL.
+Navigate to a URL. A refused connection or a download does not count as a successful document load.
 
 ```typescript
 await page.goto('https://example.com');
@@ -283,7 +283,7 @@ required: `--site-per-process`.
 
 ### waitFor(selector, options?)
 
-Wait for an element to reach a state.
+Wait for an element to reach a state. Required waits honor the timeout even when the document looks quiet. Optional discovery can return early.
 
 ```typescript
 await page.waitFor('.loaded');  // Default: visible
@@ -332,11 +332,12 @@ await page.waitForNavigation({ waitUntil: 'domcontentloaded' });
 
 ### waitForNetworkIdle(options?)
 
-Wait for network activity to settle.
+Wait for tracked network activity to settle. Requests that began before attachment may be unknown. Use a record-specific condition to verify a write.
 
 ```typescript
 await page.waitForNetworkIdle();
 await page.waitForNetworkIdle({ idleTime: 1000 }); // Wait 1s of no requests
+const diagnostics = page.getNetworkIdleDiagnostics(); // pendingRequests, incomplete, networkHistoryUnavailable
 ```
 
 **Options:**
@@ -533,20 +534,22 @@ await page.setInputFiles('#upload', [
 
 ### waitForDownload(trigger, options?)
 
-Wait for a download triggered by an action.
+The Node adapter requires a direct local Chrome connection whose disposable default context you exclusively own. Download behavior applies to the entire context. Use a private browser profile for the job. Never pass a shared, borrowed or everyday browser as `ownedBrowser`.
 
 ```typescript
-const download = await page.waitForDownload(
-  () => page.click('#download-btn')
-);
+import { createNodeDownloadAdapter } from 'browser-pilot/adapters/node';
 
-console.log(download.filename);
-const content = await download.content();
+const adapter = createNodeDownloadAdapter({ ownedBrowser: browser, maxBytes: 8 * 1024 * 1024 });
+const download = await page.waitForDownload(
+  async () => { await page.click('#download-btn'); },
+  { adapter, timeout: 10000 },
+);
+const bytes = await download.content();
 ```
 
-**Returns:** `Download`
-- `filename: string` - Suggested filename
-- `content(): Promise<ArrayBuffer>` - File content
+The adapter listens before calling the trigger. It matches a top-level frame and Chrome's download GUID, reads the file from private staging, then removes staging when the last capture finishes. `content()` returns an `ArrayBuffer` even for a zero-byte file. `filename` is untrusted display text. Choose your own destination if you export the bytes.
+
+Without an adapter, or if the Node adapter cannot establish support, the call fails with a download capability error before the trigger. A timeout after the trigger can leave the browser action uncertain. Check the record before starting another action.
 
 ## Batch Execution
 

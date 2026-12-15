@@ -244,12 +244,12 @@ function bpCandidateElements(scopeSelector) {
   return bpCollectElements(document);
 }
 
-function bpIsVisible(el) {
+function bpIsVisible(el, allowOpacityZero) {
   if (!el) return false;
   var style = getComputedStyle(el);
   if (style.display === 'none') return false;
   if (style.visibility === 'hidden') return false;
-  if (parseFloat(style.opacity || '1') === 0) return false;
+  if (allowOpacityZero !== true && parseFloat(style.opacity || '1') === 0) return false;
   var rect = el.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0;
 }
@@ -408,6 +408,43 @@ function bpIsInteractive(role, el) {
   return tag === 'button' || tag === 'a' || tag === 'input' || tag === 'select' || tag === 'textarea';
 }
 
+function bpQueryAll(root, selector) {
+  var candidates = Array.from(root.querySelectorAll(selector));
+  for (var node of root.querySelectorAll('*')) {
+    if (node.shadowRoot) candidates.push(...bpQueryAll(node.shadowRoot, selector));
+  }
+  if (root.shadowRoot) candidates.push(...bpQueryAll(root.shadowRoot, selector));
+  return candidates;
+}
+
+function bpComposedParent(node) {
+  return node.assignedSlot || node.parentElement || node.getRootNode().host || null;
+}
+
+function bpContains(parent, node) {
+  for (; node; node = bpComposedParent(node)) if (node === parent) return true;
+  return false;
+}
+
+function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacityZero) {
+  const needle = bpNormalizeSpace(locator.name || locator.query).toLowerCase();
+  const candidates = bpCollectDescendants(root).filter(element => {
+    if (!includeHidden && !bpIsVisible(element, allowOpacityZero)) return false;
+    if (locator.role && bpInferRole(element) !== locator.role) return false;
+    const name = bpAccessibleName(element).toLowerCase();
+    return locator.exact ? name === needle : name.includes(needle);
+  });
+  if (!locator.query || !controlsOnly || locator.index !== undefined) return candidates;
+  const controls = candidates.filter(element => bpIsInteractive(bpInferRole(element), element));
+  if (controls.length) return controls;
+  const ancestors = new Set();
+  for (const candidate of candidates) {
+    for (let parent = bpComposedParent(candidate); parent; parent = bpComposedParent(parent))
+      ancestors.add(parent);
+  }
+  return candidates.filter(candidate => !ancestors.has(candidate));
+}
+
 function bpFindByText(query, exact, includeHidden, index, scopeSelector) {
   var needle = bpNormalizeSpace(query).toLowerCase();
   if (!needle) return null;
@@ -548,4 +585,16 @@ export function buildSpecialSelectorPredicateExpression(
   const lookup = buildSpecialSelectorLookupExpression(selector, options);
   if (!lookup) return null;
   return `(() => !!(${lookup}))()`;
+}
+
+export function buildSpecialSelectorMatchesExpression(selector: string): string | null {
+  const locator = parseRoleSelector(selector) ?? parseTextSelector(selector);
+  if (!locator) return null;
+  return `(() => {
+    ${SPECIAL_SELECTOR_SCRIPT}
+    const locator = ${JSON.stringify(locator)};
+    const roots = locator.scope ? bpQueryAll(document, locator.scope) : [document];
+    const matches = [...new Set(roots.flatMap(root => bpMatchSpecial(root, locator, true, true)))];
+    return locator.index === undefined ? matches : matches.slice(locator.index - 1, locator.index);
+  })()`;
 }

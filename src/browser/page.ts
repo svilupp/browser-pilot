@@ -1,5 +1,6 @@
+import { withinBudget } from '../core/budget.ts';
 import { CapabilityError } from '../core/ports.ts';
-import { now as clockNow } from '../runtime/clock.ts';
+import { now as clockNow, systemClock } from '../runtime/clock.ts';
 import { reportDiagnostic } from '../trace/tracer.ts';
 import { verifyChildSession, verifyDocumentContext } from './frame-identity.ts';
 /**
@@ -7,11 +8,13 @@ import { verifyChildSession, verifyDocumentContext } from './frame-identity.ts';
  */
 
 import { BatchExecutor, type BatchOptions, type BatchResult, type Step } from '../actions/index.ts';
+import { NetworkResponseTracker, pageObservation } from '../actions/network-tracker.ts';
 import { AudioInput } from '../audio/input.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { CaptureResult, RoundTripOptions, RoundTripResult } from '../audio/types.ts';
-import type { CDPClient } from '../cdp/client.ts';
+import type { CDPClient, CDPSendOptions } from '../cdp/client.ts';
 import type { BoxModel, ExceptionDetails, RemoteObject } from '../cdp/protocol.ts';
+import { readWithinDeadline, remainingTime, sleepWithinDeadline } from '../core/budget.ts';
 import type { DeviceDescriptor } from '../emulation/index.ts';
 import {
   type RequestHandler,
@@ -38,7 +41,8 @@ import {
   waitForNavigation as waitForNav,
   waitForReady as waitForReadyStrategy,
 } from '../wait/index.ts';
-import { ActionDispatch } from './action-dispatch.ts';
+import { pollSelectors } from '../wait/strategies.ts';
+import { ActionDispatch, actionObservers } from './action-dispatch.ts';
 import { ActionabilityError, ensureActionable } from './actionability.ts';
 import { CapabilityCache } from './capabilities.ts';
 import { computeDelta, type DeltaResult, extractPageState, type PageState } from './delta.ts';
@@ -52,7 +56,6 @@ import {
   type SocketCandidate,
 } from './emit.ts';
 import { fillValuesMatchNormalized } from './fill-normalize.ts';
-import { buildFingerprintMap, fingerprintSimilarity, recoverStaleRef } from './fingerprint.ts';
 import { generateHints } from './hint-generator.ts';
 import {
   computeModifierBitmask,
@@ -63,10 +66,39 @@ import {
   parseShortcut,
   US_KEYBOARD,
 } from './keyboard.ts';
+import {
+  getPointerViewport,
+  type PointerPoint,
+  verifyPointerReceiver,
+} from './pointer-receiver.ts';
+import {
+  allocateSnapshotRefs,
+  emptySnapshotRefState,
+  type RefBinding,
+  refNumber,
+  type SnapshotRefCapture,
+  SnapshotRefConflict,
+  type SnapshotRefState,
+  type SnapshotRefStore,
+} from './refs.ts';
 import { extractReview, type ReviewResult } from './review.ts';
 import { type CandidateStrategy, type RankedCandidate, rankCandidates } from './selector-rank.ts';
-import { buildSpecialSelectorLookupExpression } from './special-selectors.ts';
+import {
+  buildSpecialSelectorLookupExpression,
+  buildSpecialSelectorMatchesExpression,
+} from './special-selectors.ts';
 import { classifyStaleError, type StaleRecoveryDiagnostics } from './stale-errors.ts';
+import {
+  ACTIVE_MODAL_EXPRESSION,
+  actionTargetExpression,
+  isPositionalLocator,
+  rejectStrictTarget,
+  strictTargetProblem,
+  type TargetCheck,
+  TargetIdentityError,
+  targetIssue,
+  targetIssueFromProperties,
+} from './targeting.ts';
 import {
   type ActionOptions,
   type ActionReceipt,
@@ -89,6 +121,7 @@ import {
   type GeolocationOptions,
   type InteractiveElement,
   type NavigationMilestone,
+  type NetworkIdleDiagnostics,
   type NetworkIdleOptions,
   type PageError,
   type PageSnapshot,
@@ -101,11 +134,19 @@ import {
   type TypeOptions,
   type UserAgentOptions,
   type ViewportOptions,
+  type WaitForDownloadOptions,
   type WaitForOptions,
   type WaitForReadyOptions,
 } from './types.ts';
 
 const DEFAULT_TIMEOUT = 30000;
+
+interface ActionElement extends ElementInfo {
+  objectId: string;
+  proofId?: string;
+  refSelectors?: string[];
+  isLabel?: boolean;
+}
 
 /**
  * Floor (in ms) for how long an OOPIF `switchToFrame` waits for the child
@@ -352,9 +393,15 @@ export class Page {
   private errorHandlers = new Set<ErrorHandler>();
   private dialogHandler: DialogHandler | null = null;
   private consoleEnabled = false;
-  /** Map of ref (e.g., "e4") to backendNodeId for ref-based selectors */
-  private refMap: Map<string, number> = new Map();
-  private refSemantics: Record<string, { role: string; name: string }> = {};
+  private snapshotRefs = emptySnapshotRefState();
+  private refStore?: SnapshotRefStore;
+  private refsValid = true;
+  private refGeneration = 0;
+  private retiredRefs = new Set<string>();
+  private legacyRefs = new Map<
+    string,
+    { backendNodeId: number; semantics?: Pick<RefBinding, 'role' | 'name'> }
+  >();
   private _documentGeneration = 0;
   /** Advances when the document or SPA route changes; refs require a fresh snapshot. */
   get documentGeneration(): number {
@@ -397,12 +444,12 @@ export class Page {
    */
   private oopifFrameRootFrameId: string | null = null;
   /**
-   * frameId → execution contextId for contexts created WITHIN an OOPIF child
-   * session (fix #2). Populated per attached iframe child session in
+   * Session ID → frame ID → execution context ID for contexts created within
+   * an OOPIF child session. Populated per attached iframe child session in
    * `handleTargetAttached` via `onSessionEvent`, since these events carry the
    * child session's own sessionId (not delivered to the page's pinned `on()`).
    */
-  private oopifFrameExecutionContexts = new Map<string, number>();
+  private oopifFrameExecutionContexts = new Map<string, Map<string, number>>();
   /**
    * Registry of attached OOPIF child sessions, keyed by targetId. For an OOPIF
    * the target's `targetId` equals the iframe element's `frameId`, so this is
@@ -446,9 +493,9 @@ export class Page {
   private _lastActionReceipt: ActionReceipt | undefined;
   private _lastNavigationMilestone: NavigationMilestone | undefined;
   private _lastReadinessDiagnostics: ReadinessDiagnostics | undefined;
-  private _lastStaleRecovery: StaleRecoveryDiagnostics | undefined;
-  /** Last snapshot for stale ref recovery */
-  private lastSnapshot?: PageSnapshot;
+  private lastNetworkIdleDiagnostics?: NetworkIdleDiagnostics;
+  private mainNetworkFrameId?: string;
+  private readonly networkTracker = new NetworkResponseTracker();
   /** Audio input controller (lazy-initialized) */
   private _audioInput?: AudioInput;
   /** Audio output controller (lazy-initialized) */
@@ -465,10 +512,15 @@ export class Page {
   private readonly targetProvenance: TargetProvenance;
 
   private actionDeadline?: number;
+  private actionTargetGroup?: string;
+  /** Original pinned view for host ownership checks. */
+  private readonly downloadCDP: CDPClient;
+  private actionSignal?: AbortSignal;
   private readonly pageSubscriptions: Array<() => void> = [];
   private frameIdentityError?: import('../core/ports.ts').CapabilityError;
   private readonly recordingIo?: import('../actions/types.ts').RecordingIo;
   constructor(cdp: CDPClient, targetId: string, options: PageInitOptions = {}) {
+    this.downloadCDP = cdp;
     this.capabilities = new CapabilityCache(
       options.browserGeneration ?? targetId,
       options.engineRevision
@@ -482,20 +534,28 @@ export class Page {
             method: string,
             params?: Record<string, unknown>,
             sessionId?: string | null,
-            sendOptions?: import('../cdp/client.ts').CDPSendOptions
+            sendOptions?: CDPSendOptions
           ): Promise<T> => {
             if (this.frameIdentityError && /^(Runtime|DOM|Input)\./.test(method))
               return Promise.reject(this.frameIdentityError);
             const remaining =
-              this.actionDeadline === undefined ? undefined : this.actionDeadline - clockNow();
-            if (remaining !== undefined && remaining <= 0)
+              this.actionDeadline === undefined ? undefined : remainingTime(this.actionDeadline);
+            if (this.actionSignal?.aborted || remaining === 0)
               return Promise.reject(
-                Object.assign(new Error('Action deadline exceeded before dispatch'), {
-                  dispatchState: 'not_dispatched',
-                })
+                Object.assign(
+                  new Error(
+                    this.actionSignal?.aborted
+                      ? 'Action cancelled before dispatch'
+                      : 'Action deadline exceeded before dispatch'
+                  ),
+                  {
+                    dispatchState: 'not_dispatched',
+                  }
+                )
               );
             return send<T>(method, params, sessionId, {
               ...sendOptions,
+              signal: sendOptions?.signal ?? this.actionSignal,
               ...(remaining === undefined
                 ? {}
                 : { timeout: Math.min(sendOptions?.timeout ?? remaining, remaining) }),
@@ -507,6 +567,11 @@ export class Page {
       },
     });
     this._targetId = targetId;
+    pageObservation.set(this, {
+      tracker: this.networkTracker,
+      frame: () => this.networkFrame(),
+      evaluate: (expression, budget) => this.evaluateScript(expression, budget),
+    });
     this.blockNativePrint = options.blockNativePrint === true;
     this.targetProvenance = options.targetProvenance ?? { targetId, source: 'session' };
     this.batchExecutor = new BatchExecutor(this);
@@ -568,36 +633,46 @@ export class Page {
     }
   }
 
-  private async getElementPosition(identifiers: { nodeId?: number; objectId?: string }): Promise<{
-    center: { x: number; y: number };
+  private async getElementPosition(
+    identifiers: { nodeId?: number; objectId?: string },
+    pointer = false
+  ): Promise<{
+    center: PointerPoint;
     bbox: { x: number; y: number; width: number; height: number };
   } | null> {
-    try {
-      const { quads } = await this.cdp.send<{ quads: number[][] }>(
-        'DOM.getContentQuads',
-        identifiers
-      );
-      if (quads?.length > 0) {
-        const q = quads[0]!;
-        const minX = Math.min(q[0]!, q[2]!, q[4]!, q[6]!);
-        const maxX = Math.max(q[0]!, q[2]!, q[4]!, q[6]!);
-        const minY = Math.min(q[1]!, q[3]!, q[5]!, q[7]!);
-        const maxY = Math.max(q[1]!, q[3]!, q[5]!, q[7]!);
-        return {
-          center: { x: (minX + maxX) / 2, y: (minY + maxY) / 2 },
-          bbox: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
-        };
-      }
-    } catch {
-      /* fallthrough to box model */
-    }
+    const viewport = pointer ? await getPointerViewport(this.cdp.send) : undefined;
+    const { quads } = await this.cdp
+      .send<{ quads: number[][] }>('DOM.getContentQuads', identifiers)
+      .catch(() => ({ quads: [] }));
+    const box = !quads?.length
+      ? await this.cdp
+          .send<{ model: BoxModel }>('DOM.getBoxModel', identifiers)
+          .then(({ model }) => model)
+          .catch(() => undefined)
+      : undefined;
 
-    if (identifiers.nodeId) {
-      const box = await this.getBoxModel(identifiers.nodeId);
-      if (box) {
+    for (const quad of quads?.length ? quads : box ? [box.content] : []) {
+      if (quad.length !== 8 || !quad.every(Number.isFinite)) continue;
+      const xs = quad.filter((_, i) => i % 2 === 0);
+      const ys = quad.filter((_, i) => i % 2 !== 0);
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const minY = Math.min(...ys);
+      const maxY = Math.max(...ys);
+      const bbox = { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+      const center = {
+        x: xs.reduce((sum, x) => sum + x, 0) / 4,
+        y: ys.reduce((sum, y) => sum + y, 0) / 4,
+      };
+      if (!viewport) return { center, bbox };
+      const left = Math.max(minX, 0);
+      const right = Math.min(maxX, viewport.clientWidth);
+      const top = Math.max(minY, 0);
+      const bottom = Math.min(maxY, viewport.clientHeight);
+      if (right > left && bottom > top) {
         return {
-          center: { x: box.content[0]! + box.width / 2, y: box.content[1]! + box.height / 2 },
-          bbox: { x: box.content[0]!, y: box.content[1]!, width: box.width, height: box.height },
+          center: { x: Math.round((left + right) / 2), y: Math.round((top + bottom) / 2) },
+          bbox,
         };
       }
     }
@@ -629,7 +704,7 @@ export class Page {
   }
 
   getLastStaleRecovery(): StaleRecoveryDiagnostics | undefined {
-    return this._lastStaleRecovery;
+    return undefined;
   }
 
   /** Last correlated main-frame navigation milestone observed by this page. */
@@ -667,20 +742,38 @@ export class Page {
 
   resetLastActionReceipt(): void {
     this._lastActionReceipt = undefined;
-    this._lastStaleRecovery = undefined;
   }
 
   private async withActionDispatch<T>(
-    options: { timeout?: number; optional?: boolean },
+    options: ActionOptions,
     fn: (dispatch: ActionDispatch) => Promise<T>
   ): Promise<T> {
     if (this.actionDeadline !== undefined)
       throw new Error('Another action is still active on this Page');
     this.actionDeadline = clockNow() + (options.timeout ?? DEFAULT_TIMEOUT);
-    const dispatch = new ActionDispatch();
+    this.actionSignal = options.signal;
+    if (options.strictTarget) this._lastMatchedSelector = undefined;
+    const dispatch = new ActionDispatch(actionObservers.get(options));
     try {
       return await fn(dispatch);
     } catch (error) {
+      if (
+        error instanceof TargetIdentityError ||
+        (options.strictTarget && this._lastMatchedSelector) ||
+        (error instanceof CapabilityError && error.capability === 'STALE_REF')
+      )
+        dispatch.preventRetry();
+      if (
+        options.strictTarget &&
+        !dispatch.hasPotentiallyDispatched &&
+        classifyStaleError(error).stale
+      ) {
+        dispatch.preventRetry();
+        throw new TargetIdentityError(
+          'replaced',
+          'Resolved target became stale before input could be verified'
+        );
+      }
       if (
         options.optional &&
         !dispatch.hasPotentiallyDispatched &&
@@ -690,10 +783,15 @@ export class Page {
         return false as T;
       throw error;
     } finally {
+      const group = this.actionTargetGroup;
+      this.actionTargetGroup = undefined;
       this.actionDeadline = undefined;
+      this.actionSignal = undefined;
+      if (group) {
+        void this.cdp.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => {});
+      }
       this._lastActionReceipt = {
         ...dispatch.toReceipt(),
-        ...(this._lastStaleRecovery ? { staleRecovery: this._lastStaleRecovery } : {}),
       };
     }
   }
@@ -710,14 +808,16 @@ export class Page {
     const invalidateDocument = () => {
       this._documentGeneration++;
       this.capabilities.invalidateDocument();
-      this.refMap.clear();
-      this.lastSnapshot = undefined;
-      this.refSemantics = {};
+      this.invalidateRefs();
       this.rootNodeId = null;
       this.frameContexts.clear();
     };
     this.listen('Page.navigatedWithinDocument', invalidateDocument);
-    this.listen('Page.frameNavigated', invalidateDocument);
+    this.listen('Page.frameNavigated', (params) => {
+      const frame = params['frame'] as { id?: string; parentId?: string } | undefined;
+      if (frame?.id && !frame.parentId) this.mainNetworkFrameId = frame.id;
+      invalidateDocument();
+    });
     this.listen('DOM.documentUpdated', invalidateDocument);
     this.listen('Runtime.executionContextsCleared', () => {
       invalidateDocument();
@@ -753,7 +853,7 @@ export class Page {
               'FRAME_CONTEXT_MISMATCH',
               'Selected frame execution context was destroyed'
             );
-            this.refMap.clear();
+            this.invalidateRefs();
           }
           break;
         }
@@ -765,6 +865,11 @@ export class Page {
       void this.handleDialogOpening(params);
     });
 
+    this.networkTracker.start(
+      this.cdp,
+      (sessionId) => this.isKnownChildSession(sessionId),
+      (sessionId, contextId) => this.networkFrameForContext(sessionId, contextId)
+    );
     await Promise.all([
       this.cdp.send('Page.enable'),
       this.cdp.send('DOM.enable'),
@@ -773,7 +878,21 @@ export class Page {
       // Emit Page.lifecycleEvent (incl. 'networkIdle') so waitForNavigation can
       // settle heavy SPAs that never fire Page.loadEventFired.
       this.cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }),
-    ]);
+    ]).catch((error: unknown) => {
+      this.dispose();
+      throw error;
+    });
+    if (!this.mainNetworkFrameId) {
+      const tree = await this.cdp
+        .send<{ frameTree?: { frame?: { id?: string } } }>(
+          'Page.getFrameTree',
+          undefined,
+          undefined,
+          { timeout: 1000 }
+        )
+        .catch(() => undefined);
+      this.mainNetworkFrameId ??= tree?.frameTree?.frame?.id;
+    }
 
     // Cross-origin (OOPIF) support: subscribe to target attaches and enable flat
     // auto-attach on THIS page session BEFORE any navigation, so out-of-process
@@ -814,12 +933,37 @@ export class Page {
                 waitingForDebugger: params['waitingForDebugger'] === true,
                 parentSessionId,
               });
-            } else if (method === 'Target.detachedFromTarget') {
-              // Drop registry entries + active frame session when a child target
-              // detaches (frame removed/reloaded/navigated) so we never keep
-              // driving a dead session, and `oopifFrames` can't grow unboundedly.
-              const sid = params['sessionId'];
-              if (typeof sid === 'string') this.dropOopifSession(sid);
+            } else {
+              let lostSession: unknown;
+              if (method === 'Target.detachedFromTarget') {
+                lostSession = params['sessionId'];
+              } else if (method === 'Inspector.detached' || method === 'Inspector.targetCrashed') {
+                lostSession = parentSessionId;
+              } else if (
+                method === 'Target.targetCrashed' &&
+                typeof params['targetId'] === 'string'
+              ) {
+                const targetId = params['targetId'];
+                lostSession =
+                  targetId === this._targetId
+                    ? this.cdp.sessionId
+                    : this.oopifFrames.get(targetId)?.sessionId;
+              }
+              if (typeof lostSession !== 'string') return;
+              if (lostSession === this.cdp.sessionId) {
+                invalidateDocument();
+                this.frameExecutionContexts.clear();
+                this._lastNavigationMilestone = undefined;
+                for (const sessionId of this.oopifSessionUnsubscribers.keys()) {
+                  this.dropOopifSession(sessionId);
+                }
+                this.resetFrameState();
+                if (method === 'Target.detachedFromTarget' || method === 'Inspector.detached') {
+                  this.dispose();
+                }
+              } else {
+                this.dropOopifSession(lostSession);
+              }
             }
           };
           this.oopifAnyHandler = anyHandler;
@@ -929,6 +1073,8 @@ export class Page {
           // `evaluate()` would resolve against the WRONG document. `onSessionEvent`
           // is used (not the page's pinned `on()`) because these events carry the
           // CHILD session's sessionId, which the pinned view does not deliver.
+          const frameContexts = new Map<string, number>();
+          this.oopifFrameExecutionContexts.set(sessionId, frameContexts);
           const unsubscribeCreated = this.cdp.onSessionEvent(
             sessionId,
             'Runtime.executionContextCreated',
@@ -937,7 +1083,7 @@ export class Page {
                 params as { context: { id: number; auxData?: { frameId?: string } } }
               ).context;
               if (context.auxData?.frameId) {
-                this.oopifFrameExecutionContexts.set(context.auxData.frameId, context.id);
+                frameContexts.set(context.auxData.frameId, context.id);
               }
             }
           );
@@ -948,9 +1094,9 @@ export class Page {
             'Runtime.executionContextDestroyed',
             (params) => {
               const contextId = (params as { executionContextId: number }).executionContextId;
-              for (const [frameId, ctxId] of this.oopifFrameExecutionContexts) {
+              for (const [frameId, ctxId] of frameContexts) {
                 if (ctxId === contextId) {
-                  this.oopifFrameExecutionContexts.delete(frameId);
+                  frameContexts.delete(frameId);
                   break;
                 }
               }
@@ -974,11 +1120,17 @@ export class Page {
         // explicit `sessionId` is already the child's own id (not the mutable
         // default), so this arms the correct session.
         await this.cdp.setAutoAttach({ sessionId });
+        if (
+          typeof this.cdp.onSessionEvent === 'function' &&
+          !this.oopifSessionUnsubscribers.has(sessionId)
+        )
+          return;
         this.oopifFrames.set(targetInfo.targetId, {
           sessionId,
           targetId: targetInfo.targetId,
           url: targetInfo.url,
         });
+        await this.cdp.send('Network.enable', undefined, sessionId);
       }
     } catch {
       // Best-effort domain setup; still unpause below so nothing stalls.
@@ -1035,38 +1187,14 @@ export class Page {
    * Navigate to a URL
    */
   async goto(url: string, options: ActionOptions = {}): Promise<void> {
+    rejectStrictTarget(options, 'goto');
     const { timeout = DEFAULT_TIMEOUT } = options;
 
-    // `optional: true` so the nav wait RESOLVES (false) on timeout instead of
-    // throwing — the throw form skipped the state reset below (M1). We surface a
-    // URL-specific TimeoutError ourselves after the reset always runs.
-    const navPromise = this.waitForNavigation({
-      timeout,
-      optional: true,
-      waitUntil: options.waitUntil ?? 'load',
-    });
-
-    // Pass the page-level timeout through to the CDP command as well as the
-    // navigation-event wait. Without this, CDPClient's own 30s command
-    // deadline wins before Flightplan's configured navigation timeout.
-    await this.cdp.send('Page.navigate', { url }, undefined, { timeout });
-
-    let result: boolean;
-    try {
-      result = await navPromise;
-    } finally {
-      // ALWAYS refresh DOM/ref state AND reset frame state, even when navigation
-      // timed out (M1): the previous document's OOPIF child sessions detach on
-      // navigation, so leaving `currentFrameSession` set would keep routing
-      // actions to a dead child session.
-      this.rootNodeId = null;
-      this.refMap.clear();
-      this.resetFrameState();
-    }
-
-    if (!result) {
-      throw new TimeoutError(`Navigation to ${url} timed out after ${timeout}ms`);
-    }
+    await this.navigate(
+      { ...options, expectedUrl: url },
+      (budget) => this.cdp.send('Page.navigate', { url }, undefined, budget),
+      `Navigation to ${url} timed out after ${timeout}ms`
+    );
   }
 
   /**
@@ -1095,131 +1223,65 @@ export class Page {
    * Reload the page
    */
   async reload(options: ActionOptions = {}): Promise<void> {
+    rejectStrictTarget(options, 'reload');
     const { timeout = DEFAULT_TIMEOUT } = options;
 
-    // `optional: true` (as in goto) so the wait RESOLVES(false) on timeout rather
-    // than rejecting: a throwing navPromise created BEFORE the `send` below would
-    // become an unhandled rejection if `send` throws (BUG E). We surface the
-    // timeout ourselves after the reset always runs.
-    const navPromise = this.waitForNavigation({
-      timeout,
-      optional: true,
-      waitUntil: options.waitUntil ?? 'load',
-    });
-    await this.cdp.send('Page.reload', undefined, undefined, { timeout });
-    let result: boolean;
-    try {
-      result = await navPromise;
-    } finally {
-      // ALWAYS reset, even when navigation timed out (M1): frame sessions from
-      // the pre-reload document are now dead (M2).
-      this.rootNodeId = null;
-      this.refMap.clear();
-      this.resetFrameState();
-    }
-    if (!result) {
-      throw new TimeoutError(`Reload timed out after ${timeout}ms`);
-    }
+    await this.navigate(
+      options,
+      async (budget) => {
+        await this.cdp.send('Page.reload', undefined, undefined, budget);
+      },
+      `Reload timed out after ${timeout}ms`
+    );
   }
 
-  /**
-   * Go back in history
-   */
+  /** Go back in history. */
   async goBack(options: ActionOptions = {}): Promise<void> {
-    const { timeout = DEFAULT_TIMEOUT } = options;
-
-    // Get navigation history to find the previous entry
-    const history = await this.cdp.send<{
-      currentIndex: number;
-      entries: Array<{ id: number; url: string }>;
-    }>('Page.getNavigationHistory');
-
-    if (history.currentIndex <= 0) {
-      // No history to go back to
-      return;
-    }
-
-    // `optional: true` so an unawaited navPromise can't become an unhandled
-    // rejection if the `send` below throws (BUG E); timeout surfaced after reset.
-    const navPromise = this.waitForNavigation({
-      timeout,
-      optional: true,
-      waitUntil: options.waitUntil ?? 'load',
-      expectedUrl: history.entries[history.currentIndex - 1]!.url,
-    });
-
-    // Use CDP navigation instead of history.back() - fires proper events
-    await this.cdp.send(
-      'Page.navigateToHistoryEntry',
-      {
-        entryId: history.entries[history.currentIndex - 1]!.id,
-      },
-      undefined,
-      { timeout }
-    );
-
-    let result: boolean;
-    try {
-      result = await navPromise;
-    } finally {
-      // ALWAYS reset, even when navigation timed out (M1): frame sessions from
-      // the previous document are now dead (M2).
-      this.rootNodeId = null;
-      this.refMap.clear();
-      this.resetFrameState();
-    }
-    if (!result) {
-      throw new TimeoutError(`Navigation (back) timed out after ${timeout}ms`);
-    }
+    rejectStrictTarget(options, 'goBack');
+    await this.navigateHistory(-1, options);
   }
 
-  /**
-   * Go forward in history
-   */
+  /** Go forward in history. */
   async goForward(options: ActionOptions = {}): Promise<void> {
-    const { timeout = DEFAULT_TIMEOUT } = options;
+    rejectStrictTarget(options, 'goForward');
+    await this.navigateHistory(1, options);
+  }
 
-    // Get navigation history to find the next entry
+  private async navigateHistory(offset: -1 | 1, options: ActionOptions): Promise<void> {
+    const { timeout = DEFAULT_TIMEOUT } = options;
+    const deadline = clockNow() + timeout;
     const history = await this.cdp.send<{
       currentIndex: number;
       entries: Array<{ id: number; url: string }>;
-    }>('Page.getNavigationHistory');
+    }>('Page.getNavigationHistory', undefined, undefined, { timeout });
+    const entry = history.entries[history.currentIndex + offset];
+    if (!entry) return;
 
-    if (history.currentIndex >= history.entries.length - 1) {
-      // No history to go forward to
-      return;
-    }
-
-    // `optional: true` so an unawaited navPromise can't become an unhandled
-    // rejection if the `send` below throws (BUG E); timeout surfaced after reset.
-    const navPromise = this.waitForNavigation({
-      timeout,
-      optional: true,
-      waitUntil: options.waitUntil ?? 'load',
-    });
-
-    // Use CDP navigation instead of history.forward() - fires proper events
-    await this.cdp.send(
-      'Page.navigateToHistoryEntry',
-      {
-        entryId: history.entries[history.currentIndex + 1]!.id,
+    const direction = offset === -1 ? 'back' : 'forward';
+    await this.navigate(
+      { ...options, timeout: Math.max(0, deadline - clockNow()), expectedUrl: entry.url },
+      async (budget) => {
+        await this.cdp.send(
+          'Page.navigateToHistoryEntry',
+          { entryId: entry.id },
+          undefined,
+          budget
+        );
       },
-      undefined,
-      { timeout }
+      `Navigation (${direction}) timed out after ${timeout}ms`
     );
+  }
 
-    let result: boolean;
+  private async navigate(
+    options: ActionOptions & { expectedUrl?: string },
+    trigger: NonNullable<Parameters<typeof waitForNav>[2]>,
+    timeoutMessage: string
+  ): Promise<void> {
     try {
-      result = await navPromise;
+      if (!(await this.observeNavigation(options, trigger))) throw new TimeoutError(timeoutMessage);
     } finally {
-      // ALWAYS reset, even when navigation timed out (M1): frame sessions from
-      // the previous document are now dead (M2).
-      this.rootNodeId = null;
-      this.refMap.clear();
+      // Even a lost command reply can leave the selected frame on an old document.
       this.resetFrameState();
-    }
-    if (!result) {
-      throw new TimeoutError(`Navigation (forward) timed out after ${timeout}ms`);
     }
   }
 
@@ -1233,9 +1295,10 @@ export class Page {
    * trigger native form submission — no JS dispatch needed.
    */
   async click(selector: string | string[], options: ActionOptions = {}): Promise<boolean> {
-    return this.withActionDispatch(options, (dispatch) =>
-      this.clickInternal(selector, options, dispatch)
-    );
+    return this.withActionDispatch(options, (dispatch) => {
+      const click = () => this.clickInternal(selector, options, dispatch);
+      return options.waitUntil ? this.waitForActionNavigation(options, dispatch, click) : click();
+    });
   }
 
   private async clickInternal(
@@ -1243,148 +1306,72 @@ export class Page {
     options: ActionOptions,
     dispatch: ActionDispatch
   ): Promise<boolean> {
-    // Cross-origin (OOPIF) frame active: use element.click() on the child
-    // session (coordinate-based dispatch is out of scope for OOPIFs).
     if (this.currentFrameSession) {
+      rejectStrictTarget(options, 'click in an out-of-process frame');
       return this.clickInFrame(selector, options, dispatch);
     }
     return this.withStaleNodeRetry(
       async () => {
-        const element = await this.findElement(selector, options);
+        const element = await this.findActionElement(selector, options);
         if (!element) {
           if (options.optional) return false;
-          const selectorList = Array.isArray(selector) ? selector : [selector];
-          const hints = await generateHints(this, selectorList, 'click').catch(() => []);
-          throw new ElementNotFoundError(selector, hints);
+          throw new ElementNotFoundError(selector);
         }
-
-        await this.scrollIntoView(element.nodeId);
-
-        const objectId = await this.resolveObjectId(element.nodeId);
-
-        // Actionability checks before click
-        try {
-          await ensureActionable(this.cdp, objectId, ['visible', 'enabled', 'stable'], {
-            timeout: options.timeout ?? DEFAULT_TIMEOUT,
-          });
-        } catch (e) {
-          if (
-            e instanceof ActionabilityError &&
-            e.failureType === 'hitTarget' &&
-            (await this.tryClickAssociatedLabel(objectId, dispatch))
-          ) {
-            return true;
-          }
-          if (options.optional) return false;
-          throw e;
-        }
-
-        // Compute click coordinates for hit target check
-        let clickX: number;
-        let clickY: number;
-        try {
-          const { quads } = await this.cdp.send<{ quads: number[][] }>('DOM.getContentQuads', {
-            objectId,
-          });
-          if (quads?.length > 0) {
-            const quad = quads[0]!;
-            clickX = (quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4;
-            clickY = (quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4;
-            const minX = Math.min(quad[0]!, quad[2]!, quad[4]!, quad[6]!);
-            const maxX = Math.max(quad[0]!, quad[2]!, quad[4]!, quad[6]!);
-            const minY = Math.min(quad[1]!, quad[3]!, quad[5]!, quad[7]!);
-            const maxY = Math.max(quad[1]!, quad[3]!, quad[5]!, quad[7]!);
-            this.setLastActionPosition(
-              { x: clickX, y: clickY },
-              { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
-            );
-          } else {
-            throw new Error('No quads');
-          }
-        } catch {
-          const box = await this.getBoxModel(element.nodeId);
-          if (!box) throw new Error('Could not get element position');
-          clickX = box.content[0]! + box.width / 2;
-          clickY = box.content[1]! + box.height / 2;
-          this.setLastActionPosition(
-            { x: clickX, y: clickY },
-            { x: box.content[0]!, y: box.content[1]!, width: box.width, height: box.height }
-          );
-        }
-
-        // Hit target checks inside iframes need frame-local coordinates, while
-        // Input.dispatchMouseEvent still needs the page-level coordinates above.
-        const hitTargetCoordinates = this.currentFrame ? undefined : { x: clickX, y: clickY };
-
-        // Hit target check with bounded retry for transient overlays
-        const HIT_TARGET_RETRIES = 3;
-        const HIT_TARGET_DELAY = 100;
-
-        // Snapshot checkbox/radio state before any possible label or mouse
-        // dispatch so label-driven controls can be verified without a second
-        // effectful input event.
-        const toggleBefore = await this.readToggleState(objectId);
-
-        // A pointer-events:none input cannot receive the coordinate event even
-        // when its center otherwise looks actionable. Choose its label before
-        // dispatching any mouse event.
-        if (
-          toggleBefore &&
-          (await this.hasPointerEventsNone(objectId)) &&
-          (await this.tryClickAssociatedLabel(objectId, dispatch))
-        ) {
-          const expected = toggleBefore.isRadio ? true : !toggleBefore.checked;
-          await this.ensureToggleRegistered(objectId, expected);
-          return true;
-        }
-
-        for (let attempt = 0; attempt < HIT_TARGET_RETRIES; attempt++) {
-          try {
-            await ensureActionable(this.cdp, objectId, ['hitTarget'], {
-              timeout: options.timeout ?? DEFAULT_TIMEOUT,
-              coordinates: hitTargetCoordinates,
-            });
-            break;
-          } catch (e) {
-            if (options.optional) return false;
-            if (
-              e instanceof ActionabilityError &&
-              e.failureType === 'hitTarget' &&
-              (await this.tryClickAssociatedLabel(objectId, dispatch))
-            ) {
-              if (toggleBefore) {
-                const expected = toggleBefore.isRadio ? true : !toggleBefore.checked;
-                await this.ensureToggleRegistered(objectId, expected);
-              }
-              return true;
-            }
-            if (
-              e instanceof ActionabilityError &&
-              e.failureType === 'hitTarget' &&
-              attempt < HIT_TARGET_RETRIES - 1
-            ) {
-              await sleep(HIT_TARGET_DELAY);
-              // Re-scroll in case layout shifted
-              await this.cdp.send('DOM.scrollIntoViewIfNeeded', { nodeId: element.nodeId });
-              continue;
-            }
-            throw e;
-          }
-        }
-
-        await this.clickElement(element.nodeId, dispatch);
-
-        if (toggleBefore) {
-          // A genuine user click toggles a checkbox / selects a radio AND fires
-          // bubbling input + change. The trusted CDP mouse click normally does this
-          // on its own. Verification is observation only; label-driven controls
-          // are selected before dispatch above.
-          const expected = toggleBefore.isRadio ? true : !toggleBefore.checked;
-          await this.ensureToggleRegistered(objectId, expected);
-        }
-        return true;
+        return this.clickResolvedElement(element, options, dispatch);
       },
-      { dispatch }
+      { dispatch, retries: options.strictTarget ? 0 : undefined }
+    );
+  }
+
+  private async clickResolvedElement(
+    element: ActionElement,
+    options: ActionOptions,
+    dispatch: ActionDispatch
+  ): Promise<boolean> {
+    await this.scrollIntoView(element.nodeId, element.objectId);
+    const toggle = await this.readToggleState(element.objectId);
+    try {
+      await ensureActionable(this.cdp, element.objectId, ['visible', 'enabled', 'stable'], {
+        timeout: options.timeout ?? DEFAULT_TIMEOUT,
+      });
+      if (
+        !toggle ||
+        !(await this.hasPointerEventsNone(element.objectId)) ||
+        !(await this.tryClickAssociatedLabel(element, options, dispatch))
+      ) {
+        try {
+          await this.clickElement(element, options, dispatch);
+        } catch (error) {
+          if (
+            !toggle ||
+            !this.canTryPointerAlternative(dispatch, error) ||
+            !(await this.tryClickAssociatedLabel(element, options, dispatch))
+          )
+            throw error;
+        }
+      }
+    } catch (error) {
+      if (
+        !options.strictTarget &&
+        options.optional &&
+        error instanceof ActionabilityError &&
+        !dispatch.hasPotentiallyDispatched
+      )
+        return false;
+      throw error;
+    }
+
+    if (toggle)
+      await this.ensureToggleRegistered(element.objectId, toggle.isRadio || !toggle.checked);
+    return true;
+  }
+
+  private canTryPointerAlternative(dispatch: ActionDispatch, error: unknown): boolean {
+    return (
+      error instanceof ActionabilityError &&
+      error.failureType === 'hitTarget' &&
+      dispatch.canRetryAction &&
+      !dispatch.hasSentInput
     );
   }
 
@@ -1457,15 +1444,16 @@ export class Page {
     // Cross-origin (OOPIF) frame active: focus + Input.insertText on the child
     // session (coordinate geometry / special-input handling is out of scope).
     if (this.currentFrameSession) {
-      return this.withActionDispatch(options, (dispatch) =>
-        this.fillInFrame(selector, value, options, dispatch)
-      );
+      return this.withActionDispatch(options, (dispatch) => {
+        rejectStrictTarget(options, 'fill in an out-of-process frame');
+        return this.fillInFrame(selector, value, options, dispatch);
+      });
     }
 
     return this.withActionDispatch(options, (dispatch) =>
       this.withStaleNodeRetry(
         async () => {
-          const element = await this.findElement(selector, options);
+          const element = await this.findActionElement(selector, options);
 
           if (!element) {
             if (options.optional) return false;
@@ -1474,14 +1462,7 @@ export class Page {
             throw new ElementNotFoundError(selector, hints);
           }
 
-          // Resolve nodeId to objectId for Runtime.callFunctionOn
-          const { object } = await this.cdp.send<{ object: { objectId: string } }>(
-            'DOM.resolveNode',
-            {
-              nodeId: element.nodeId,
-            }
-          );
-          const objectId = object.objectId;
+          const { objectId } = element;
 
           // Actionability checks before fill
           try {
@@ -1489,11 +1470,11 @@ export class Page {
               timeout: options.timeout ?? DEFAULT_TIMEOUT,
             });
           } catch (e) {
-            if (options.optional) return false;
+            if (!options.strictTarget && options.optional) return false;
             throw e;
           }
 
-          const fillPos = await this.getElementPosition({ nodeId: element.nodeId });
+          const fillPos = await this.getElementPosition({ objectId });
           if (fillPos) this.setLastActionPosition(fillPos.center, fillPos.bbox);
 
           // Check if this is a special input type that can't use Input.insertText
@@ -1524,6 +1505,7 @@ export class Page {
           ]);
           const isSpecialInput = tagName === 'input' && specialInputTypes.has(inputType);
 
+          if (options.strictTarget) await this.verifyActionTarget(element);
           if (isSpecialInput) {
             // Special inputs: set value directly + dispatch events
             await dispatch.send(
@@ -1541,8 +1523,14 @@ export class Page {
               'fillValue'
             );
           } else {
-            // Playwright pattern: focus + select all, then insertText/Delete.
+            // Establish browser focus before selecting text. DOM selection alone
+            // can leave the input route unsettled until the first key event.
+            if (options.strictTarget) {
+              await this.cdp.send('DOM.focus', { objectId });
+              await this.settleKeyboardFocus(element, dispatch);
+            }
             await this.selectEditableContent(objectId);
+            if (options.strictTarget) await this.verifyActionTarget(element, true);
 
             if (value === '') {
               // Empty value: send Delete key to clear selected text (Playwright pattern)
@@ -1564,7 +1552,7 @@ export class Page {
                 ? fillValuesMatchNormalized(value, actualValue)
                 : actualValue === value;
 
-            if (!matches && !isSpecialInput) {
+            if (!matches && !isSpecialInput && !options.strictTarget) {
               if (value === '') {
                 await this.clearEditableSelection(objectId, 'Backspace', dispatch);
               } else {
@@ -1578,7 +1566,7 @@ export class Page {
             }
 
             if (!matches) {
-              if (options.optional) return false;
+              if (!options.strictTarget && options.optional) return false;
               throw new Error(
                 `Fill value did not stick. Expected ${JSON.stringify(value)} but got ${JSON.stringify(actualValue)}.`
               );
@@ -1595,7 +1583,7 @@ export class Page {
 
           return true;
         },
-        { dispatch }
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
       )
     );
   }
@@ -1616,15 +1604,16 @@ export class Page {
     // session (needed for checkout card entry). Routed before findElement so it
     // cannot silently resolve against the parent session.
     if (this.currentFrameSession) {
-      return this.withActionDispatch(options, (dispatch) =>
-        this.typeInFrame(selector, text, options, dispatch)
-      );
+      return this.withActionDispatch(options, (dispatch) => {
+        rejectStrictTarget(options, 'type in an out-of-process frame');
+        return this.typeInFrame(selector, text, options, dispatch);
+      });
     }
     return this.withActionDispatch(options, (dispatch) =>
       this.withStaleNodeRetry(
         async () => {
           const { delay = 50 } = options;
-          const element = await this.findElement(selector, options);
+          const element = await this.findActionElement(selector, options);
 
           if (!element) {
             if (options.optional) return false;
@@ -1632,24 +1621,27 @@ export class Page {
           }
 
           // Actionability checks before typing
-          const objectId = await this.resolveObjectId(element.nodeId);
+          const { objectId } = element;
           try {
             await ensureActionable(this.cdp, objectId, ['visible', 'enabled'], {
               timeout: options.timeout ?? DEFAULT_TIMEOUT,
             });
           } catch (e) {
-            if (options.optional) return false;
+            if (!options.strictTarget && options.optional) return false;
             throw e;
           }
 
-          const typePos = await this.getElementPosition({ nodeId: element.nodeId });
+          const typePos = await this.getElementPosition({ objectId });
           if (typePos) this.setLastActionPosition(typePos.center, typePos.bbox);
           this._lastActionTargetMetadata = await this.getActionTargetMetadata({ objectId });
 
-          await this.cdp.send('DOM.focus', { nodeId: element.nodeId });
+          if (options.strictTarget) await this.verifyActionTarget(element);
+          await this.cdp.send('DOM.focus', { objectId });
+          if (options.strictTarget) await this.settleKeyboardFocus(element, dispatch);
           const beforeState = await this.readEditableState(objectId);
 
           for (const char of text) {
+            if (options.strictTarget) await this.verifyActionTarget(element, true);
             const def = US_KEYBOARD[char];
 
             if (def) {
@@ -1672,6 +1664,7 @@ export class Page {
           // activating the tab, so use it only when the key path had no effect.
           const afterState = await this.readEditableState(objectId);
           if (
+            !options.strictTarget &&
             text.length > 0 &&
             beforeState.value === afterState.value &&
             beforeState.selectionStart === afterState.selectionStart &&
@@ -1690,7 +1683,7 @@ export class Page {
 
           return true;
         },
-        { dispatch }
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
       )
     );
   }
@@ -1726,7 +1719,7 @@ export class Page {
     return this.withActionDispatch(options, (dispatch) =>
       this.withStaleNodeRetry(
         async () => {
-          const element = await this.findElement(selector, options);
+          const element = await this.findActionElement(selector, options);
           if (!element) {
             if (options.optional) return false;
             const selectorList = Array.isArray(selector) ? selector : [selector];
@@ -1735,21 +1728,25 @@ export class Page {
           }
 
           const values = Array.isArray(value) ? value : [value];
-          const objectId = await this.resolveObjectId(element.nodeId);
+          const { objectId } = element;
 
           try {
-            await this.scrollIntoView(element.nodeId);
+            await this.scrollIntoView(element.nodeId, objectId);
             await ensureActionable(this.cdp, objectId, ['visible', 'enabled'], {
               timeout: options.timeout ?? DEFAULT_TIMEOUT,
             });
           } catch (e) {
-            if (options.optional) return false;
+            if (!options.strictTarget && options.optional) return false;
             throw e;
           }
 
-          const selectPos = await this.getElementPosition({ nodeId: element.nodeId });
+          const selectPos = await this.getElementPosition({ objectId });
           if (selectPos) this.setLastActionPosition(selectPos.center, selectPos.bbox);
           this._lastActionTargetMetadata = await this.getActionTargetMetadata({ objectId });
+
+          if (options.strictTarget) {
+            return this.selectRetainedNativeOptions(element, values, dispatch);
+          }
 
           const metadata = await this.getNativeSelectMetadata(objectId, values);
           if (!metadata.isSelect) {
@@ -1800,7 +1797,7 @@ export class Page {
 
           return true;
         },
-        { dispatch }
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
       )
     );
   }
@@ -1817,76 +1814,38 @@ export class Page {
     return this.withActionDispatch(options, (dispatch) =>
       this.withStaleNodeRetry(
         async () => {
-          // Click the trigger to open dropdown
-          await this.clickInternal(trigger, options, dispatch);
-
-          // Wait for dropdown to appear (up to 500ms) instead of fixed delay
-          const optionSelectors = Array.isArray(option) ? option : [option];
-          await waitForAnyElement(this.cdp, optionSelectors, {
-            state: 'visible',
-            timeout: 500,
-            contextId: this.currentFrameContextId ?? undefined,
-          }).catch(() => sleep(100)); // Fallback to brief delay if we can't detect
-          const optionHandle = await this.evaluateInFrame<{ result: RemoteObject }>(
-            `(() => {
-          const selectors = ${JSON.stringify(optionSelectors)};
-          const wanted = ${JSON.stringify(value)};
-          const mode = ${JSON.stringify(match)};
-
-          for (const selector of selectors) {
-            const candidates = document.querySelectorAll(selector);
-            for (const candidate of candidates) {
-              const text = candidate.textContent?.trim() || '';
-              const candidateValue =
-                candidate.getAttribute?.('data-value') ??
-                candidate.getAttribute?.('value') ??
-                candidate.value ??
-                '';
-              const matches =
-                mode === 'value'
-                  ? candidateValue === wanted
-                  : mode === 'contains'
-                    ? text.includes(wanted)
-                    : text === wanted;
-
-              if (matches) {
-                return candidate;
-              }
-            }
+          const triggerElement = await this.findActionElement(trigger, options);
+          if (!triggerElement) {
+            if (options.optional) return false;
+            throw new ElementNotFoundError(trigger);
           }
-
-          return null;
-        })()`,
-            { returnByValue: false }
+          if (!(await this.clickResolvedElement(triggerElement, options, dispatch))) return false;
+          const optionElement = await this.findActionElement(
+            option,
+            { ...options, optional: false, timeout: Math.min(options.timeout ?? 500, 500) },
+            { value, match }
           );
-
-          if (!optionHandle.result.objectId) {
-            if (options.optional) return false;
-            throw new ElementNotFoundError(`Option with ${match} "${value}"`);
-          }
-
-          const nodeResult = await this.cdp.send<{ nodeId: number }>('DOM.requestNode', {
-            objectId: optionHandle.result.objectId,
-          });
-
-          if (!nodeResult.nodeId) {
-            if (options.optional) return false;
-            throw new ElementNotFoundError(`Option with ${match} "${value}"`);
-          }
-
-          await this.scrollIntoView(nodeResult.nodeId);
+          if (!optionElement) throw new ElementNotFoundError(`Option with ${match} "${value}"`);
+          await this.scrollIntoView(optionElement.nodeId, optionElement.objectId);
           await ensureActionable(
             this.cdp,
-            optionHandle.result.objectId,
+            optionElement.objectId,
             ['visible', 'enabled', 'stable'],
             {
               timeout: options.timeout ?? DEFAULT_TIMEOUT,
             }
           );
-          await this.clickElement(nodeResult.nodeId, dispatch);
+          await this.clickElement(
+            optionElement,
+            options,
+            dispatch,
+            undefined,
+            options.strictTarget ? triggerElement : undefined
+          );
+          this._lastMatchedSelector = triggerElement.selector;
           return true;
         },
-        { dispatch }
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
       )
     );
   }
@@ -1896,177 +1855,75 @@ export class Page {
    * No-op if already checked. Verifies state changed after click.
    */
   async check(selector: string | string[], options: ActionOptions = {}): Promise<boolean> {
-    this.assertOopifUnsupported('check');
-    return this.withActionDispatch(options, (dispatch) =>
-      this.withStaleNodeRetry(
-        async () => {
-          const element = await this.findElement(selector, options);
-          if (!element) {
-            if (options.optional) return false;
-            const selectorList = Array.isArray(selector) ? selector : [selector];
-            const hints = await generateHints(this, selectorList, 'check').catch(() => []);
-            throw new ElementNotFoundError(selector, hints);
-          }
-
-          const { object } = await this.cdp.send<{ object: { objectId: string } }>(
-            'DOM.resolveNode',
-            {
-              nodeId: element.nodeId,
-            }
-          );
-
-          // Actionability checks
-          try {
-            await ensureActionable(this.cdp, object.objectId, ['visible', 'enabled'], {
-              timeout: options.timeout ?? DEFAULT_TIMEOUT,
-            });
-          } catch (e) {
-            if (options.optional) return false;
-            throw e;
-          }
-
-          const checkPos = await this.getElementPosition({ nodeId: element.nodeId });
-          if (checkPos) this.setLastActionPosition(checkPos.center, checkPos.bbox);
-
-          // Read current checked state
-          const before = await this.cdp.send<{ result: { value: boolean } }>(
-            'Runtime.callFunctionOn',
-            {
-              objectId: object.objectId,
-              functionDeclaration: 'function() { return !!this.checked; }',
-              returnByValue: true,
-            }
-          );
-
-          if (before.result.value) return true; // Already checked
-
-          // Prefer the associated label when one exists. This is a
-          // pre-dispatch choice that supports controls whose input handler
-          // intentionally prevents the native input click; verification below
-          // remains observation-only.
-          if (await this.tryClickAssociatedLabel(object.objectId, dispatch)) {
-            const afterLabel = await this.readCheckedState(object.objectId);
-            if (!afterLabel) {
-              throw new Error('Label click was dispatched but checkbox did not become checked');
-            }
-            return true;
-          }
-
-          // No associated label: dispatch directly to the input.
-          await this.scrollIntoView(element.nodeId);
-          await this.clickElement(element.nodeId, dispatch);
-
-          // Verify state changed
-          const after = await this.cdp.send<{ result: { value: boolean } }>(
-            'Runtime.callFunctionOn',
-            {
-              objectId: object.objectId,
-              functionDeclaration: 'function() { return !!this.checked; }',
-              returnByValue: true,
-            }
-          );
-
-          if (!after.result.value) {
-            throw new Error('Click was dispatched but checkbox did not become checked');
-          }
-
-          return true;
-        },
-        { dispatch }
-      )
-    );
+    return this.setChecked(selector, true, options);
   }
 
-  /**
-   * Uncheck a checkbox using real mouse click.
-   * No-op if already unchecked. Radio buttons can't be unchecked (returns true).
-   */
+  /** Uncheck a checkbox. Radio buttons and unchecked controls are a no-op. */
   async uncheck(selector: string | string[], options: ActionOptions = {}): Promise<boolean> {
-    this.assertOopifUnsupported('uncheck');
+    return this.setChecked(selector, false, options);
+  }
+
+  private async setChecked(
+    selector: string | string[],
+    checked: boolean,
+    options: ActionOptions
+  ): Promise<boolean> {
+    const action = checked ? 'check' : 'uncheck';
+    this.assertOopifUnsupported(action);
     return this.withActionDispatch(options, (dispatch) =>
       this.withStaleNodeRetry(
         async () => {
-          const element = await this.findElement(selector, options);
+          const element = await this.findActionElement(selector, options);
           if (!element) {
             if (options.optional) return false;
-            const selectorList = Array.isArray(selector) ? selector : [selector];
-            const hints = await generateHints(this, selectorList, 'uncheck').catch(() => []);
+            const hints = await generateHints(
+              this,
+              Array.isArray(selector) ? selector : [selector],
+              action
+            ).catch(() => []);
             throw new ElementNotFoundError(selector, hints);
           }
 
-          const { object } = await this.cdp.send<{ object: { objectId: string } }>(
-            'DOM.resolveNode',
-            {
-              nodeId: element.nodeId,
-            }
-          );
-
-          // Actionability checks
+          const { objectId } = element;
           try {
-            await ensureActionable(this.cdp, object.objectId, ['visible', 'enabled'], {
+            await ensureActionable(this.cdp, objectId, ['visible', 'enabled'], {
               timeout: options.timeout ?? DEFAULT_TIMEOUT,
             });
-          } catch (e) {
-            if (options.optional) return false;
-            throw e;
+            const toggle = await this.readToggleState(objectId);
+            if (!toggle && options.strictTarget)
+              throw new ActionabilityError('Check requires a checkbox or radio input', 'editable');
+            if (
+              (!checked && toggle?.isRadio) ||
+              (toggle?.checked ?? (await this.readCheckedState(objectId))) === checked
+            ) {
+              if (options.strictTarget) await this.verifyActionTarget(element);
+              const position = await this.getElementPosition({ objectId });
+              if (position) this.setLastActionPosition(position.center, position.bbox);
+              return true;
+            }
+
+            if (!(await this.tryClickAssociatedLabel(element, options, dispatch))) {
+              await this.scrollIntoView(element.nodeId, objectId);
+              await ensureActionable(this.cdp, objectId, ['stable'], {
+                timeout: options.timeout ?? DEFAULT_TIMEOUT,
+              });
+              await this.clickElement(element, options, dispatch);
+            }
+          } catch (error) {
+            if (
+              !options.strictTarget &&
+              options.optional &&
+              error instanceof ActionabilityError &&
+              !dispatch.hasPotentiallyDispatched
+            )
+              return false;
+            throw error;
           }
 
-          const uncheckPos = await this.getElementPosition({ nodeId: element.nodeId });
-          if (uncheckPos) this.setLastActionPosition(uncheckPos.center, uncheckPos.bbox);
-
-          // Check if it's a radio button (can't uncheck radio by clicking)
-          const isRadio = await this.cdp.send<{ result: { value: boolean } }>(
-            'Runtime.callFunctionOn',
-            {
-              objectId: object.objectId,
-              functionDeclaration: 'function() { return this.type === "radio"; }',
-              returnByValue: true,
-            }
-          );
-
-          if (isRadio.result.value) return true;
-
-          // Read current checked state
-          const before = await this.cdp.send<{ result: { value: boolean } }>(
-            'Runtime.callFunctionOn',
-            {
-              objectId: object.objectId,
-              functionDeclaration: 'function() { return !!this.checked; }',
-              returnByValue: true,
-            }
-          );
-
-          if (!before.result.value) return true; // Already unchecked
-
-          if (await this.tryClickAssociatedLabel(object.objectId, dispatch)) {
-            const afterLabel = await this.readCheckedState(object.objectId);
-            if (afterLabel) {
-              throw new Error('Label click was dispatched but checkbox remained checked');
-            }
-            return true;
-          }
-
-          // No associated label: dispatch directly to the input.
-          await this.scrollIntoView(element.nodeId);
-          await this.clickElement(element.nodeId, dispatch);
-
-          // Verify state changed
-          const after = await this.cdp.send<{ result: { value: boolean } }>(
-            'Runtime.callFunctionOn',
-            {
-              objectId: object.objectId,
-              functionDeclaration: 'function() { return !!this.checked; }',
-              returnByValue: true,
-            }
-          );
-
-          if (after.result.value) {
-            throw new Error('Click was dispatched but checkbox remained checked');
-          }
-
+          await this.ensureToggleRegistered(objectId, checked);
           return true;
         },
-        { dispatch }
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
       )
     );
   }
@@ -2090,7 +1947,7 @@ export class Page {
       this.withStaleNodeRetry(
         async () => {
           const { method = 'enter+click', waitForNavigation: shouldWait = 'auto' } = options;
-          const element = await this.findElement(selector, options);
+          const element = await this.findActionElement(selector, options);
 
           if (!element) {
             if (options.optional) return false;
@@ -2099,8 +1956,8 @@ export class Page {
             throw new ElementNotFoundError(selector, hints);
           }
 
-          const objectId = await this.resolveObjectId(element.nodeId);
-          const submitPos = await this.getElementPosition({ nodeId: element.nodeId });
+          const { objectId } = element;
+          const submitPos = await this.getElementPosition({ objectId });
           if (submitPos) this.setLastActionPosition(submitPos.center, submitPos.bbox);
 
           const isFormElement = await this.cdp.send<{ result: { value: boolean } }>(
@@ -2112,104 +1969,43 @@ export class Page {
             }
           );
 
-          if (isFormElement.result.value) {
-            // For form elements, use requestSubmit() which fires submit event and validates
-            await dispatch.send(
-              () =>
-                this.cdp.send('Runtime.callFunctionOn', {
-                  objectId,
-                  functionDeclaration: `function() {
-                if (typeof this.requestSubmit === 'function') {
-                  this.requestSubmit();
-                } else {
-                  this.submit();
-                }
-              }`,
-                }),
-              'requestSubmit'
-            );
-
-            // Handle navigation waiting
-            if (shouldWait === true) {
-              const observed = await this.waitForNavigation({
-                timeout: options.timeout ?? DEFAULT_TIMEOUT,
-                waitUntil: options.waitUntil ?? 'load',
-              });
-              if (observed) dispatch.observeNavigation();
-            } else if (shouldWait === 'auto') {
-              const result = await Promise.race([
-                this.waitForNavigation({
-                  timeout: 2000,
-                  optional: true,
-                  waitUntil: options.waitUntil ?? 'load',
-                }).then((observed) => {
-                  if (observed) dispatch.observeNavigation();
-                  return 'navigation' as const;
-                }),
-                this.waitForDOMMutation({ timeout: 1000 }).then(() => 'mutation' as const),
-                sleep(1500).then(() => 'timeout' as const),
-              ]);
-              void result;
-            }
-            return true;
-          }
-
-          // For non-form elements, continue with existing focus+enter/click logic
-          await this.cdp.send('DOM.focus', { nodeId: element.nodeId });
-
-          // An explicit Enter request is one effectful dispatch. The
-          // enter+click mode intentionally uses the click path below so it
-          // cannot send two potentially submitting inputs.
-          if (method === 'enter') {
-            await this.pressInternal('Enter', undefined, dispatch);
-
-            if (shouldWait === true) {
-              const observed = await this.waitForNavigation({
-                timeout: options.timeout ?? DEFAULT_TIMEOUT,
-                waitUntil: options.waitUntil ?? 'load',
-              });
-              if (observed) dispatch.observeNavigation();
-            } else if (shouldWait === 'auto') {
-              const result = await Promise.race([
-                this.waitForNavigation({
-                  timeout: 2000,
-                  optional: true,
-                  waitUntil: options.waitUntil ?? 'load',
-                }).then((observed) => {
-                  if (observed) dispatch.observeNavigation();
-                  return observed ? ('nav' as const) : null;
-                }),
-                this.waitForDOMMutation({ timeout: 1000 }).then(() => 'mutation' as const),
-                sleep(1500).then(() => 'timeout' as const),
-              ]);
-              void result;
+          const isForm = isFormElement.result.value;
+          const submit = async () => {
+            await this.verifyActionTarget(element);
+            if (isForm) {
+              await dispatch.send(
+                () =>
+                  this.cdp.send('Runtime.callFunctionOn', {
+                    objectId,
+                    functionDeclaration: `function() {
+                    if (typeof this.requestSubmit === 'function') this.requestSubmit();
+                    else ${options.strictTarget ? "throw new Error('requestSubmit is unavailable');" : 'this.submit();'}
+                  }`,
+                  }),
+                'requestSubmit'
+              );
             } else {
-              // waitForNavigation: false - don't wait
+              await this.cdp.send('DOM.focus', { objectId });
+              if (method === 'enter') {
+                if (options.strictTarget) await this.settleKeyboardFocus(element, dispatch);
+                await this.pressInternal('Enter', undefined, dispatch);
+              } else {
+                await this.verifyActionTarget(element);
+                await this.clickResolvedElement(element, { ...options, optional: false }, dispatch);
+              }
             }
-
             return true;
-          }
-
-          // Try click if method includes it
-          if (method.includes('click')) {
-            await this.clickInternal(element.selector, { ...options, optional: false }, dispatch);
-
-            if (shouldWait === true) {
-              const observed = await this.waitForNavigation({
-                timeout: options.timeout ?? DEFAULT_TIMEOUT,
-                waitUntil: options.waitUntil ?? 'load',
-              });
-              if (observed) dispatch.observeNavigation();
-            } else if (shouldWait === 'auto') {
-              // Short wait to allow client-side handlers to run
-              await sleep(100);
-            }
-            // waitForNavigation: false - return immediately
-          }
-
-          return true;
+          };
+          if (shouldWait === false) return submit();
+          const auto =
+            shouldWait === 'auto'
+              ? isForm || method === 'enter'
+                ? 'mutation'
+                : 'delay'
+              : undefined;
+          return this.waitForActionNavigation(options, dispatch, submit, auto);
         },
-        { dispatch }
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
       )
     );
   }
@@ -2219,8 +2015,9 @@ export class Page {
    */
   async press(
     key: string,
-    options?: { modifiers?: Array<'Control' | 'Shift' | 'Alt' | 'Meta'>; timeout?: number }
+    options?: ActionOptions & { modifiers?: Array<'Control' | 'Shift' | 'Alt' | 'Meta'> }
   ): Promise<void> {
+    rejectStrictTarget(options ?? {}, 'press');
     return this.withActionDispatch(options ?? {}, (dispatch) =>
       this.pressInternal(key, options?.modifiers, dispatch)
     );
@@ -2244,7 +2041,8 @@ export class Page {
   /**
    * Execute a keyboard shortcut (e.g. "Control+a", "Meta+Shift+z")
    */
-  async shortcut(combo: string, options: { timeout?: number } = {}): Promise<void> {
+  async shortcut(combo: string, options: ActionOptions = {}): Promise<void> {
+    rejectStrictTarget(options, 'shortcut');
     return this.withActionDispatch(options, async (dispatch) => {
       const { modifiers, key } = parseShortcut(combo);
       // Route to the active OOPIF child session when inside a cross-origin frame.
@@ -2267,24 +2065,25 @@ export class Page {
    * Focus an element
    */
   async focus(selector: string | string[], options: ActionOptions = {}): Promise<boolean> {
-    // Cross-origin (OOPIF) frame active: focus on the child session so the real
-    // in-frame field receives focus (routed before findElement).
-    if (this.currentFrameSession) {
+    if (this.currentFrameSession && options.strictTarget === undefined)
       return this.focusInFrame(selector, options);
-    }
-    const element = await this.findElement(selector, options);
-    if (!element) {
-      if (options.optional) return false;
-      const selectorList = Array.isArray(selector) ? selector : [selector];
-      const hints = await generateHints(this, selectorList, 'focus').catch(() => []);
-      throw new ElementNotFoundError(selector, hints);
-    }
-
-    const focusPos = await this.getElementPosition({ nodeId: element.nodeId });
-    if (focusPos) this.setLastActionPosition(focusPos.center, focusPos.bbox);
-
-    await this.cdp.send('DOM.focus', { nodeId: element.nodeId });
-    return true;
+    return this.withActionDispatch(options, async (dispatch) => {
+      if (this.currentFrameSession) rejectStrictTarget(options, 'focus in an out-of-process frame');
+      const element = await this.findActionElement(selector, options);
+      if (!element) {
+        if (options.optional) return false;
+        throw new ElementNotFoundError(selector);
+      }
+      const focusPos = await this.getElementPosition({ objectId: element.objectId });
+      if (focusPos) this.setLastActionPosition(focusPos.center, focusPos.bbox);
+      await this.verifyActionTarget(element);
+      await dispatch.send(
+        () => this.cdp.send('DOM.focus', { objectId: element.objectId }),
+        'focus'
+      );
+      if (options.strictTarget) await this.settleKeyboardFocus(element, dispatch);
+      return true;
+    });
   }
 
   /**
@@ -2292,73 +2091,31 @@ export class Page {
    */
   async hover(selector: string | string[], options: ActionOptions = {}): Promise<boolean> {
     this.assertOopifUnsupported('hover');
-    return this.withStaleNodeRetry(async () => {
-      const element = await this.findElement(selector, options);
-      if (!element) {
-        if (options.optional) return false;
-        const selectorList = Array.isArray(selector) ? selector : [selector];
-        const hints = await generateHints(this, selectorList, 'hover').catch(() => []);
-        throw new ElementNotFoundError(selector, hints);
-      }
-
-      await this.scrollIntoView(element.nodeId);
-
-      const objectId = await this.resolveObjectId(element.nodeId);
-
-      // Actionability checks
-      try {
-        await ensureActionable(this.cdp, objectId, ['visible', 'stable'], {
-          timeout: options.timeout ?? DEFAULT_TIMEOUT,
-        });
-      } catch (e) {
-        if (options.optional) return false;
-        throw e;
-      }
-
-      // Use getContentQuads for precise coordinates (handles CSS transforms)
-      let x: number;
-      let y: number;
-      try {
-        const { quads } = await this.cdp.send<{ quads: number[][] }>('DOM.getContentQuads', {
-          objectId,
-        });
-        if (quads?.length > 0) {
-          const quad = quads[0]!;
-          x = (quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4;
-          y = (quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4;
-          const minX = Math.min(quad[0]!, quad[2]!, quad[4]!, quad[6]!);
-          const maxX = Math.max(quad[0]!, quad[2]!, quad[4]!, quad[6]!);
-          const minY = Math.min(quad[1]!, quad[3]!, quad[5]!, quad[7]!);
-          const maxY = Math.max(quad[1]!, quad[3]!, quad[5]!, quad[7]!);
-          this.setLastActionPosition(
-            { x, y },
-            { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
-          );
-        } else {
-          throw new Error('No quads');
-        }
-      } catch {
-        const box = await this.getBoxModel(element.nodeId);
-        if (!box) {
-          if (options.optional) return false;
-          throw new Error('Could not get element position');
-        }
-        x = box.content[0]! + box.width / 2;
-        y = box.content[1]! + box.height / 2;
-        this.setLastActionPosition(
-          { x, y },
-          { x: box.content[0]!, y: box.content[1]!, width: box.width, height: box.height }
-        );
-      }
-
-      await this.cdp.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x,
-        y,
-      });
-
-      return true;
-    });
+    return this.withActionDispatch(options, (dispatch) =>
+      this.withStaleNodeRetry(
+        async () => {
+          const element = await this.findActionElement(selector, options);
+          if (!element) {
+            if (options.optional) return false;
+            throw new ElementNotFoundError(selector);
+          }
+          try {
+            await this.scrollIntoView(element.nodeId, element.objectId);
+            await ensureActionable(this.cdp, element.objectId, ['visible', 'stable'], {
+              timeout: options.timeout ?? DEFAULT_TIMEOUT,
+            });
+            const point = await this.preparePointer(element);
+            await this.checkPointer(element, point);
+            await this.movePointer(point, dispatch, true);
+          } catch (error) {
+            if (options.optional && error instanceof ActionabilityError) return false;
+            throw error;
+          }
+          return true;
+        },
+        { dispatch, retries: options.strictTarget ? 0 : undefined }
+      )
+    );
   }
 
   /**
@@ -2368,6 +2125,7 @@ export class Page {
     selector: string | string[],
     options: ActionOptions & { x?: number; y?: number } = {}
   ): Promise<boolean> {
+    rejectStrictTarget(options, 'scroll');
     this.assertOopifUnsupported('scroll');
     const { x, y } = options;
 
@@ -2402,6 +2160,15 @@ export class Page {
    * @returns true if switch succeeded
    */
   async switchToFrame(selector: string | string[], options: ActionOptions = {}): Promise<boolean> {
+    return options.strictTarget === undefined
+      ? this.switchToFrameInternal(selector, options)
+      : this.withActionDispatch(options, () => this.switchToFrameInternal(selector, options));
+  }
+
+  private async switchToFrameInternal(
+    selector: string | string[],
+    options: ActionOptions
+  ): Promise<boolean> {
     const frameKey = Array.isArray(selector) ? selector[0]! : selector;
 
     // Nested descent: we are already inside an OOPIF child session, so the
@@ -2414,6 +2181,7 @@ export class Page {
     // descend into its own (grand)child OOPIF session if it is ITSELF
     // cross-origin.
     if (this.currentFrameSession) {
+      rejectStrictTarget(options, 'switchFrame from an out-of-process frame');
       const sessionId = this.currentFrameSession;
       const timeout = options.timeout ?? DEFAULT_TIMEOUT;
       const nestedElement = await this.findElementInSession(selector, sessionId, timeout);
@@ -2441,7 +2209,7 @@ export class Page {
         // the nested frame's own context instead of the OOPIF's top one.
         this.oopifFrameRootFrameId = desc.node.frameId ?? null;
         this.currentFrame = frameKey;
-        this.refMap.clear();
+        this.invalidateRefs();
         return true;
       }
 
@@ -2484,7 +2252,12 @@ export class Page {
     // not retry and still falls through to the normal ElementNotFoundError below —
     // no infinite loop, no misleading message. Same-origin/top-level behaviour is
     // unchanged (findElement already ran there; it is only wrapped now).
-    const element = await this.withStaleNodeRetry(() => this.findElement(selector, options));
+    const retained =
+      options.strictTarget !== undefined ? await this.findActionElement(selector, options) : null;
+    const element =
+      options.strictTarget !== undefined
+        ? retained
+        : await this.withStaleNodeRetry(() => this.findElement(selector, options));
     if (!element) {
       if (options.optional) return false;
       throw new ElementNotFoundError(selector);
@@ -2502,7 +2275,12 @@ export class Page {
     // cross-origin document commits to its own renderer; keying off it takes the
     // same-origin branch, fails to get an execution context, and would return
     // `true` with `currentFrameSession=null` — the silent mis-resolution bug.
-    const { frameId, contentNodeId } = await this.describeFrameElement(selector, element, options);
+    const { frameId, contentNodeId } = await this.describeFrameElement(
+      selector,
+      element,
+      options,
+      retained ?? undefined
+    );
 
     // AUTHORITATIVE OOPIF entry: a cross-origin child session already attached for
     // this frameId (even when contentDocument was transiently non-null). No wait
@@ -2540,14 +2318,13 @@ export class Page {
       );
     }
 
+    if (retained && !frameId)
+      throw new CapabilityError('strict_target', 'Selected frame has no verified frame identity');
+
     // contentDocument is reachable: EITHER a genuine same-origin frame OR a
     // genuine OOPIF caught mid-commit (transient non-null contentDocument before
     // its cross-origin renderer attaches). Take the same-origin path, but never
     // finish in the silent "broken, no session" state for a cross-origin frame.
-    this.frameContexts.set(frameKey, contentNodeId);
-    this.currentFrame = frameKey;
-    this.rootNodeId = contentNodeId;
-
     if (frameId) {
       const { timeout = DEFAULT_TIMEOUT } = options;
 
@@ -2575,15 +2352,25 @@ export class Page {
           return true;
         }
 
+        if (retained) {
+          throw new CapabilityError(
+            'strict_target',
+            'Selected frame has no verified execution context'
+          );
+        }
+
         // No child session attached within the timeout. Distinguish a genuine
         // same-origin frame that merely lacks a JS context (e.g. a sandboxed
         // iframe — DOM still reachable via the parent session; keep the historical
         // brokenFrame behaviour) from a cross-origin frame that committed to its
         // own renderer and never attached (contentDocument now UNREACHABLE — must
         // not succeed silently as a broken parent-resolving frame).
-        const recheck = await this.describeFrameElement(selector, element, options).catch(
-          () => ({ frameId: undefined, contentNodeId: undefined }) as ReturnFrameDescribe
-        );
+        const recheck = await this.describeFrameElement(
+          selector,
+          element,
+          options,
+          retained ?? undefined
+        ).catch(() => ({ frameId: undefined, contentNodeId: undefined }) as ReturnFrameDescribe);
         if (recheck.contentNodeId !== undefined) {
           // Still same-origin (reachable): preserve the historical broken-frame
           // behaviour so DOM operations can still work via CDP.
@@ -2609,8 +2396,12 @@ export class Page {
       }
     }
 
+    this.frameContexts.set(frameKey, contentNodeId);
+    this.currentFrame = frameKey;
+    this.rootNodeId = contentNodeId;
+
     // Clear ref map since we're in a new context
-    this.refMap.clear();
+    this.invalidateRefs();
 
     return true;
   }
@@ -2628,31 +2419,36 @@ export class Page {
   private async describeFrameElement(
     selector: string | string[],
     element: ElementInfo,
-    options: ActionOptions
+    options: ActionOptions,
+    retained?: ActionElement
   ): Promise<ReturnFrameDescribe> {
     let el: ElementInfo = element;
     let reresolve = false;
-    return this.withStaleNodeRetry(async () => {
-      try {
-        if (reresolve) {
-          // A prior attempt hit a stale node; re-resolve the iframe element fresh.
-          const fresh = await this.findElement(selector, options);
-          if (fresh) el = fresh;
+    return this.withStaleNodeRetry(
+      async () => {
+        try {
+          if (reresolve) {
+            // A prior attempt hit a stale node; re-resolve the iframe element fresh.
+            const fresh = await this.findElement(selector, options);
+            if (fresh) el = fresh;
+          }
+          if (retained) await this.verifyActionTarget(retained);
+          const objectId = retained?.objectId ?? (await this.resolveObjectId(el.nodeId));
+          const desc = await this.cdp.send<{
+            node: { contentDocument?: { nodeId: number }; frameId?: string };
+          }>('DOM.describeNode', { objectId, depth: 1 });
+          return {
+            frameId: desc.node.frameId,
+            contentNodeId: desc.node.contentDocument?.nodeId,
+          };
+        } catch (e) {
+          // Force a fresh element resolve if withStaleNodeRetry retries this fn.
+          reresolve = true;
+          throw e;
         }
-        const objectId = await this.resolveObjectId(el.nodeId);
-        const desc = await this.cdp.send<{
-          node: { contentDocument?: { nodeId: number }; frameId?: string };
-        }>('DOM.describeNode', { objectId, depth: 1 });
-        return {
-          frameId: desc.node.frameId,
-          contentNodeId: desc.node.contentDocument?.nodeId,
-        };
-      } catch (e) {
-        // Force a fresh element resolve if withStaleNodeRetry retries this fn.
-        reresolve = true;
-        throw e;
-      }
-    });
+      },
+      { retries: retained ? 0 : undefined }
+    );
   }
 
   /**
@@ -2681,7 +2477,7 @@ export class Page {
     this.currentFrameSession = null;
     this.oopifFrameRootNodeId = null;
     this.oopifFrameRootFrameId = null;
-    this.refMap.clear();
+    this.invalidateRefs();
   }
 
   /**
@@ -2717,10 +2513,8 @@ export class Page {
    */
   private pruneOopifFrames(): void {
     if (typeof this.cdp.hasSession !== 'function') return;
-    for (const [key, record] of this.oopifFrames) {
-      if (!this.cdp.hasSession(record.sessionId)) {
-        this.oopifFrames.delete(key);
-      }
+    for (const { sessionId } of this.oopifFrames.values()) {
+      if (!this.cdp.hasSession(sessionId)) this.dropOopifSession(sessionId);
     }
   }
 
@@ -2728,9 +2522,10 @@ export class Page {
    * Forget a detached child session: remove any OOPIF registry entry bound to it
    * and, if it was the active frame session, drop back to the top-level document
    * so no further action targets the dead session. Wired to
-   * `Target.detachedFromTarget` in {@link init}.
+   * session lifecycle events in {@link init}.
    */
   private dropOopifSession(sessionId: string): void {
+    this.networkTracker.detach(sessionId);
     for (const [key, record] of this.oopifFrames) {
       if (record.sessionId === sessionId) this.oopifFrames.delete(key);
     }
@@ -2742,6 +2537,7 @@ export class Page {
       unsubscribe();
       this.oopifSessionUnsubscribers.delete(sessionId);
     }
+    this.oopifFrameExecutionContexts.delete(sessionId);
     if (this.currentFrameSession === sessionId) {
       // The active frame's session died mid-interaction. A partial reset that
       // only cleared `currentFrameSession` would leave `rootNodeId`,
@@ -2750,10 +2546,11 @@ export class Page {
       // session (wrong-node errors / acting on an unrelated element — BUG C).
       // Fall all the way back to the top-level document instead.
       this.rootNodeId = null;
+      this.invalidateRefs();
       this.resetFrameState();
       this.frameIdentityError = new CapabilityError(
         'FRAME_CONTEXT_MISMATCH',
-        'Selected child session detached; select the main frame explicitly'
+        'Selected child session ended; select the main frame explicitly'
       );
     }
   }
@@ -2894,7 +2691,7 @@ export class Page {
               'FRAME_CONTEXT_MISMATCH',
               'Selected frame identity could not be verified'
             );
-      this.refMap.clear();
+      this.invalidateRefs();
       this.rootNodeId = null;
       throw this.frameIdentityError;
     }
@@ -2948,7 +2745,7 @@ export class Page {
     // a same-origin nested iframe re-roots it (fix #2, see switchToFrame).
     this.oopifFrameRootNodeId = null;
     this.oopifFrameRootFrameId = null;
-    this.refMap.clear();
+    this.invalidateRefs();
 
     // Prime the child document so the first in-frame action doesn't race the
     // child's async load. Best-effort: actions poll for the node regardless.
@@ -3016,7 +2813,10 @@ export class Page {
    * OOPIF), that nested document's nodeId is the root. Otherwise falls back to
    * the session's own top-level document (the common, non-nested case).
    */
-  private async getOopifQueryRoot(sessionId: string): Promise<number | undefined> {
+  private async getOopifQueryRoot(
+    sessionId: string,
+    budget?: CDPSendOptions
+  ): Promise<number | undefined> {
     if (sessionId === this.currentFrameSession && this.oopifFrameRootNodeId !== null) {
       return this.oopifFrameRootNodeId;
     }
@@ -3024,7 +2824,8 @@ export class Page {
       const doc = await this.cdp.send<{ root: { nodeId: number } }>(
         'DOM.getDocument',
         { depth: 0 },
-        sessionId
+        sessionId,
+        budget
       );
       return doc.root?.nodeId;
     } catch {
@@ -3135,25 +2936,35 @@ export class Page {
   private async evalInOopifRoot<T>(
     sel: string,
     sessionId: string,
-    functionDeclaration: string
+    functionDeclaration: string,
+    budget?: CDPSendOptions
   ): Promise<T | undefined> {
-    const root = await this.getOopifQueryRoot(sessionId);
-    if (!root) return undefined;
+    const deadline = budget?.timeout === undefined ? undefined : clockNow() + budget.timeout;
+    const read = <U>(probe: (options?: CDPSendOptions) => Promise<U>): Promise<U> =>
+      deadline === undefined ? probe(budget) : readWithinDeadline(probe, deadline, budget?.signal);
     try {
-      const rootObj = await this.cdp.send<{ object: { objectId: string } }>(
-        'DOM.resolveNode',
-        { nodeId: root },
-        sessionId
+      const root = await read((options) => this.getOopifQueryRoot(sessionId, options));
+      if (!root) return undefined;
+      const rootObj = await read((options) =>
+        this.cdp.send<{ object: { objectId: string } }>(
+          'DOM.resolveNode',
+          { nodeId: root },
+          sessionId,
+          options
+        )
       );
-      const res = await this.cdp.send<{ result: { value: T } }>(
-        'Runtime.callFunctionOn',
-        {
-          objectId: rootObj.object.objectId,
-          functionDeclaration,
-          arguments: [{ value: sel }],
-          returnByValue: true,
-        },
-        sessionId
+      const res = await read((options) =>
+        this.cdp.send<{ result: { value: T } }>(
+          'Runtime.callFunctionOn',
+          {
+            objectId: rootObj.object.objectId,
+            functionDeclaration,
+            arguments: [{ value: sel }],
+            returnByValue: true,
+          },
+          sessionId,
+          options
+        )
       );
       return res.result.value;
     } catch {
@@ -3171,25 +2982,23 @@ export class Page {
   private async waitForSelectorInSession(
     selectors: string[],
     sessionId: string,
-    state: 'visible' | 'hidden' | 'attached' | 'detached',
-    timeout: number
+    options: WaitForOptions
   ): Promise<boolean> {
+    const { state = 'visible' } = options;
     const wantPresent = state === 'visible' || state === 'attached';
-    const buildFn = (): string =>
+    const fn =
       state === 'attached' || state === 'detached'
         ? `function(sel) { ${DEEP_QUERY_SCRIPT} return deepQuery(sel, this) !== null; }`
         : `function(sel) { ${DEEP_QUERY_SCRIPT} ${VISIBLE_PREDICATE_SCRIPT} return bpElementVisible(deepQuery(sel, this)); }`;
-
-    const deadline = clockNow() + timeout;
-    const fn = buildFn();
-    for (;;) {
-      for (const sel of selectors) {
-        const present = (await this.evalInOopifRoot<boolean>(sel, sessionId, fn)) === true;
-        if ((wantPresent && present) || (!wantPresent && !present)) return true;
+    const result = await pollSelectors(
+      selectors,
+      { ...options, deadline: this.actionDeadline },
+      async (selector, budget) => {
+        const present = await this.evalInOopifRoot<boolean>(selector, sessionId, fn, budget);
+        return present === wantPresent;
       }
-      if (clockNow() >= deadline) return false;
-      await sleep(100);
-    }
+    );
+    return result.success;
   }
 
   /**
@@ -3243,7 +3052,7 @@ export class Page {
         return { found: true, reason };
       }`;
 
-    const deadline = clockNow() + timeout;
+    const deadline = Math.min(this.actionDeadline ?? Infinity, clockNow() + timeout);
     let lastFound = false;
     let lastReason = 'unknown';
     for (;;) {
@@ -3252,7 +3061,10 @@ export class Page {
           found: boolean;
           reason?: string | null;
           relaxed?: boolean;
-        }>(sel, sessionId, fn);
+        }>(sel, sessionId, fn, {
+          timeout: remainingTime(deadline),
+          signal: this.actionSignal,
+        });
         if (!result) continue;
         const { found, reason, relaxed } = result;
         if (found && (reason === null || reason === undefined)) {
@@ -3263,12 +3075,11 @@ export class Page {
           lastReason = reason ?? 'unknown';
         }
       }
-      if (clockNow() >= deadline) {
+      if (!(await sleepWithinDeadline(100, deadline, this.actionSignal))) {
         return lastFound
           ? { ok: false, found: true, selector: selectors[0]!, reason: lastReason }
           : { ok: false, found: false };
       }
-      await sleep(100);
     }
   }
 
@@ -3344,6 +3155,38 @@ export class Page {
     if (!found) {
       if (opts.optional) return null;
       throw new ElementNotFoundError(selector);
+    }
+
+    const selection = actionTargetExpression(
+      [found.selector],
+      undefined,
+      undefined,
+      [],
+      opts.allowOpacityZero
+    );
+    const { result, exceptionDetails } = await this.cdp.send<{
+      result: { value?: (TargetCheck & { candidates?: string }) | null };
+      exceptionDetails?: ExceptionDetails;
+    }>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: found.objectId,
+        functionDeclaration: `function() {
+        const binding = ${selection};
+        if (binding?.status) return binding;
+        return binding?.element === this ? null : {
+          status: 'replaced', message: 'In-frame target changed before input'
+        };
+      }`,
+        returnByValue: true,
+      },
+      sessionId
+    );
+    if (exceptionDetails || result?.value === undefined)
+      throw new TargetIdentityError('replaced', 'Could not verify the retained in-frame target');
+    if (result.value) {
+      const { status, message, candidates } = result.value;
+      throw targetIssueFromProperties(status, message, candidates);
     }
 
     if (
@@ -3646,17 +3489,17 @@ export class Page {
    * Wait for an element to reach a state
    */
   async waitFor(selector: string | string[], options: WaitForOptions = {}): Promise<boolean> {
+    rejectStrictTarget(options, 'waitFor');
     const { timeout = DEFAULT_TIMEOUT, state = 'visible' } = options;
     const selectors = Array.isArray(selector) ? selector : [selector];
 
     // Cross-origin (OOPIF) frame active: poll the child session's own context.
     if (this.currentFrameSession) {
-      const success = await this.waitForSelectorInSession(
-        selectors,
-        this.currentFrameSession,
+      const success = await this.waitForSelectorInSession(selectors, this.currentFrameSession, {
+        ...options,
         state,
-        timeout
-      );
+        timeout,
+      });
       if (!success && !options.optional) {
         throw new TimeoutError(`Timeout waiting for ${selectors.join(' or ')} to be ${state}`);
       }
@@ -3666,6 +3509,9 @@ export class Page {
     const result = await waitForAnyElement(this.cdp, selectors, {
       state,
       timeout,
+      pollInterval: options.pollInterval,
+      deadline: this.actionDeadline,
+      signal: options.signal,
       contextId: this.currentFrameContextId ?? undefined,
     }).catch((error: unknown) => {
       if (error instanceof Error && error.message === 'Action deadline exceeded before dispatch')
@@ -3686,10 +3532,12 @@ export class Page {
    * first snapshot and through pages that continue making background requests.
    */
   async waitForReady(options: WaitForReadyOptions = {}): Promise<boolean> {
+    rejectStrictTarget(options, 'waitForReady');
     this.assertOopifUnsupported('waitForReady');
     const result = await waitForReadyStrategy(this.cdp, {
       ...options,
       timeout: options.timeout ?? DEFAULT_TIMEOUT,
+      deadline: this.actionDeadline,
       contextId: this.currentFrameContextId ?? undefined,
       refMap: this.exportRefMap(),
     });
@@ -3721,35 +3569,119 @@ export class Page {
   async waitForNavigation(
     options: ActionOptions & { expectedUrl?: string } = {}
   ): Promise<boolean> {
-    const { timeout = DEFAULT_TIMEOUT } = options;
-    const result = await waitForNav(this.cdp, {
-      timeout,
-      waitUntil: options.waitUntil ?? 'load',
-      expectedUrl: options.expectedUrl,
-    });
-    this._lastNavigationMilestone = result.milestone;
+    rejectStrictTarget(options, 'waitForNavigation');
+    const observed = await this.observeNavigation(options);
+    if (!observed && !options.optional) throw new TimeoutError('Navigation timeout');
+    return observed;
+  }
 
-    if (!result.success && !options.optional) {
-      throw new TimeoutError('Navigation timeout');
+  private async observeNavigation(
+    options: ActionOptions & { expectedUrl?: string },
+    trigger?: Parameters<typeof waitForNav>[2]
+  ): Promise<boolean> {
+    const timeout = Math.max(
+      0,
+      Math.min(options.timeout ?? DEFAULT_TIMEOUT, (this.actionDeadline ?? Infinity) - clockNow())
+    );
+    this._lastNavigationMilestone = undefined;
+    try {
+      const result = await waitForNav(
+        this.cdp,
+        {
+          timeout,
+          waitUntil: options.waitUntil,
+          expectedUrl: options.expectedUrl,
+          targetId: this._targetId,
+        },
+        trigger
+      );
+      this._lastNavigationMilestone = result.milestone;
+      if (result.milestone) this.resetFrameState();
+      return result.success;
+    } finally {
+      this.rootNodeId = null;
+      this.invalidateRefs();
     }
+  }
 
-    this.rootNodeId = null;
-    this.refMap.clear();
-    return result.success;
+  private async waitForActionNavigation(
+    options: ActionOptions,
+    dispatch: ActionDispatch,
+    trigger: () => Promise<boolean>,
+    auto?: 'mutation' | 'delay'
+  ): Promise<boolean> {
+    let action: Promise<boolean> | undefined;
+    const observed = await this.observeNavigation(options, async ({ signal }, stopWaiting) => {
+      action = trigger();
+      if (!(await action)) {
+        stopWaiting();
+        return;
+      }
+      if (auto && !signal.aborted) {
+        const timer = setTimeout(stopWaiting, auto === 'mutation' ? 1500 : 100);
+        signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+        if (auto === 'mutation') {
+          void this.waitForDOMMutation(1000, signal).then(stopWaiting, () => {});
+        }
+      }
+    });
+    // Preserve input errors when the navigation timer expired first.
+    const acted = (await action) ?? false;
+    if (observed) dispatch.observeNavigation();
+    if (!auto && !observed && !options.optional) throw new TimeoutError('Navigation timeout');
+    return acted;
   }
 
   /**
    * Wait for network to be idle
    */
   async waitForNetworkIdle(options: NetworkIdleOptions = {}): Promise<boolean> {
+    rejectStrictTarget(options, 'waitForNetworkIdle');
     const { timeout = DEFAULT_TIMEOUT, idleTime = 500 } = options;
-    const result = await waitForIdle(this.cdp, { timeout, idleTime });
+    const result = await waitForIdle(this.cdp, {
+      timeout,
+      idleTime,
+      deadline: this.actionDeadline,
+      signal: options.signal,
+    });
+    this.lastNetworkIdleDiagnostics = result.networkIdle;
 
     if (!result.success && !options.optional) {
       throw new TimeoutError('Network idle timeout');
     }
 
     return result.success;
+  }
+
+  /** Reports the tracked state from the most recent network idle wait. */
+  getNetworkIdleDiagnostics(): NetworkIdleDiagnostics | undefined {
+    return this.lastNetworkIdleDiagnostics;
+  }
+
+  private networkFrameForContext(sessionId: string | undefined, contextId: number) {
+    const contexts =
+      sessionId === this.cdp.sessionId
+        ? this.frameExecutionContexts
+        : this.oopifFrameExecutionContexts;
+    for (const [frameId, id] of contexts) {
+      if (id === contextId) return frameId;
+    }
+    return undefined;
+  }
+
+  private networkFrame() {
+    const sessionId = this.currentFrameSession ?? this.cdp.sessionId;
+    let frameId: string | undefined;
+    if (this.currentFrameSession) {
+      frameId =
+        this.oopifFrameRootFrameId ??
+        [...this.oopifFrames.values()].find((frame) => frame.sessionId === sessionId)?.targetId;
+    } else if (this.currentFrameContextId !== null) {
+      frameId = this.networkFrameForContext(sessionId, this.currentFrameContextId);
+    } else if (!this.currentFrame && !this.frameIdentityError) {
+      frameId = this.mainNetworkFrameId;
+    }
+    return { sessionId, frameId };
   }
 
   // ============ JavaScript Execution ============
@@ -3770,6 +3702,10 @@ export class Page {
       script = expression;
     }
 
+    return this.evaluateScript<T>(script);
+  }
+
+  private async evaluateScript<T>(script: string, budget?: CDPSendOptions): Promise<T> {
     const params: Record<string, unknown> = {
       expression: script,
       returnByValue: true,
@@ -3784,7 +3720,9 @@ export class Page {
     // iframe execution context if we're in a (non-OOPIF) frame.
     const evalSessionId = this.currentFrameSession ?? undefined;
     if (evalSessionId !== undefined && this.oopifFrameRootFrameId) {
-      const nestedContextId = this.oopifFrameExecutionContexts.get(this.oopifFrameRootFrameId);
+      const nestedContextId = this.oopifFrameExecutionContexts
+        .get(evalSessionId)
+        ?.get(this.oopifFrameRootFrameId);
       if (nestedContextId === undefined) {
         // We're re-rooted onto a same-origin nested iframe INSIDE this OOPIF
         // child session, but its execution context was never observed (e.g.
@@ -3807,7 +3745,7 @@ export class Page {
     const result = await this.cdp.send<{
       result: RemoteObject;
       exceptionDetails?: ExceptionDetails;
-    }>('Runtime.evaluate', params, evalSessionId);
+    }>('Runtime.evaluate', params, evalSessionId, budget);
 
     if (result.exceptionDetails) {
       throw new Error(this.formatEvaluationError(result.exceptionDetails));
@@ -3877,7 +3815,10 @@ export class Page {
     }
 
     return this.withStaleNodeRetry(async () => {
-      const element = await this.findElement(selector, { timeout: DEFAULT_TIMEOUT });
+      const element = await this.findElement(selector, {
+        timeout: DEFAULT_TIMEOUT,
+        optional: true,
+      });
       if (!element) return '';
 
       const objectId = await this.resolveObjectId(element.nodeId);
@@ -3904,18 +3845,13 @@ export class Page {
    * Selector parity with `waitFor`: plain CSS selectors (attribute selectors
    * like `[data-testid='toolbar']`, `#id`, `.class`, descendant combinators)
    * and browser-pilot special selectors (`text:` / `role:`) are supported.
-   * For special selectors the match is the single best element, so `count` is
-   * 0 or 1.
+   * Special selectors report all matching elements unless an index was supplied.
    */
   async elementState(selector: string): Promise<ElementState> {
     this.assertOopifUnsupported('elementState');
-    // Special selectors (text:/role:) resolve to the single best element and
-    // must count hidden elements as "existing"; visibility is computed below.
-    const specialLookup = buildSpecialSelectorLookupExpression(selector, { includeHidden: true });
-
-    const matchesExpr = specialLookup
-      ? `(() => { const bpEl = ${specialLookup}; return bpEl ? [bpEl] : []; })()`
-      : `deepQueryAll(${JSON.stringify(selector)})`;
+    const matchesExpr =
+      buildSpecialSelectorMatchesExpression(selector) ??
+      `deepQueryAll(${JSON.stringify(selector)})`;
 
     const expression = `(() => {
       ${VISIBLE_PREDICATE_SCRIPT}
@@ -4073,6 +4009,7 @@ export class Page {
     files: FileInput[],
     options: ActionOptions = {}
   ): Promise<boolean> {
+    rejectStrictTarget(options, 'setInputFiles');
     this.assertOopifUnsupported('setInputFiles');
     return this.withStaleNodeRetry(async () => {
       const element = await this.findElement(selector, options);
@@ -4265,6 +4202,58 @@ export class Page {
     const actualSorted = [...actual].sort();
     const expectedSorted = [...expected].sort();
     return actualSorted.every((value, index) => value === expectedSorted[index]);
+  }
+
+  private async selectRetainedNativeOptions(
+    element: ActionElement,
+    values: string[],
+    dispatch: ActionDispatch
+  ): Promise<boolean> {
+    return dispatch
+      .send(async () => {
+        const { result, exceptionDetails } = await this.cdp.send<{
+          result: { value?: { changed?: boolean; issue?: TargetCheck } };
+          exceptionDetails?: ExceptionDetails;
+        }>('Runtime.callFunctionOn', {
+          objectId: element.proofId,
+          functionDeclaration: `function(values) {
+          const issue = this.verify(false);
+          if (issue) return { issue };
+          const select = this.element;
+          if (!(select instanceof HTMLSelectElement) || select.matches(':disabled'))
+            return { issue: { status: 'invalid', message: 'Strict selection requires an enabled native select' } };
+          const options = Array.from(select.options);
+          const wanted = new Set();
+          for (const value of values) {
+            const matches = options.filter(option =>
+              option.value === value || option.text === value || option.label === value);
+            if (matches.length !== 1)
+              return { issue: { status: 'ambiguous_target', message: 'Strict selection requires one option for each requested value' } };
+            if (matches[0].matches(':disabled'))
+              return { issue: { status: 'invalid', message: 'Requested select option is disabled' } };
+            wanted.add(matches[0]);
+          }
+          if (!select.multiple && wanted.size !== 1)
+            return { issue: { status: 'invalid', message: 'Single-select requires one option' } };
+          if (options.every(option => option.selected === wanted.has(option))) return { changed: false };
+          for (const option of options) option.selected = wanted.has(option);
+          select.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          select.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return { changed: true };
+        }`,
+          arguments: [{ value: values }],
+          returnByValue: true,
+        });
+        if (exceptionDetails || !result.value)
+          throw new Error('Native select mutation did not return a result');
+        const { issue, changed } = result.value;
+        if (issue)
+          throw Object.assign(targetIssue(issue.status, issue.message), {
+            dispatchState: 'not_dispatched',
+          });
+        return changed === true;
+      }, 'selectValue')
+      .then(() => true);
   }
 
   private async applyNativeSelectByKeyboard(
@@ -4651,86 +4640,94 @@ export class Page {
   }
 
   /**
-   * Wait for a download to complete, triggered by an action
+   * Materialize one top-level frame download using an explicitly supplied host capability.
    */
   async waitForDownload(
     trigger: () => Promise<void>,
-    options: ActionOptions = {}
+    options: WaitForDownloadOptions = {}
   ): Promise<Download> {
-    const { timeout = DEFAULT_TIMEOUT } = options;
+    rejectStrictTarget(options, 'waitForDownload');
+    const { adapter, ctx, timeout = DEFAULT_TIMEOUT } = options;
+    if (!adapter) throw new CapabilityError('download');
+    const clock = ctx?.clock ?? systemClock;
+    const started = clock.now();
+    const remaining = Math.min(
+      timeout,
+      (ctx?.deadline ?? Infinity) - started,
+      (this.actionDeadline ?? Infinity) - clockNow()
+    );
+    const lifetime = new AbortController();
+    const operation = { clock, deadline: started + remaining, signal: lifetime.signal };
+    const admit = () => {
+      if (ctx?.signal.aborted || lifetime.signal.aborted) throw new CapabilityError('cancelled');
+      if (!Number.isFinite(remaining) || clock.now() >= operation.deadline)
+        throw new CapabilityError('deadline');
+      if (this.disposed || this.currentFrame !== null || this.frameIdentityError)
+        throw new CapabilityError('download', 'Downloads require a live top-level frame');
+    };
+    admit();
 
-    // Enable download events
-    await this.cdp.send('Browser.setDownloadBehavior', {
-      behavior: 'allowAndName',
-      eventsEnabled: true,
-    });
-
-    return new Promise<Download>((resolve, reject) => {
-      let downloadGuid: string | undefined;
-      let suggestedFilename: string | undefined;
-      let resolved = false;
-
-      const timeoutTimer = setTimeout(() => {
-        if (!resolved) {
-          cleanup();
-          reject(new TimeoutError(`Download timed out after ${timeout}ms`));
-        }
-      }, timeout);
-
-      const onDownloadWillBegin = (params: Record<string, unknown>) => {
-        downloadGuid = params['guid'] as string;
-        suggestedFilename = params['suggestedFilename'] as string;
-      };
-
-      const onDownloadProgress = (params: Record<string, unknown>) => {
-        if (params['guid'] === downloadGuid && params['state'] === 'completed') {
-          resolved = true;
-          cleanup();
-
-          const download: Download = {
-            filename: suggestedFilename ?? 'unknown',
-            content: async () => {
-              // In a full implementation, we'd read from the download path
-              // For now, return empty ArrayBuffer
-              return new ArrayBuffer(0);
+    let invoked = false;
+    try {
+      const capture = Promise.resolve().then(() => {
+        admit();
+        return adapter.capture(
+          {
+            cdp: this.downloadCDP,
+            targetId: this.targetId,
+            trigger: async () => {
+              admit();
+              if (invoked) throw new CapabilityError('download', 'Download already triggered');
+              invoked = true;
+              await trigger();
             },
-          };
-
-          resolve(download);
-        } else if (params['guid'] === downloadGuid && params['state'] === 'canceled') {
-          resolved = true;
-          cleanup();
-          reject(new Error('Download was canceled'));
-        }
-      };
-
-      const cleanup = () => {
-        clearTimeout(timeoutTimer);
-        this.cdp.off('Browser.downloadWillBegin', onDownloadWillBegin);
-        this.cdp.off('Browser.downloadProgress', onDownloadProgress);
-      };
-
-      this.cdp.on('Browser.downloadWillBegin', onDownloadWillBegin);
-      this.cdp.on('Browser.downloadProgress', onDownloadProgress);
-
-      // Execute the trigger action
-      trigger().catch((err) => {
-        if (!resolved) {
-          resolved = true;
-          cleanup();
-          reject(err);
-        }
+          },
+          operation
+        );
       });
-    });
+      const pending =
+        clock === systemClock
+          ? capture
+          : Promise.race([
+              capture,
+              clock.sleep(remaining, lifetime.signal).then(() => {
+                throw new CapabilityError('deadline', 'Download deadline exceeded');
+              }),
+            ]);
+      const download = await withinBudget(pending, { timeout: remaining, signal: ctx?.signal });
+      if (clock.now() >= operation.deadline) throw new CapabilityError('deadline');
+      return download;
+    } finally {
+      lifetime.abort();
+    }
   }
 
   // ============ Snapshot ============
 
-  /**
-   * Get an accessibility tree snapshot of the page
-   */
+  private async activeModalBackendNodeId(): Promise<number | null | false> {
+    const { result, exceptionDetails } = await this.cdp.send<{
+      result: RemoteObject;
+      exceptionDetails?: ExceptionDetails;
+    }>('Runtime.evaluate', { expression: ACTIVE_MODAL_EXPRESSION, returnByValue: false });
+    if (exceptionDetails || !result) return false;
+    if (result.subtype === 'null') return null;
+    if (!result.objectId) return false;
+    try {
+      const { node } = await this.cdp.send<{ node?: { backendNodeId?: number } }>(
+        'DOM.describeNode',
+        { objectId: result.objectId, depth: 0 }
+      );
+      return node?.backendNodeId ?? false;
+    } finally {
+      await this.cdp.send('Runtime.releaseObject', { objectId: result.objectId }).catch(() => {});
+    }
+  }
+
+  /** Get an accessibility tree snapshot of the page. */
   async snapshot(options: SnapshotOptions = {}): Promise<PageSnapshot> {
-    this.assertOopifUnsupported('snapshot');
+    const generation = this.refGeneration;
+    const previous = this.snapshotRefs;
+    const { frameId, identity: document } = await this.readRefDocument();
     const roleFilter = new Set((options.roles ?? []).map((role) => role.trim().toLowerCase()));
     // Fold url()+title() into a single Runtime.evaluate round-trip (one CDP
     // call instead of two) and fetch the AX tree in parallel.
@@ -4751,37 +4748,73 @@ export class Page {
           backendDOMNodeId?: number;
           properties?: Array<{ name: string; value: { value: unknown } }>;
         }>;
-      }>('Accessibility.getFullAXTree'),
+      }>('Accessibility.getFullAXTree', { frameId }),
     ]);
 
     const urlTitleValue = (urlTitle.result.value ?? {}) as { url?: string; title?: string };
     const url = urlTitleValue.url ?? '';
     const title = urlTitleValue.title ?? '';
 
-    // Process accessibility nodes
-    const nodes = axTree.nodes.filter((n) => !n.ignored);
-    const nodeMap = new Map(nodes.map((n) => [n.nodeId, n]));
-    let refCounter = 0;
-    const nodeRefs = new Map<string, string>();
+    const nodes = axTree.nodes.filter((node) => !node.ignored);
+    const nodeMap = new Map(nodes.map((node) => [node.nodeId, node]));
+    const interactiveRoles = new Set([
+      'button',
+      'link',
+      'textbox',
+      'checkbox',
+      'radio',
+      'combobox',
+      'listbox',
+      'menuitem',
+      'menuitemcheckbox',
+      'menuitemradio',
+      'option',
+      'searchbox',
+      'slider',
+      'spinbutton',
+      'switch',
+      'tab',
+      'treeitem',
+    ]);
 
-    // Clear and repopulate the ref map for ref-based selectors
-    this.refMap.clear();
-    this.refSemantics = {};
-    this.lastSnapshot = undefined;
-
-    // Assign refs to nodes
+    const refNodes: SnapshotRefCapture['nodes'] = [];
+    const structuralNodes: SnapshotRefCapture['nodes'] = [];
     for (const node of nodes) {
-      const ref = `e${++refCounter}`;
-      nodeRefs.set(node.nodeId, ref);
-      // Store mapping from ref to backendNodeId for ref-based selectors
-      if (node.backendDOMNodeId !== undefined) {
-        this.refMap.set(ref, node.backendDOMNodeId);
-        this.refSemantics[ref] = {
-          role: (node.role?.value ?? 'generic').toLowerCase(),
-          name: node.name?.value ?? '',
-        };
-      }
+      const backendNodeId = node.backendDOMNodeId;
+      if (backendNodeId === undefined || backendNodeId <= 0 || !Number.isSafeInteger(backendNodeId))
+        continue;
+      const role = (node.role?.value ?? 'generic').toLowerCase();
+      const candidates = interactiveRoles.has(role) ? refNodes : structuralNodes;
+      candidates.push({ nodeId: node.nodeId, backendNodeId, role, name: node.name?.value ?? '' });
     }
+
+    let attributes: Map<number, Record<string, string>> | undefined;
+    if (options.attributes && refNodes.length > 0) {
+      attributes = await this.snapshotAttributes(options.attributeNames).catch(() => undefined);
+    }
+
+    const captureIsCurrent = () =>
+      generation === this.refGeneration && previous === this.snapshotRefs;
+    if ((await this.documentIdentity()) !== document || !captureIsCurrent()) {
+      throw new SnapshotRefConflict();
+    }
+    const capture: SnapshotRefCapture = {
+      document,
+      url,
+      expectedRevision: previous.revision,
+      discardPrevious: !this.refsValid,
+      retiredRefs: this.retiredRefs,
+      nodes: refNodes.concat(structuralNodes),
+    };
+    const publication = this.refStore
+      ? await this.refStore.publish(capture, captureIsCurrent)
+      : allocateSnapshotRefs(previous, capture);
+    this.snapshotRefs = publication.state;
+    this.refsValid = generation === this.refGeneration;
+    this.legacyRefs.clear();
+    if (!this.refsValid) throw new SnapshotRefConflict();
+    this.retiredRefs.clear();
+    const nodeRefs = publication.refs;
 
     // Build tree structure
     const buildNode = (nodeId: string): SnapshotNode | null => {
@@ -4791,7 +4824,7 @@ export class Page {
       const role = (node.role?.value ?? 'generic').toLowerCase();
       const name = node.name?.value;
       const value = node.value?.value;
-      const ref = nodeRefs.get(nodeId)!;
+      const ref = nodeRefs.get(nodeId);
 
       const children: SnapshotNode[] = [];
       if (node.childIds) {
@@ -4826,11 +4859,31 @@ export class Page {
       };
     };
 
-    // Find root nodes (nodes without parents that are in the list)
-    const rootNodes = nodes.filter((n) => !n.parentId || !nodeMap.has(n.parentId));
+    const hasDialog =
+      roleFilter.size === 0 &&
+      nodes.some((node) => {
+        const role = node.role?.value?.toLowerCase();
+        return role === 'dialog' || role === 'alertdialog';
+      });
+    const modal = hasDialog ? await this.activeModalBackendNodeId() : null;
+    const modalRoot =
+      typeof modal === 'number' ? nodes.find((node) => node.backendDOMNodeId === modal) : undefined;
+    const rootNodes =
+      modal === null
+        ? nodes.filter((n) => !n.parentId || !nodeMap.has(n.parentId))
+        : modalRoot
+          ? [modalRoot]
+          : [];
     let accessibilityTree = rootNodes
       .map((n) => buildNode(n.nodeId))
       .filter((n): n is SnapshotNode => n !== null);
+
+    const modalRefs = new Set<string>();
+    const rememberModalRefs = (node: SnapshotNode): void => {
+      if (node.ref) modalRefs.add(node.ref);
+      node.children?.forEach(rememberModalRefs);
+    };
+    if (modalRoot) accessibilityTree.forEach(rememberModalRefs);
 
     if (roleFilter.size > 0) {
       const filteredAccessibilityTree: SnapshotNode[] = [];
@@ -4854,33 +4907,14 @@ export class Page {
     }
 
     // Extract interactive elements
-    const interactiveRoles = new Set([
-      'button',
-      'link',
-      'textbox',
-      'checkbox',
-      'radio',
-      'combobox',
-      'listbox',
-      'menuitem',
-      'menuitemcheckbox',
-      'menuitemradio',
-      'option',
-      'searchbox',
-      'slider',
-      'spinbutton',
-      'switch',
-      'tab',
-      'treeitem',
-    ]);
-
     const interactiveElements: InteractiveElement[] = [];
 
     for (const node of nodes) {
+      if (modal !== null && !modalRefs.has(nodeRefs.get(node.nodeId)!)) continue;
       const role = (node.role?.value ?? '').toLowerCase();
-      if (role && interactiveRoles.has(role) && (roleFilter.size === 0 || roleFilter.has(role))) {
-        const ref = nodeRefs.get(node.nodeId)!;
-        const name = (node.name?.value as string) ?? '';
+      const ref = nodeRefs.get(node.nodeId);
+      if (ref && interactiveRoles.has(role) && (roleFilter.size === 0 || roleFilter.has(role))) {
+        const name = node.name?.value ?? '';
         const disabled = node.properties?.find((p) => p.name === 'disabled')?.value.value as
           | boolean
           | undefined;
@@ -4888,6 +4922,7 @@ export class Page {
           node.properties?.find((p) => p.name === 'checked')?.value.value
         );
         const value = node.value?.value;
+        const nodeAttributes = attributes?.get(node.backendDOMNodeId!);
 
         // Generate a selector based on backendDOMNodeId
         // This is a simplified approach - in production you'd want more robust selectors
@@ -4903,6 +4938,7 @@ export class Page {
           disabled,
           checked,
           value: value !== undefined ? stringifyUnknown(value) : undefined,
+          ...(nodeAttributes ? { attributes: nodeAttributes } : {}),
         });
       }
     }
@@ -4911,7 +4947,7 @@ export class Page {
     const formatNode = (node: SnapshotNode, depth = 0): string => {
       let line = `${'  '.repeat(depth)}- ${node.role}`;
       if (node.name) line += ` "${node.name}"`;
-      line += ` ref:${node.ref}`;
+      if (node.ref) line += ` ref:${node.ref}`;
       if (node.disabled) line += ' (disabled)';
       if (node.checked !== undefined) line += node.checked ? ' (checked)' : ' (unchecked)';
       return line;
@@ -4939,27 +4975,12 @@ export class Page {
         ? accessibilityTree.map((node) => formatNode(node)).join('\n')
         : formatTree(accessibilityTree);
 
-    // Opt-in: enrich interactive elements with real DOM attributes via a
-    // single batched pass (one DOM.getDocument flatten), NOT one CDP call
-    // per node. Default-off so the cheap AX-only path is byte-for-byte
-    // unchanged.
-    if (options.attributes && interactiveElements.length > 0) {
-      try {
-        await this.enrichSnapshotAttributes(
-          interactiveElements,
-          nodeRefs,
-          nodeMap,
-          options.attributeNames
-        );
-      } catch {
-        // Enrichment is best-effort; never fail the snapshot over it.
-      }
-    }
-
-    const result: PageSnapshot = {
+    return {
       url,
       title,
       timestamp: new Date().toISOString(),
+      refRevision: publication.state.revision,
+      removedRefs: publication.removedRefs,
       accessibilityTree,
       interactiveElements,
       get text(): string {
@@ -4967,10 +4988,6 @@ export class Page {
         return textCache;
       },
     };
-    if (roleFilter.size === 0 && !options.attributes) {
-      this.lastSnapshot = result; // Store for stale ref recovery
-    }
-    return result;
   }
 
   /** Attributes captured by the opt-in `snapshot({ attributes: true })` pass. */
@@ -4987,99 +5004,110 @@ export class Page {
     'aria-label',
   ];
 
-  /**
-   * Batched DOM-attribute enrichment for {@link snapshot} (opt-in).
-   *
-   * Performs ONE `DOM.getDocument` flatten (depth -1, pierce) to obtain every
-   * node's `backendNodeId` + inline `attributes`, builds a
-   * `backendNodeId -> Record<string,string>` map, and assigns the relevant
-   * attributes (`id`, `data-testid`/`data-test`/`data-qa`, stable `class`es,
-   * `name`, `type`, ...) onto each `InteractiveElement.attributes`.
-   *
-   * This is a single round-trip regardless of element count.
-   */
-  private async enrichSnapshotAttributes(
-    interactiveElements: InteractiveElement[],
-    nodeRefs: Map<string, string>,
-    nodeMap: Map<string, { backendDOMNodeId?: number }>,
+  /** Read inline attributes in one pass, including shadow trees. */
+  private async snapshotAttributes(
     extraAttributeNames?: string[]
-  ): Promise<void> {
-    // Build ref -> backendNodeId from the AX node map (the snapshot's source of truth).
-    const refToBackendId = new Map<string, number>();
-    for (const [nodeId, ref] of nodeRefs.entries()) {
-      const backendId = nodeMap.get(nodeId)?.backendDOMNodeId;
-      if (backendId !== undefined) refToBackendId.set(ref, backendId);
-    }
-    if (refToBackendId.size === 0) return;
-
-    // ONE batched DOM read: full flattened document (incl. shadow/iframe piercing)
-    // with inline attributes. Single round-trip regardless of element count.
+  ): Promise<Map<number, Record<string, string>>> {
     const doc = await this.cdp.send<{ root: FlatDomNode }>('DOM.getDocument', {
       depth: -1,
       pierce: true,
     });
+    return extractAttributesByBackendId(doc.root, [
+      ...Page.ENRICHED_ATTRIBUTE_NAMES,
+      ...(extraAttributeNames ?? []),
+    ]);
+  }
 
-    const wantedNames =
-      extraAttributeNames && extraAttributeNames.length > 0
-        ? [...Page.ENRICHED_ATTRIBUTE_NAMES, ...extraAttributeNames]
-        : Page.ENRICHED_ATTRIBUTE_NAMES;
-    const byBackendId = extractAttributesByBackendId(doc.root, wantedNames);
-
-    for (const el of interactiveElements) {
-      const backendId = refToBackendId.get(el.ref);
-      if (backendId === undefined) continue;
-      const attrs = byBackendId.get(backendId);
-      if (attrs && Object.keys(attrs).length > 0) {
-        el.attributes = attrs;
-      }
+  private async readRefDocument(): Promise<{ frameId: string; identity: string }> {
+    this.assertOopifUnsupported('snapshot refs');
+    if (this.currentFrame !== null) {
+      throw new CapabilityError('FRAME_CONTEXT_MISMATCH', 'Snapshot refs require the main frame');
     }
+    const [{ frameTree }, { root }] = await Promise.all([
+      this.cdp.send<{
+        frameTree?: {
+          frame?: { id?: string; loaderId?: string; url?: string; urlFragment?: string };
+        };
+      }>('Page.getFrameTree'),
+      this.cdp.send<{ root?: { backendNodeId?: number } }>('DOM.getDocument', { depth: 0 }),
+    ]);
+    const frame = frameTree?.frame;
+    if (!frame?.id || !frame.loaderId || !root?.backendNodeId) {
+      throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Document has no snapshot ref identity');
+    }
+    return {
+      frameId: frame.id,
+      identity: JSON.stringify([
+        this.targetId,
+        frame.id,
+        frame.loaderId,
+        root.backendNodeId,
+        frame.url,
+        frame.urlFragment,
+      ]),
+    };
+  }
+
+  /** Stable identity of the main document across CDP attachments. */
+  async documentIdentity(): Promise<string> {
+    return (await this.readRefDocument()).identity;
+  }
+
+  private invalidateRefs(): void {
+    this.refGeneration++;
+    this.refsValid = false;
+    this.retiredRefs.clear();
+    this.legacyRefs.clear();
   }
 
   /**
-   * Export the current ref map for cross-exec reuse (CLI).
+   * Restore versioned ref state and configure the host publication hook.
+   * @internal
    */
-  async documentIdentity(): Promise<string> {
-    this.assertOopifUnsupported('documentIdentity');
-    const { root } = await this.cdp.send<{ root?: { backendNodeId?: number } }>('DOM.getDocument', {
-      depth: 0,
-    });
-    if (typeof root?.backendNodeId !== 'number')
-      throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Document has no backend identity');
-    return `${this.targetId}:${root.backendNodeId}`;
+  configureSnapshotRefs(state: SnapshotRefState, store: SnapshotRefStore): void {
+    this.invalidateRefs();
+    this.snapshotRefs = state;
+    this.refsValid = true;
+    this.refStore = store;
   }
 
   exportRefSemantics(): Record<string, { role: string; name: string }> {
-    const semantics = this.lastSnapshot
-      ? Object.fromEntries(
-          this.lastSnapshot.interactiveElements.map((element) => [
-            element.ref,
-            { role: element.role, name: element.name },
-          ])
-        )
-      : this.refSemantics;
-    return Object.fromEntries(Object.entries(semantics).filter(([ref]) => this.refMap.has(ref)));
+    const entries = this.liveRefEntries();
+    return Object.fromEntries([
+      ...[...this.legacyRefs].flatMap(([ref, binding]) =>
+        binding.semantics ? [[ref, binding.semantics] as const] : []
+      ),
+      ...entries.map(([ref, { role, name }]) => [ref, { role, name }] as const),
+    ]);
   }
 
   exportRefMap(): Record<string, number> {
-    const map: Record<string, number> = {};
-    for (const [ref, backendNodeId] of this.refMap.entries()) {
-      map[ref] = backendNodeId;
-    }
-    return map;
+    return Object.fromEntries(
+      [...this.legacyRefs, ...this.liveRefEntries()].map(([ref, binding]) => [
+        ref,
+        binding.backendNodeId,
+      ])
+    );
   }
 
-  /**
-   * Import a ref map previously captured from a snapshot.
-   */
+  private liveRefEntries(): Array<[string, RefBinding]> {
+    return this.refsValid
+      ? Object.entries(this.snapshotRefs.entries).filter(([ref]) => !this.retiredRefs.has(ref))
+      : [];
+  }
+
+  /** Import a legacy map for ordinary ref selectors. Strict actions require document proof. */
   importRefMap(
     refMap: Record<string, number>,
     semantics: Record<string, { role: string; name: string }> = {}
   ): void {
-    this.refSemantics = { ...semantics };
-    this.refMap.clear();
+    if (this.refStore)
+      throw new Error('Legacy ref maps cannot replace named-session snapshot refs');
+    this.invalidateRefs();
     for (const [ref, backendNodeId] of Object.entries(refMap)) {
       if (typeof backendNodeId === 'number') {
-        this.refMap.set(ref, backendNodeId);
+        this.legacyRefs.set(ref, { backendNodeId, semantics: semantics[ref] });
+        this.snapshotRefs.highWater = Math.max(this.snapshotRefs.highWater, refNumber(ref));
       }
     }
   }
@@ -5778,7 +5806,7 @@ export class Page {
     this.frameIdentityError = undefined;
     // Reset internal state first
     this.rootNodeId = null;
-    this.refMap.clear();
+    this.invalidateRefs();
     this.currentFrame = null;
     this.currentFrameContextId = null;
     this.brokenFrame = null;
@@ -5823,6 +5851,8 @@ export class Page {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.networkTracker.stop(this.cdp);
+    this.invalidateRefs();
     for (const unsubscribe of this.pageSubscriptions.splice(0)) unsubscribe();
     if (this.oopifAnyHandler && typeof this.cdp.offAny === 'function') {
       this.cdp.offAny(this.oopifAnyHandler);
@@ -5919,22 +5949,25 @@ export class Page {
       try {
         return await fn();
       } catch (e) {
-        if (options.dispatch?.hasPotentiallyDispatched) {
+        if (options.dispatch?.hasSentInput) {
           throw e;
         }
         const stale = classifyStaleError(e);
         if (stale.stale) {
           lastError = e instanceof Error ? e : new Error(String(e));
           if (attempt < retries) {
-            // Reset every resolution cache so the next attempt uses fresh DOM,
-            // frame, ref, and execution-context handles. Keep lastSnapshot so
-            // semantic recovery can compare the old and new trees.
+            // Re-resolve against fresh frontend handles.
             this.rootNodeId = null;
             this.currentFrameContextId = null;
             this.frameContexts.clear();
             this.frameExecutionContexts.clear();
-            this.refMap.clear();
-            await sleep(delay);
+            if (this.actionDeadline === undefined) {
+              await sleep(delay);
+            } else if (
+              !(await sleepWithinDeadline(delay, this.actionDeadline, this.actionSignal))
+            ) {
+              throw e;
+            }
             continue;
           }
         }
@@ -5943,6 +5976,195 @@ export class Page {
     }
 
     throw lastError ?? new Error('Stale node retry exhausted');
+  }
+
+  private async findActionElement(
+    selectors: string | string[],
+    options: ActionOptions,
+    option?: Pick<CustomSelectConfig, 'value' | 'match'>
+  ): Promise<ActionElement | null> {
+    const { strictTarget, optional } = options;
+    const invalid = strictTargetProblem(strictTarget);
+    if (invalid) throw new CapabilityError('strict_target', invalid);
+    const list = Array.isArray(selectors) ? selectors : [selectors];
+    this._lastMatchedSelector = undefined;
+    if (strictTarget && list.some(isPositionalLocator)) {
+      throw new TargetIdentityError(
+        'ambiguous_target',
+        'Strict targeting requires a non-positional locator'
+      );
+    }
+    if (strictTarget && this.currentFrame && this.currentFrameContextId === null)
+      throw new CapabilityError(
+        'strict_target',
+        'Selected frame has no verified execution context'
+      );
+
+    this.actionTargetGroup ??= `browser-pilot-action-${crypto.randomUUID()}`;
+    const runtime = list.filter((selector) => !selector.startsWith('ref:'));
+    const refs = new Map<string, string>();
+    if (strictTarget) {
+      for (const selector of list) {
+        if (!selector.startsWith('ref:') || refs.has(selector)) continue;
+        const match = await this.resolveRefSelector(selector, true);
+        if (!match) throw new TargetIdentityError('replaced', 'Strict ref is no longer live');
+        refs.set(selector, await this.resolveObjectId(match.nodeId, this.actionTargetGroup));
+      }
+      const match = await this.sampleActionElement(list, strictTarget, option, refs);
+      if (match) return match;
+    } else if (list.length !== runtime.length) {
+      // Preserve ordinary author order where a ref is interleaved with locators.
+      for (const selector of list) {
+        if (selector.startsWith('ref:')) {
+          const match = await this.resolveRefSelector(selector);
+          if (match) {
+            this._lastMatchedSelector = selector;
+            return {
+              ...match,
+              objectId: await this.resolveObjectId(match.nodeId, this.actionTargetGroup),
+            };
+          }
+        } else {
+          const match = await this.sampleActionElement([selector], undefined, option);
+          if (match) return match;
+        }
+      }
+      if (!runtime.length) {
+        const recovered = option ? null : await this.findElement(list, options);
+        return (
+          recovered && {
+            ...recovered,
+            objectId: await this.resolveObjectId(recovered.nodeId, this.actionTargetGroup),
+          }
+        );
+      }
+    } else {
+      const match = await this.sampleActionElement(runtime, undefined, option);
+      if (match) return match;
+    }
+
+    if (optional) return null;
+    if (!strictTarget) {
+      const ready = await waitForAnyElement(this.cdp, runtime, {
+        state: 'visible',
+        timeout: options.timeout ?? DEFAULT_TIMEOUT,
+        contextId: this.currentFrameContextId ?? undefined,
+      });
+      return ready.success ? this.sampleActionElement(runtime, undefined, option) : null;
+    }
+
+    const requestedDeadline = clockNow() + (options.timeout ?? DEFAULT_TIMEOUT);
+    const deadline = Math.min(this.actionDeadline ?? requestedDeadline, requestedDeadline);
+    while (deadline - clockNow() > 10) {
+      await sleep(Math.min(50, deadline - clockNow()));
+      if (deadline - clockNow() <= 0) break;
+      const match = await this.sampleActionElement(list, strictTarget, option, refs);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  private async sampleActionElement(
+    selectors: string[],
+    strictTarget: ActionOptions['strictTarget'],
+    option?: Pick<CustomSelectConfig, 'value' | 'match'>,
+    refs = new Map<string, string>()
+  ): Promise<ActionElement | null> {
+    type Evaluation = { result: RemoteObject; exceptionDetails?: ExceptionDetails };
+    const refSelectors = [...refs.keys()];
+    const expression = actionTargetExpression(selectors, strictTarget, option, refSelectors);
+    const { result, exceptionDetails } = refs.size
+      ? await this.cdp.send<Evaluation>('Runtime.callFunctionOn', {
+          objectId: refs.values().next().value,
+          functionDeclaration: expression,
+          arguments: [...refs.values()].map((objectId) => ({ objectId })),
+          objectGroup: this.actionTargetGroup,
+          returnByValue: false,
+        })
+      : await this.evaluateInFrame<Evaluation>(expression, {
+          returnByValue: false,
+          objectGroup: this.actionTargetGroup,
+        });
+    if (exceptionDetails) {
+      throw new CapabilityError(
+        'strict_target',
+        'Unable to enumerate target selectors or CSS scope'
+      );
+    }
+    if (result?.subtype === 'null') return null;
+    const proofId = result?.objectId;
+    if (!proofId)
+      throw new CapabilityError(
+        'PROTOCOL_RESULT_INVALID',
+        'Target enumeration returned no identity'
+      );
+    const properties = await this.cdp.send<{
+      result: Array<{ name: string; value?: RemoteObject }>;
+    }>('Runtime.getProperties', { objectId: proofId, ownProperties: true });
+    const property = (name: string) => properties.result.find((info) => info.name === name)?.value;
+    const status = property('status')?.value;
+    if (typeof status === 'string') {
+      throw targetIssueFromProperties(
+        status,
+        String(property('message')?.value),
+        property('candidates')?.value
+      );
+    }
+    const selected = property('element');
+    const objectId = selected?.objectId;
+    const selector = property('selector')?.value;
+    if (!objectId || typeof selector !== 'string')
+      throw new CapabilityError(
+        'PROTOCOL_RESULT_INVALID',
+        'Target enumeration returned incomplete identity'
+      );
+    const node = await this.objectIdToNode(objectId);
+    if (!node) throw new TargetIdentityError('replaced', 'Target was removed during resolution');
+    this._lastMatchedSelector = selector;
+    return {
+      ...node,
+      objectId,
+      selector,
+      waitedMs: 0,
+      proofId,
+      refSelectors,
+      isLabel: selected.className === 'HTMLLabelElement',
+    };
+  }
+
+  private async verifyActionTarget(
+    element: ActionElement,
+    focused = false,
+    related?: string
+  ): Promise<void> {
+    for (const selector of element.refSelectors ?? []) {
+      const ref = await this.resolveRefSelector(selector, true);
+      if (ref?.backendNodeId !== element.backendNodeId) {
+        throw new TargetIdentityError(
+          'replaced',
+          'Strict ref no longer identifies the retained target'
+        );
+      }
+    }
+    const { result, exceptionDetails } = await this.cdp.send<{
+      result: { value?: TargetCheck | null };
+      exceptionDetails?: ExceptionDetails;
+    }>('Runtime.callFunctionOn', {
+      objectId: element.proofId ?? element.objectId,
+      functionDeclaration: element.proofId
+        ? 'function(focused, related) { return this.verify(focused, related); }'
+        : `function() { return this.isConnected ? null : {
+            status: 'replaced', message: 'Target was removed before input'
+          }; }`,
+      arguments: [{ value: focused }, related ? { objectId: related } : { value: null }],
+      returnByValue: true,
+    });
+    if (exceptionDetails || result?.value === undefined)
+      throw new TargetIdentityError(
+        'replaced',
+        'Could not verify the retained target before input'
+      );
+    if (result.value) throw targetIssue(result.value.status, result.value.message);
   }
 
   /**
@@ -5966,7 +6188,7 @@ export class Page {
    */
   private async findElement(
     selectors: string | string[],
-    options: { timeout?: number } = {}
+    options: ActionOptions = {}
   ): Promise<ElementInfo | null> {
     // Safety net (C1): resolving elements here uses the parent/default session.
     // While a cross-origin iframe (OOPIF) is active, supported in-frame actions
@@ -5978,6 +6200,10 @@ export class Page {
     }
 
     const { timeout = DEFAULT_TIMEOUT } = options;
+    const deadline = Math.min(
+      this.actionDeadline ?? Infinity,
+      timeout === 0 ? Infinity : clockNow() + timeout
+    );
     const selectorList = Array.isArray(selectors) ? selectors : [selectors];
 
     // Clear last matched selector at the start
@@ -5999,6 +6225,8 @@ export class Page {
       const immediate = await waitForAnyElement(this.cdp, [selector], {
         state: 'visible',
         timeout: 0,
+        deadline,
+        signal: options.signal,
         contextId: this.currentFrameContextId ?? undefined,
       });
       if (immediate.success && immediate.selector) {
@@ -6010,75 +6238,20 @@ export class Page {
       }
     }
 
-    // Stale ref recovery: if all selectors were refs and none worked, try matching by role+name
-    if (selectorList.every((s) => s.startsWith('ref:')) && this.lastSnapshot) {
-      const oldFingerprints = buildFingerprintMap(this.lastSnapshot.accessibilityTree);
-      for (const selector of selectorList) {
-        const ref = selector.slice(4);
-        const staleFingerprint = oldFingerprints.get(ref);
-        if (!staleFingerprint) continue;
-
-        // Take a fresh snapshot and recover only when the semantic match is
-        // both strong enough and separated from the next candidate.
-        const freshSnapshot = await this.snapshot();
-        const currentFingerprints = buildFingerprintMap(freshSnapshot.accessibilityTree);
-        const recovery = recoverStaleRef(staleFingerprint, currentFingerprints, 0.75, 0.15);
-        const match = recovery
-          ? freshSnapshot.interactiveElements.find((element) => element.ref === recovery.ref)
-          : undefined;
-
-        if (match && recovery) {
-          const newBackendNodeId = this.refMap.get(match.ref);
-          if (newBackendNodeId) {
-            try {
-              await this.ensureRootNode();
-              const pushResult = await this.cdp.send<{ nodeIds: number[] }>(
-                'DOM.pushNodesByBackendIdsToFrontend',
-                { backendNodeIds: [newBackendNodeId] }
-              );
-              if (pushResult.nodeIds?.[0]) {
-                this._lastStaleRecovery = {
-                  oldRef: ref,
-                  newRef: match.ref,
-                  confidence: recovery.confidence,
-                  ambiguityMargin: 0.15,
-                  oldFingerprint: staleFingerprint,
-                  newFingerprint: currentFingerprints.get(match.ref),
-                  alternatives: [...currentFingerprints.entries()]
-                    .map(([candidateRef, fingerprint]) => ({
-                      ref: candidateRef,
-                      confidence:
-                        Math.round(fingerprintSimilarity(staleFingerprint, fingerprint) * 1000) /
-                        1000,
-                    }))
-                    .sort((a, b) => b.confidence - a.confidence)
-                    .slice(0, 5),
-                };
-                this._lastMatchedSelector = `ref:${match.ref}`;
-                return {
-                  nodeId: pushResult.nodeIds[0],
-                  backendNodeId: newBackendNodeId,
-                  selector: `ref:${match.ref}`,
-                  waitedMs: 0,
-                };
-              }
-            } catch {}
-          }
-        }
-      }
-    }
-
     // Waiting pass: nothing was present immediately. Poll the runtime selectors
     // (in author order) so late-appearing elements still resolve. refs are
     // static and already failed above, so only runtime selectors remain here.
     const runtimeSelectors = selectorList.filter((s) => !s.startsWith('ref:'));
-    if (runtimeSelectors.length === 0) {
+    if (runtimeSelectors.length === 0 || timeout === 0 || remainingTime(deadline) === 0) {
       return null; // All were ref selectors and none worked
     }
 
     const result = await waitForAnyElement(this.cdp, runtimeSelectors, {
       state: 'visible',
       timeout,
+      deadline,
+      signal: options.signal,
+      fastFail: options.optional === true,
       contextId: this.currentFrameContextId ?? undefined,
     }).catch((error: unknown) => {
       if (error instanceof Error && error.message === 'Action deadline exceeded before dispatch')
@@ -6098,20 +6271,34 @@ export class Page {
   }
 
   /**
-   * Resolve a `ref:eN` selector to a live node via its snapshot backendNodeId.
-   * Returns null (so the caller falls through to the next candidate) when the
-   * ref is missing from the current map or its backend node is stale.
+   * Resolve an exact snapshot ref. Strict callers require versioned document
+   * proof and get a stale-ref error when that proof cannot be re-established.
+   * @internal
    */
-  private async resolveRefSelector(selector: string): Promise<ElementInfo | null> {
-    const ref = selector.slice(4); // Extract "e4" from "ref:e4"
-    const backendNodeId = this.refMap.get(ref);
-    if (!backendNodeId) {
+  async resolveRefSelector(selector: string, requireProof = false): Promise<ElementInfo | null> {
+    const isRef = selector.startsWith('ref:');
+    const ref = selector.slice(4);
+    const state = this.snapshotRefs;
+    const binding =
+      isRef && this.refsValid && refNumber(ref) && !this.retiredRefs.has(ref)
+        ? state.entries[ref]
+        : undefined;
+    const legacy = isRef && !requireProof ? this.legacyRefs.get(ref) : undefined;
+    const backendNodeId = binding?.backendNodeId ?? legacy?.backendNodeId;
+    const stale = () =>
+      new CapabilityError('STALE_REF', `Ref ${ref} is stale. Take a fresh snapshot.`);
+    if (!backendNodeId || (binding && this.currentFrame !== null)) {
+      if (requireProof) throw stale();
       return null;
     }
 
-    const expected =
-      this.refSemantics[ref] ??
-      this.lastSnapshot?.interactiveElements.find((element) => element.ref === ref);
+    const generation = this.refGeneration;
+    if (binding && state.document !== (await this.documentIdentity())) {
+      if (generation === this.refGeneration) this.invalidateRefs();
+      if (requireProof) throw stale();
+      return null;
+    }
+    const expected = binding ?? legacy?.semantics;
     if (expected) {
       const { nodes } = await this.cdp.send<{
         nodes?: Array<{
@@ -6125,39 +6312,46 @@ export class Page {
         throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Ref identity returned no AX nodes');
       const actual = nodes.find((node) => node.backendDOMNodeId === backendNodeId && !node.ignored);
       if (
-        actual?.role?.value?.toLowerCase() !== expected.role ||
-        actual?.name?.value !== expected.name
+        !actual ||
+        (actual.role?.value ?? 'generic').toLowerCase() !== expected.role ||
+        (actual.name?.value ?? '') !== expected.name
       ) {
-        // A live backend id can point to a control whose meaning changed in-place.
-        // Discard recovery evidence too: do not reinterpret that old intent.
-        this.refMap.clear();
-        this.lastSnapshot = undefined;
-        this.refSemantics = {};
-        throw new CapabilityError('STALE_REF', 'Ref meaning changed; take a fresh snapshot');
+        if (generation === this.refGeneration && state === this.snapshotRefs) {
+          if (binding) {
+            this.retiredRefs.add(ref);
+            this.refGeneration++;
+          } else {
+            this.invalidateRefs();
+          }
+        }
+        throw stale();
       }
     }
 
-    // Resolve backendNodeId to nodeId by pushing to frontend
+    let nodeId: number | undefined;
     try {
       await this.ensureRootNode();
-      const pushResult = await this.cdp.send<{ nodeIds: number[] }>(
+      const push = await this.cdp.send<{ nodeIds?: number[] }>(
         'DOM.pushNodesByBackendIdsToFrontend',
-        {
-          backendNodeIds: [backendNodeId],
-        }
+        { backendNodeIds: [backendNodeId] }
       );
+      nodeId = push.nodeIds?.[0];
+    } catch (error) {
+      if (!classifyStaleError(error).stale) throw error;
+    }
 
-      if (pushResult.nodeIds?.[0]) {
-        return {
-          nodeId: pushResult.nodeIds[0],
-          backendNodeId,
-          selector,
-          waitedMs: 0,
-        };
-      }
-    } catch {}
-
-    return null;
+    const stillPublished =
+      !binding || !this.refStore || (await this.refStore.contains(state.document!, ref, binding));
+    if (
+      !nodeId ||
+      generation !== this.refGeneration ||
+      state !== this.snapshotRefs ||
+      !stillPublished
+    ) {
+      if (requireProof) throw stale();
+      return null;
+    }
+    return { nodeId, backendNodeId, selector, waitedMs: 0 };
   }
 
   /**
@@ -6298,29 +6492,16 @@ export class Page {
     return result.result.value ?? null;
   }
 
-  private async getAssociatedLabelNodeId(objectId: string): Promise<number | null> {
-    const result = await this.cdp.send<{ result: RemoteObject }>('Runtime.callFunctionOn', {
-      objectId,
-      functionDeclaration: `function() {
-        if (!(this instanceof HTMLInputElement)) return null;
-
-        if (this.id) {
-          var labels = Array.from(document.querySelectorAll('label'));
-          for (var i = 0; i < labels.length; i++) {
-            if (labels[i].htmlFor === this.id) return labels[i];
-          }
-        }
-
-        return this.closest('label');
-      }`,
+  private async getAssociatedLabel(element: ActionElement): Promise<ActionElement | null> {
+    const { result } = await this.cdp.send<{ result: RemoteObject }>('Runtime.callFunctionOn', {
+      objectId: element.objectId,
+      functionDeclaration: `function() { return this.labels?.[0] ?? null; }`,
+      objectGroup: this.actionTargetGroup,
       returnByValue: false,
     });
-
-    if (!result.result.objectId) {
-      return null;
-    }
-
-    return (await this.objectIdToNode(result.result.objectId))?.nodeId ?? null;
+    if (!result.objectId || result.subtype === 'null') return null;
+    const node = await this.objectIdToNode(result.objectId);
+    return node && { ...node, objectId: result.objectId, selector: element.selector, waitedMs: 0 };
   }
 
   private async objectIdToNode(
@@ -6363,28 +6544,25 @@ export class Page {
   }
 
   private async tryClickAssociatedLabel(
-    objectId: string,
+    element: ActionElement,
+    options: ActionOptions,
     dispatch: ActionDispatch
   ): Promise<boolean> {
-    const inputType = await this.readInputType(objectId);
-    if (inputType !== 'checkbox' && inputType !== 'radio') {
-      return false;
-    }
-
-    const labelNodeId = await this.getAssociatedLabelNodeId(objectId);
-    if (!labelNodeId) {
-      return false;
-    }
+    const type = await this.readInputType(element.objectId);
+    if (type !== 'checkbox' && type !== 'radio') return false;
+    const label = await this.getAssociatedLabel(element);
+    if (!label) return false;
 
     try {
-      await this.scrollIntoView(labelNodeId);
-      await this.clickElement(labelNodeId, dispatch);
+      await this.scrollIntoView(label.nodeId, label.objectId);
+      await ensureActionable(this.cdp, label.objectId, ['visible', 'stable'], {
+        timeout: options.timeout ?? DEFAULT_TIMEOUT,
+      });
+      await this.clickElement(label, options, dispatch, element);
       return true;
     } catch (error) {
-      if (dispatch.hasPotentiallyDispatched) {
-        throw error;
-      }
-      return false;
+      if (this.canTryPointerAlternative(dispatch, error)) return false;
+      throw error;
     }
   }
 
@@ -6441,7 +6619,7 @@ export class Page {
         'FRAME_CONTEXT_MISMATCH',
         'Selected frame is no longer available'
       );
-      this.refMap.clear();
+      this.invalidateRefs();
       throw this.frameIdentityError;
     }
 
@@ -6457,7 +6635,13 @@ export class Page {
    */
   private async evaluateInFrame<T>(
     expression: string,
-    options: { returnByValue?: boolean; awaitPromise?: boolean } = {}
+    options: {
+      returnByValue?: boolean;
+      awaitPromise?: boolean;
+      objectGroup?: string;
+      signal?: AbortSignal;
+      timeout?: number;
+    } = {}
   ): Promise<T> {
     // Guard against silent degradation in broken iframe contexts
     if (this.brokenFrame && this.currentFrame) {
@@ -6472,27 +6656,27 @@ export class Page {
       expression,
       returnByValue: options.returnByValue ?? true,
       awaitPromise: options.awaitPromise ?? false,
+      ...(options.objectGroup ? { objectGroup: options.objectGroup } : {}),
     };
 
     if (this.currentFrameContextId !== null) {
       params['contextId'] = this.currentFrameContextId;
     }
 
-    return this.cdp.send<T>('Runtime.evaluate', params);
+    return this.cdp.send<T>('Runtime.evaluate', params, undefined, { signal: options.signal });
   }
 
   /**
    * Scroll an element into view, with fallback to center-scroll if clipped by fixed headers
    */
-  private async scrollIntoView(nodeId: number): Promise<void> {
-    await this.cdp.send('DOM.scrollIntoViewIfNeeded', { nodeId });
+  private async scrollIntoView(nodeId: number, objectId?: string): Promise<void> {
+    await this.cdp.send('DOM.scrollIntoViewIfNeeded', objectId ? { objectId } : { nodeId });
 
     // Validate element is actually in viewport; if not, try explicit center scroll
-    if (!(await this.isInViewport(nodeId))) {
-      const objectId = await this.resolveObjectId(nodeId);
+    if (!(await this.isInViewport(nodeId, objectId))) {
       await this.cdp.send('Runtime.callFunctionOn', {
-        objectId,
-        functionDeclaration: `function() { this.scrollIntoView({ block: 'center', inline: 'center' }); }`,
+        objectId: objectId ?? (await this.resolveObjectId(nodeId)),
+        functionDeclaration: `function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }`,
       });
     }
   }
@@ -6500,11 +6684,10 @@ export class Page {
   /**
    * Check if element is within the visible viewport
    */
-  private async isInViewport(nodeId: number): Promise<boolean> {
+  private async isInViewport(nodeId: number, objectId?: string): Promise<boolean> {
     try {
-      const objectId = await this.resolveObjectId(nodeId);
       const result = await this.cdp.send<{ result: { value: boolean } }>('Runtime.callFunctionOn', {
-        objectId,
+        objectId: objectId ?? (await this.resolveObjectId(nodeId)),
         functionDeclaration: `function() {
           var rect = this.getBoundingClientRect();
           return (
@@ -6524,76 +6707,28 @@ export class Page {
     }
   }
 
-  /**
-   * Get element box model (position and dimensions)
-   */
-  private async getBoxModel(nodeId: number): Promise<BoxModel | null> {
-    try {
-      const result = await this.cdp.send<{ model: BoxModel }>('DOM.getBoxModel', {
-        nodeId,
-      });
-      return result.model;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Click an element by node ID using Playwright's 3-event sequence:
-   * mouseMoved → mousePressed → mouseReleased (sequential).
-   * Uses DOM.getContentQuads for accurate coordinates (handles CSS transforms).
-   * Uses JS this.click() for hidden documents because Chrome acknowledges
-   * coordinate input on background targets without delivering DOM mouse/click
-   * events. Visible documents use the trusted coordinate sequence. If that
-   * sequence fails before an effectful mouse event was accepted, JS fallback is
-   * still safe; once mousePressed or mouseReleased may have reached the page,
-   * the error is surfaced as uncertain.
-   */
-  private async clickElement(nodeId: number, dispatch: ActionDispatch): Promise<void> {
-    // Get objectId for getContentQuads
-    const { object } = await this.cdp.send<{ object: { objectId: string } }>('DOM.resolveNode', {
-      nodeId,
-    });
-
-    // Try getContentQuads first (more accurate for CSS-transformed elements)
-    let x: number;
-    let y: number;
-    try {
-      const { quads } = await this.cdp.send<{ quads: number[][] }>('DOM.getContentQuads', {
-        objectId: object.objectId,
-      });
-      if (quads && quads.length > 0) {
-        const quad = quads[0]!;
-        // Quad is [x1,y1,x2,y2,x3,y3,x4,y4] — center = average of 4 corners
-        x = (quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4;
-        y = (quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4;
-      } else {
-        throw new Error('No quads');
-      }
-    } catch {
-      // Fallback to getBoxModel
-      const box = await this.getBoxModel(nodeId);
-      if (!box) throw new Error('Could not get element position for click');
-      x = box.content[0]! + box.width / 2;
-      y = box.content[1]! + box.height / 2;
-    }
-
-    // Chrome accepts Input.dispatchMouseEvent for a background target but
-    // suppresses the renderer's pointer/mouse/click dispatch. Use the DOM
-    // activation path before sending any effectful input event so the click
-    // still mutates page state without foregrounding the tab. This remains
-    // synthetic (untrusted), matching the existing OOPIF click path.
-    const visibility = await this.cdp.send<{
-      result: { value?: string };
-    }>('Runtime.evaluate', {
+  private async clickElement(
+    element: ActionElement,
+    options: ActionOptions,
+    dispatch: ActionDispatch,
+    control?: ActionElement,
+    trigger?: ActionElement
+  ): Promise<void> {
+    const { result } = await this.cdp.send<{ result: { value?: string } }>('Runtime.evaluate', {
       expression: 'document.visibilityState',
       returnByValue: true,
     });
-    if (visibility.result.value === 'hidden') {
+    if (result.value !== 'visible' && result.value !== 'hidden') {
+      throw new CapabilityError('pointer_receiver', 'Cannot establish document visibility');
+    }
+    // Keep the legacy background activation for ordinary clicks. Strict clicks
+    // use native input only after the same receiver proof as a visible tab.
+    if (result.value === 'hidden' && !options.strictTarget) {
+      await this.verifyActionTarget(control ?? element);
       await dispatch.send(
         () =>
           this.cdp.send('Runtime.callFunctionOn', {
-            objectId: object.objectId,
+            objectId: element.objectId,
             functionDeclaration: 'function() { this.click(); }',
           }),
         'javascriptClick'
@@ -6601,70 +6736,128 @@ export class Page {
       return;
     }
 
-    // Sequential mouse events (Playwright pattern). mouseMoved is preparatory;
-    // mousePressed and mouseReleased cross the side-effect boundary.
-    try {
-      await dispatch.send(
-        () =>
-          this.cdp.send('Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x,
-            y,
-            button: 'none',
-            buttons: 0,
-            modifiers: 0,
-          }),
-        'mouseMoved',
-        { effectful: false }
+    let controlObjectId: string | null | undefined = control?.objectId;
+    if (options.strictTarget && element.isLabel) {
+      const { result: association } = await this.cdp.send<{ result: RemoteObject }>(
+        'Runtime.callFunctionOn',
+        {
+          objectId: element.objectId,
+          functionDeclaration: 'function() { return this.control; }',
+          objectGroup: this.actionTargetGroup,
+          returnByValue: false,
+        }
       );
+      controlObjectId = association.objectId ?? null;
+    }
+    const check = async (point: PointerPoint) => {
+      if (trigger) await this.verifyActionTarget(trigger);
+      await this.checkPointer(element, point, control, controlObjectId);
+    };
+    const point = await this.preparePointer(element);
+    await check(point);
+    await this.movePointer(point, dispatch);
+    await check(point);
+    for (const type of ['mousePressed', 'mouseReleased'] as const) {
       await dispatch.send(
         () =>
           this.cdp.send('Input.dispatchMouseEvent', {
-            type: 'mousePressed',
-            x,
-            y,
+            ...point,
+            type,
             button: 'left',
-            buttons: 1,
+            buttons: type === 'mousePressed' ? 1 : 0,
             clickCount: 1,
             modifiers: 0,
           }),
-        'mousePressed'
-      );
-      await dispatch.send(
-        () =>
-          this.cdp.send('Input.dispatchMouseEvent', {
-            type: 'mouseReleased',
-            x,
-            y,
-            button: 'left',
-            buttons: 0,
-            clickCount: 1,
-            modifiers: 0,
-          }),
-        'mouseReleased'
-      );
-    } catch (error) {
-      // JS fallback is valid only before an effectful mouse event. In
-      // particular, never turn a failed mousePressed/mouseReleased into a
-      // second click.
-      if (!dispatch.canRetryAction) throw error;
-      await dispatch.send(
-        () =>
-          this.cdp.send('Runtime.callFunctionOn', {
-            objectId: object.objectId,
-            functionDeclaration: 'function() { this.click(); }',
-          }),
-        'javascriptClick'
+        type
       );
     }
+  }
+
+  private async settleKeyboardFocus(
+    element: ActionElement,
+    dispatch: ActionDispatch
+  ): Promise<void> {
+    await this.verifyActionTarget(element);
+    const { result } = await this.cdp.send<{ result: { value?: boolean } }>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: element.objectId,
+        functionDeclaration: 'function() { return this.ownerDocument.hasFocus(); }',
+        returnByValue: true,
+      }
+    );
+    if (result.value === false) {
+      // DOM.focus alone can leave a visible renderer's focus handlers pending.
+      // A native move at a verified receiver settles focus before any keys.
+      await this.scrollIntoView(element.nodeId, element.objectId);
+      await ensureActionable(this.cdp, element.objectId, ['visible', 'stable'], { timeout: 0 });
+      const point = await this.preparePointer(element);
+      await this.checkPointer(element, point);
+      await this.movePointer(point, dispatch);
+      await this.checkPointer(element, point);
+    }
+    await this.verifyActionTarget(element, true);
+  }
+
+  private async preparePointer(element: ActionElement): Promise<PointerPoint> {
+    const position = await this.getElementPosition({ objectId: element.objectId }, true);
+    if (!position) throw new ActionabilityError('No visible quad for pointer input', 'hitTarget');
+    this.setLastActionPosition(position.center, position.bbox);
+    return position.center;
+  }
+
+  private async checkPointer(
+    element: ActionElement,
+    point: PointerPoint,
+    control?: ActionElement,
+    controlObjectId?: string | null
+  ): Promise<void> {
+    await this.verifyActionTarget(
+      control ?? element,
+      false,
+      control ? undefined : (controlObjectId ?? undefined)
+    );
+    await verifyPointerReceiver(this.cdp.send, point, {
+      ...element,
+      contextId: this.currentFrameContextId ?? undefined,
+      frameId: [...this.frameExecutionContexts].find(
+        ([, id]) => id === this.currentFrameContextId
+      )?.[0],
+      controlObjectId,
+    });
+  }
+
+  private async movePointer(
+    point: PointerPoint,
+    dispatch: ActionDispatch,
+    effectful = false
+  ): Promise<void> {
+    await dispatch.send(
+      () =>
+        this.cdp.send('Input.dispatchMouseEvent', {
+          ...point,
+          type: 'mouseMoved',
+          button: 'none',
+          buttons: 0,
+          modifiers: 0,
+        }),
+      'mouseMoved',
+      { effectful }
+    );
   }
 
   /**
    * Resolve a nodeId to a Remote Object ID for use with Runtime.callFunctionOn
    */
-  private async resolveObjectId(nodeId: number): Promise<string> {
+  private async resolveObjectId(nodeId: number, objectGroup?: string): Promise<string> {
     const { object } = await this.cdp.send<{ object: { objectId: string } }>('DOM.resolveNode', {
       nodeId,
+      ...(objectGroup
+        ? {
+            objectGroup,
+            executionContextId: this.currentFrameContextId ?? undefined,
+          }
+        : {}),
     });
     return object.objectId;
   }
@@ -6943,7 +7136,7 @@ export class Page {
   /**
    * Wait for a DOM mutation in the current frame (used for detecting client-side form handling)
    */
-  private async waitForDOMMutation(options: { timeout: number }): Promise<void> {
+  private async waitForDOMMutation(timeout: number, signal: AbortSignal): Promise<void> {
     await this.evaluateInFrame(
       `new Promise((resolve) => {
         var observer = new MutationObserver(function() {
@@ -6951,8 +7144,9 @@ export class Page {
           resolve();
         });
         observer.observe(document.body, { childList: true, subtree: true });
-        setTimeout(function() { observer.disconnect(); resolve(); }, ${options.timeout});
-      })`
+        setTimeout(function() { observer.disconnect(); resolve(); }, ${timeout});
+      })`,
+      { awaitPromise: true, signal }
     );
   }
 

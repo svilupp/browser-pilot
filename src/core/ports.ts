@@ -3,7 +3,14 @@
 import type { ExecutionContext } from './execution.ts';
 
 export type { ArtifactPutOptions, ArtifactPutResult, ArtifactSink } from '../artifacts/types.ts';
-export type { ActionReceipt, DispatchState } from '../browser/types.ts';
+export type {
+  ActionReceipt,
+  DispatchState,
+  Download,
+  DownloadAdapter,
+  DownloadRequest,
+  WaitForDownloadOptions,
+} from '../browser/types.ts';
 export type { Clock, ExecutionContext, OperationContext } from './execution.ts';
 
 /**

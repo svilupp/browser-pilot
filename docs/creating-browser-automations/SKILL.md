@@ -104,17 +104,14 @@ bp exec -s demo '[
 ]'
 ```
 
-Add outcome conditions to verify actions actually worked:
+Scope writes by record key. Use a fresh transition for success and an explicit rejection condition.
 
 ```bash
-bp exec -s demo '[
-  {"action":"submit","selector":"form",
-   "expectAny":[
-     {"kind":"urlMatches","pattern":"*/success*"},
-     {"kind":"textAppears","text":"Submitted"}
-   ],
-   "failIf":[{"kind":"textAppears","text":"Error"}],
-   "dangerous":true}
+bp exec -s demo --json '[
+  {"action":"click","selector":".save","strictTarget":{"within":"#order-42"},
+   "dangerous":true,"observeTimeoutMs":2000,
+   "expectAll":[{"kind":"textChanges","selector":"#order-42 .status","from":"Idle","to":"Saved","mode":"exact"}],
+   "failIf":[{"kind":"textAppears","selector":"#order-42 .status","text":"Rejected"}]}
 ]'
 ```
 
@@ -126,10 +123,7 @@ conditions can use explicit match modes and scoped selectors or landmarks.
 For asynchronous pages, a `waitForReady` action can combine `any`/`all`, `loadingHidden`,
 predicates, and DOM-stability requirements. `waitFor: "networkIdle"` only means transport quiet.
 
-If a derived workflow uses retries, remember that retries stop at the dispatch boundary: a
-pre-dispatch failure may retry the action, while a dispatched or uncertain effect is observed and
-its conditions are re-evaluated instead of blindly repeating input. Use `effect` and `dangerous`
-when the action's retry policy matters.
+Use `retry` only for eligible failures before dispatch. Set `observeTimeoutMs` for delayed outcomes. If `retrySafe` is false and the outcome remains uncertain, read the record by its business key before continuing. Take a new snapshot on stale refs and start a fresh session after upgrading the ref cache.
 
 Review page state after a workflow completes:
 

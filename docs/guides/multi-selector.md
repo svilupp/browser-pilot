@@ -46,6 +46,18 @@ const result = await page.batch([
 console.log(result.steps[0].selectorUsed); // "#old-btn"
 ```
 
+## Strict targeting
+
+For a write, an ambiguous match stops the action. Ordinary arrays keep the first unique match in author order. With `strictTarget: true`, every matching alternative must identify the same element. A missing alternative can still fall through. Avoid positional selectors in saved write flows.
+
+```typescript
+await page.click(['.edit-order', '.edit'], {
+  strictTarget: { within: "[data-order-id='42']" },
+});
+```
+
+The CSS container must be unique. Scope by a record key that still identifies the same row when the input is sent. If a control is replaced, covered or ambiguous, inspect a fresh snapshot and the reported failure before continuing. Use [verified outcomes](batch-actions.md#outcome-conditions) to confirm that a write took effect.
+
 ## Best Practices
 
 ### 1. Order by Specificity

@@ -220,7 +220,10 @@ describe('press with modifiers dispatches correct sequence', () => {
     expect(result.success).toBe(true);
     expect(page.calls).toHaveLength(1);
     expect(page.calls[0]!.method).toBe('press');
-    expect(page.calls[0]!.args).toEqual(['c', { modifiers: ['Control'] }]);
+    expect(page.calls[0]!.args).toEqual([
+      'c',
+      { modifiers: ['Control'], timeout: expect.any(Number) },
+    ]);
   });
 
   test('shortcut batch action fails without combo', async () => {

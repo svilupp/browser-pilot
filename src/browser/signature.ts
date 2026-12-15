@@ -121,7 +121,7 @@ function isMaskedBySelector(node: SnapshotNode, role: string, maskSelectors: Set
   return (
     maskSelectors.has(role) ||
     maskSelectors.has(name) ||
-    maskSelectors.has(node.ref) ||
+    (node.ref !== undefined && maskSelectors.has(node.ref)) ||
     maskSelectors.has(`${role}/${name}`)
   );
 }

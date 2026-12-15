@@ -62,6 +62,7 @@ describe('waitForElement fast-fail', () => {
 
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#missing', {
+      fastFail: true,
       timeout: 5000,
       pollInterval: 100,
     });
@@ -79,6 +80,7 @@ describe('waitForElement fast-fail', () => {
     const timeout = 400;
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#missing', {
+      fastFail: true,
       timeout,
       pollInterval: 50,
     });
@@ -95,6 +97,7 @@ describe('waitForElement fast-fail', () => {
     const timeout = 200;
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#missing', {
+      fastFail: true,
       timeout,
       pollInterval: 50,
     });
@@ -116,6 +119,7 @@ describe('waitForElement fast-fail', () => {
     const timeout = 500;
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#element', {
+      fastFail: true,
       state: 'hidden',
       timeout,
       pollInterval: 50,
@@ -139,6 +143,7 @@ describe('waitForElement fast-fail', () => {
     const timeout = 500;
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#element', {
+      fastFail: true,
       state: 'detached',
       timeout,
       pollInterval: 50,
@@ -157,6 +162,7 @@ describe('waitForElement fast-fail', () => {
 
     const start = Date.now();
     const result = await waitForElement(cdp as never, '#exists', {
+      fastFail: true,
       timeout: 5000,
       pollInterval: 100,
     });
@@ -176,6 +182,7 @@ describe('waitForElement fast-fail', () => {
     const cdp = createMockCDP(false, false, { elementFoundAfterMs: 200 });
 
     const result = await waitForElement(cdp as never, '#delayed', {
+      fastFail: true,
       timeout: 5000,
       pollInterval: 50,
     });
@@ -189,6 +196,7 @@ describe('waitForElement fast-fail', () => {
     const cdp = createMockCDP(true, false);
 
     const result = await waitForElement(cdp as never, '#el', {
+      fastFail: true,
       state: 'attached',
       timeout: 1000,
     });
@@ -219,6 +227,7 @@ describe('waitForAnyElement', () => {
     };
 
     const result = await waitForAnyElement(cdp as never, ['#first', '#second', '#third'], {
+      fastFail: true,
       timeout: 5000,
     });
 
@@ -231,6 +240,7 @@ describe('waitForAnyElement', () => {
 
     const start = Date.now();
     const result = await waitForAnyElement(cdp as never, ['#a', '#b', '#c'], {
+      fastFail: true,
       timeout: 5000,
       pollInterval: 100,
     });
@@ -245,6 +255,7 @@ describe('waitForAnyElement', () => {
     const cdp = createMockCDP(false, false, { elementFoundAfterMs: 250 });
 
     const result = await waitForAnyElement(cdp as never, ['#delayed'], {
+      fastFail: true,
       timeout: 5000,
       pollInterval: 50,
     });
@@ -260,6 +271,7 @@ describe('waitForAnyElement', () => {
     const timeout = 500;
     const start = Date.now();
     const result = await waitForAnyElement(cdp as never, ['#a', '#b'], {
+      fastFail: true,
       state: 'hidden',
       timeout,
       pollInterval: 50,
@@ -276,6 +288,7 @@ describe('waitForAnyElement', () => {
 
     const start = Date.now();
     const result = await waitForAnyElement(cdp as never, ['#found', '#also'], {
+      fastFail: true,
       timeout: 5000,
     });
     const elapsed = Date.now() - start;

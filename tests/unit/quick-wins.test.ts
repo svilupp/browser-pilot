@@ -352,8 +352,9 @@ describe('Page-Level Scroll', () => {
     expect(page.calls[0]?.method).toBe('scroll');
     expect(page.calls[0]?.args).toEqual([
       'body',
-      { x: 0, y: 1000, timeout: 30000, optional: false },
+      { x: 0, y: 1000, timeout: expect.any(Number), optional: false },
     ]);
+    expect((page.calls[0]?.args[1] as { timeout: number }).timeout).toBeLessThanOrEqual(30000);
   });
 });
 

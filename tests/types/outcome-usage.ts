@@ -5,6 +5,7 @@
  */
 
 import type {
+  ActionOptions,
   Condition,
   MatchedCondition,
   OutcomeStatus,
@@ -20,7 +21,12 @@ const hidCond: Condition = { kind: 'elementHidden', selector: ['.spinner', '.loa
 const textCond: Condition = { kind: 'textAppears', text: 'Success' };
 const textSelCond: Condition = { kind: 'textAppears', selector: '#msg', text: 'Done' };
 const changeCond: Condition = { kind: 'textChanges', to: 'Saved' };
-const netCond: Condition = { kind: 'networkResponse', urlPattern: '**/api/save', status: 200 };
+const netCond: Condition = {
+  kind: 'networkResponse',
+  method: 'POST',
+  urlPattern: '**/api/save',
+  status: 200,
+};
 const stateCond: Condition = { kind: 'stateSignatureChanges' };
 
 // --- Step with outcome fields ---
@@ -32,6 +38,16 @@ const stepWithOutcome: Step = {
   expectAll: [hidCond, textCond],
   failIf: [{ kind: 'textAppears', text: 'Error' }],
   dangerous: true,
+  observeTimeoutMs: 0,
+  pollInterval: 100,
+  strictTarget: { within: '#order-42' },
+};
+
+const directActionOptions: ActionOptions = { strictTarget: true };
+
+const invalidStrictTarget: ActionOptions = {
+  // @ts-expect-error strict targeting accepts true or a CSS scope
+  strictTarget: false,
 };
 
 // --- Step without outcome (backward compatible) ---
@@ -54,6 +70,18 @@ const resultWithOutcome: StepResult = {
     { condition: hidCond, matched: true },
   ],
   retrySafe: true,
+  observation: {
+    elapsedMs: 100,
+    samples: 1,
+    incomplete: false,
+    overflow: false,
+    networkHistoryUnavailable: true,
+    pendingRequests: 0,
+    failedRequests: 0,
+    failures: [],
+    pageErrorCount: 0,
+    pageErrors: [],
+  },
 };
 
 // --- OutcomeStatus exhaustiveness ---
@@ -94,3 +122,51 @@ void resultWithOutcome;
 void handleOutcome;
 void multiSelCond;
 void matched;
+
+void directActionOptions;
+void invalidStrictTarget;
+
+// JSON and direct library consumers share the same target and outcome contract.
+const verifiedWrite: Step = {
+  action: 'click',
+  selector: '.save',
+  strictTarget: { within: "[data-order-id='42']" },
+  dangerous: true,
+  timeout: 5000,
+  retry: 0,
+  observeTimeoutMs: 2000,
+  expectAll: [
+    {
+      kind: 'networkResponse',
+      method: 'POST',
+      urlPattern: 'https://app.example/orders/42/save',
+      status: 200,
+    },
+    {
+      kind: 'textChanges',
+      selector: "[data-order-id='42'] .status",
+      from: 'Idle',
+      to: 'Saved',
+      mode: 'exact',
+    },
+  ],
+  failIf: [
+    {
+      kind: 'networkResponse',
+      method: 'POST',
+      urlPattern: 'https://app.example/orders/42/save',
+      status: 503,
+    },
+  ],
+};
+void verifiedWrite;
+const refusal: StepResult['failureReason'] = 'ambiguous_target';
+void refusal;
+const samples: number | undefined = resultWithOutcome.observation?.samples;
+void samples;
+// @ts-expect-error A scope must be a CSS selector.
+const invalidScope: Step['strictTarget'] = { within: 42 };
+// @ts-expect-error Observation budgets are numbers of milliseconds.
+const invalidBudget: Step['observeTimeoutMs'] = '2s';
+void invalidScope;
+void invalidBudget;

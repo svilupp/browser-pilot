@@ -7,6 +7,15 @@ import { isRecord, parseJson } from '../utils/json.ts';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import {
+  allocateSnapshotRefs,
+  emptySnapshotRefState,
+  invalidateSnapshotRefState,
+  isSnapshotRefState,
+  SnapshotRefConflict,
+  type SnapshotRefState,
+  type SnapshotRefStore,
+} from '../browser/refs.ts';
 import type { DaemonInfo } from '../daemon/types.ts';
 import type { ChromeChannel, ResolvedBrowserSource } from '../providers/local-discovery.ts';
 import { acquireFileLock } from '../runtime/file-lock.ts';
@@ -19,6 +28,9 @@ export interface SessionData {
   schemaVersion?: 1;
   /** Session identifier */
   id: string;
+  /** Distinguishes a recreated named session from any outstanding attachment. */
+  incarnation?: string;
+  snapshotRefs?: SnapshotRefState;
   /** Provider type */
   provider: ProviderType;
   /** WebSocket URL for reconnection */
@@ -53,14 +65,6 @@ export interface SessionData {
   transport?:
     | { mode: 'daemon'; daemonId?: string }
     | { mode: 'direct'; reason: 'flag' | 'environment' | 'legacy' | 'recovery' };
-}
-
-export interface RefCache {
-  url: string;
-  savedAt: string;
-  refMap: Record<string, number>;
-  documentIdentity?: string;
-  semantics?: Record<string, { role: string; name: string }>;
 }
 
 export interface LogStats {
@@ -117,7 +121,6 @@ export interface EnvSettings {
 
 export interface SessionMetadata {
   bindingRevision?: number;
-  refCache?: RefCache;
   logStats?: LogStats;
   connectionSource?: ResolvedBrowserSource;
   resolvedChannel?: ChromeChannel | 'custom';
@@ -207,32 +210,62 @@ async function saveSessionUnlocked(session: SessionData): Promise<void> {
   }
 }
 
-export async function saveSession(session: SessionData): Promise<void> {
+export async function saveSession(
+  session: SessionData,
+  expected?: SessionData
+): Promise<SessionData> {
   const filePath = getSessionFilePath(session.id);
   await ensureSessionDir();
   const release = await acquireFileLock(`${filePath}.lock`);
   try {
-    await saveSessionUnlocked(session);
+    const current = (await sessionExists(session.id)) ? await loadSession(session.id) : undefined;
+    if (expected && (!current || !sameSessionBinding(expected, current)))
+      throw new SnapshotRefConflict();
+    if (!current) {
+      await saveSessionUnlocked(session);
+      return session;
+    }
+    if (session.incarnation !== current.incarnation) throw new SnapshotRefConflict();
+    const changed = current.targetId !== session.targetId || current.wsUrl !== session.wsUrl;
+    const updated = {
+      ...session,
+      snapshotRefs: changed ? invalidatedRefs(current.snapshotRefs) : current.snapshotRefs,
+      metadata: {
+        ...current.metadata,
+        ...session.metadata,
+        bindingRevision: (current.metadata?.bindingRevision ?? 0) + Number(changed),
+      },
+    };
+    await saveSessionUnlocked(updated);
+    return updated;
   } finally {
     await release();
   }
 }
 
 /** Persist a new session without overwriting an existing logical session. */
-export async function createSession(session: SessionData): Promise<void> {
+export async function createSession(session: SessionData): Promise<SessionData> {
   await ensureSessionDir();
   const fs = await import('node:fs/promises');
   const filePath = getSessionFilePath(session.id);
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  const normalized: SessionData = {
+    ...session,
+    metadata: withoutViewerUrls(session.metadata),
+    schemaVersion: 1,
+    incarnation: randomUUID(),
+    snapshotRefs: emptySnapshotRefState(),
+  };
   try {
     const handle = await fs.open(tempPath, 'wx');
     try {
-      await handle.writeFile(serializeSession(session), 'utf-8');
+      await handle.writeFile(serializeSession(normalized), 'utf-8');
       await handle.sync();
     } finally {
       await handle.close();
     }
     await fs.link(tempPath, filePath);
+    return normalized;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
       throw new Error(`Session already exists: ${session.id}. Use --resume or close it first.`);
@@ -271,6 +304,74 @@ export async function sessionExists(id: string): Promise<boolean> {
   }
 }
 
+function sameSessionBinding(expected: SessionData, current: SessionData): boolean {
+  return (
+    expected.id === current.id &&
+    expected.incarnation === current.incarnation &&
+    expected.wsUrl === current.wsUrl &&
+    expected.targetId === current.targetId &&
+    (expected.metadata?.bindingRevision ?? 0) === (current.metadata?.bindingRevision ?? 0) &&
+    expected.transport?.mode === current.transport?.mode &&
+    (expected.transport?.mode !== 'daemon' ||
+      (current.transport?.mode === 'daemon' &&
+        expected.transport.daemonId === current.transport.daemonId)) &&
+    expected.daemon?.pid === current.daemon?.pid &&
+    expected.daemon?.startedAt === current.daemon?.startedAt &&
+    expected.daemon?.socketPath === current.daemon?.socketPath &&
+    expected.daemon?.cdpSessionId === current.daemon?.cdpSessionId
+  );
+}
+
+function invalidatedRefs(state: SnapshotRefState | undefined): SnapshotRefState | undefined {
+  return state && invalidateSnapshotRefState(state);
+}
+
+function hasLegacyRefCache(session: SessionData): boolean {
+  return Object.hasOwn(session.metadata ?? {}, 'refCache');
+}
+
+export function sessionRefStore(attachment: SessionData): SnapshotRefStore {
+  return {
+    async publish(capture, captureIsCurrent) {
+      const release = await acquireFileLock(`${getSessionFilePath(attachment.id)}.lock`);
+      try {
+        const current = await loadSession(attachment.id);
+        if (!sameSessionBinding(attachment, current)) throw new SnapshotRefConflict();
+        const previous = current.snapshotRefs;
+        if (!current.incarnation || !previous || hasLegacyRefCache(current)) {
+          throw new Error(
+            'Saved session uses an incompatible ref allocator. Start a fresh session.'
+          );
+        }
+        if (previous.revision !== capture.expectedRevision || !captureIsCurrent())
+          throw new SnapshotRefConflict();
+        const publication = allocateSnapshotRefs(previous, capture);
+        await saveSessionUnlocked({
+          ...current,
+          snapshotRefs: publication.state,
+          currentUrl: capture.url,
+          lastActivity: new Date().toISOString(),
+        });
+        return publication;
+      } finally {
+        await release();
+      }
+    },
+    async contains(document, ref, binding) {
+      const current = await loadSession(attachment.id);
+      const value = current.snapshotRefs?.entries[ref];
+      return (
+        sameSessionBinding(attachment, current) &&
+        !hasLegacyRefCache(current) &&
+        current.snapshotRefs?.document === document &&
+        value?.backendNodeId === binding.backendNodeId &&
+        value.role === binding.role &&
+        value.name === binding.name
+      );
+    },
+  };
+}
+
 /**
  * Update session's last activity and current URL
  */
@@ -278,11 +379,13 @@ export async function updateSession(
   id: string,
   updates: Partial<
     Pick<SessionData, 'currentUrl' | 'lastActivity' | 'metadata' | 'targetId' | 'transport'>
-  >
+  >,
+  expectedBinding?: SessionData
 ): Promise<SessionData> {
   const release = await acquireFileLock(`${getSessionFilePath(id)}.lock`);
   try {
     const session = await loadSession(id);
+    if (expectedBinding && !sameSessionBinding(expectedBinding, session)) return session;
     const mergedMetadata =
       updates.metadata !== undefined
         ? { ...session.metadata, ...updates.metadata }
@@ -292,10 +395,10 @@ export async function updateSession(
     const updated = {
       ...session,
       ...updates,
+      snapshotRefs: bindingChanged ? invalidatedRefs(session.snapshotRefs) : session.snapshotRefs,
       metadata: bindingChanged
         ? {
             ...mergedMetadata,
-            refCache: undefined,
             bindingRevision: (session.metadata?.bindingRevision ?? 0) + 1,
           }
         : mergedMetadata,
@@ -308,17 +411,69 @@ export async function updateSession(
   }
 }
 
-/** Update daemon metadata without overwriting concurrent CLI-owned fields. */
-export async function updateSessionDaemon(
-  id: string,
-  daemon: SessionData['daemon']
+/** Pin the attached page and discard any incompatible cache under the same lock. */
+export async function pinSessionAttachment(
+  expected: SessionData,
+  targetId: string,
+  currentUrl: string,
+  cdpSessionId?: string
 ): Promise<SessionData> {
-  const release = await acquireFileLock(`${getSessionFilePath(id)}.lock`);
+  if (
+    expected.targetId === targetId &&
+    (cdpSessionId === undefined || expected.daemon?.cdpSessionId === cdpSessionId) &&
+    !hasLegacyRefCache(expected)
+  ) {
+    return expected;
+  }
+  const release = await acquireFileLock(`${getSessionFilePath(expected.id)}.lock`);
   try {
-    const session = await loadSession(id);
-    const updated = { ...session, daemon };
+    const session = await loadSession(expected.id);
+    if (!sameSessionBinding(expected, session)) throw new SnapshotRefConflict();
+    const bindingChanged =
+      session.targetId !== targetId ||
+      (cdpSessionId !== undefined && session.daemon?.cdpSessionId !== cdpSessionId);
+    const legacy = hasLegacyRefCache(session);
+    const updated: SessionData = {
+      ...session,
+      targetId,
+      currentUrl,
+      ...(cdpSessionId && session.daemon ? { daemon: { ...session.daemon, cdpSessionId } } : {}),
+      snapshotRefs: legacy
+        ? undefined
+        : session.targetId !== targetId
+          ? invalidatedRefs(session.snapshotRefs)
+          : session.snapshotRefs,
+      metadata: {
+        ...session.metadata,
+        refCache: undefined,
+        bindingRevision: (session.metadata?.bindingRevision ?? 0) + Number(bindingChanged),
+      },
+    };
     await saveSessionUnlocked(updated);
     return updated;
+  } finally {
+    await release();
+  }
+}
+
+/** Invalidate an alias still owned by this daemon without resetting its allocator. */
+export async function invalidateSessionRefs(alias: SessionData): Promise<void> {
+  const release = await acquireFileLock(`${getSessionFilePath(alias.id)}.lock`);
+  try {
+    if (!(await sessionExists(alias.id))) return;
+    const current = await loadSession(alias.id);
+    if (
+      current.incarnation !== alias.incarnation ||
+      current.daemon?.socketPath !== alias.daemon?.socketPath ||
+      current.daemon?.pid !== alias.daemon?.pid
+    ) {
+      return;
+    }
+    await saveSessionUnlocked({
+      ...current,
+      snapshotRefs: hasLegacyRefCache(current) ? undefined : invalidatedRefs(current.snapshotRefs),
+      metadata: { ...current.metadata, refCache: undefined },
+    });
   } finally {
     await release();
   }
@@ -334,6 +489,8 @@ export async function updateSessionTargetBinding(
     invalidateRefs?: boolean;
     expectedRevision?: number;
     expectedSocketPath?: string;
+    expectedIncarnation?: string;
+    expectedDaemonPid?: number;
   }
 ): Promise<SessionData> {
   const release = await acquireFileLock(`${getSessionFilePath(id)}.lock`);
@@ -341,9 +498,16 @@ export async function updateSessionTargetBinding(
     const session = await loadSession(id);
     if (
       binding.expectedSocketPath !== undefined &&
-      session.daemon?.socketPath !== binding.expectedSocketPath
+      (session.daemon?.socketPath !== binding.expectedSocketPath ||
+        (binding.expectedDaemonPid !== undefined &&
+          session.daemon.pid !== binding.expectedDaemonPid))
     )
       throw new Error('Owner session binding changed before handback');
+    if (
+      binding.expectedIncarnation !== undefined &&
+      session.incarnation !== binding.expectedIncarnation
+    )
+      throw new SnapshotRefConflict();
     if (
       binding.expectedRevision !== undefined &&
       (session.metadata?.bindingRevision ?? 0) !== binding.expectedRevision
@@ -363,12 +527,15 @@ export async function updateSessionTargetBinding(
       targetId: binding.targetId,
       currentUrl: binding.currentUrl,
       lastActivity: new Date().toISOString(),
+      snapshotRefs: hasLegacyRefCache(session)
+        ? undefined
+        : binding.invalidateRefs || session.targetId !== binding.targetId
+          ? invalidatedRefs(session.snapshotRefs)
+          : session.snapshotRefs,
       metadata: {
         ...session.metadata,
         bindingRevision: (session.metadata?.bindingRevision ?? 0) + 1,
-        ...(binding.invalidateRefs || session.targetId !== binding.targetId
-          ? { refCache: undefined }
-          : {}),
+        refCache: undefined,
       },
       ...(daemon ? { daemon } : {}),
     };
@@ -528,6 +695,7 @@ function parseSessionData(text: string): SessionData {
   if (!isSessionData(value)) throw new Error('Invalid saved session');
   // Legacy sessions may have saved a viewer URL at connect time.
   if (value.metadata) value.metadata = withoutViewerUrls(value.metadata);
+  if (!isSnapshotRefState(value.snapshotRefs)) value.snapshotRefs = undefined;
   return value;
 }
 
@@ -536,6 +704,7 @@ function isSessionData(
 ): value is Record<string, unknown> & SessionData {
   return (
     typeof value['id'] === 'string' &&
+    (value['incarnation'] === undefined || typeof value['incarnation'] === 'string') &&
     typeof value['wsUrl'] === 'string' &&
     [
       'generic',

@@ -120,15 +120,16 @@ async function flush(): Promise<void> {
 }
 
 describe('Page.dispose / close (BUG A: listener leak)', () => {
-  it('unsubscribes the connection-global onAny handler on dispose()', async () => {
+  it('unsubscribes frame and network observers on dispose()', async () => {
     const mockClient = createMockCDPClient();
     const page = new Page(mockClient.client, 'target-A');
     await page.init();
-    expect(mockClient.anyHandlers.length).toBe(1);
+    const subscribed = new Set(mockClient.anyHandlers);
+    expect(subscribed.size).toBe(2);
 
     page.dispose();
 
-    expect(mockClient.offAnyCalls.length).toBe(1);
+    expect(new Set(mockClient.offAnyCalls)).toEqual(subscribed);
     expect(mockClient.anyHandlers.length).toBe(0);
   });
 
@@ -141,8 +142,10 @@ describe('Page.dispose / close (BUG A: listener leak)', () => {
     await page.close();
     page.dispose();
 
-    // offAny called exactly once despite multiple close/dispose calls.
-    expect(mockClient.offAnyCalls.length).toBe(1);
+    // The frame and network observers must each be removed once.
+    expect(mockClient.offAnyCalls).toHaveLength(2);
+    expect(new Set(mockClient.offAnyCalls).size).toBe(2);
+    expect(mockClient.anyHandlers).toHaveLength(0);
   });
 
   it('a disposed page ignores later attach events (no registry writes)', async () => {

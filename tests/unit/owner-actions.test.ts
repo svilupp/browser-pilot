@@ -58,6 +58,18 @@ function fixture(policy: Partial<OwnerActionPolicy> = {}) {
         };
       if (method === 'DOM.querySelectorAll') return { nodeIds: [3] };
       if (method === 'DOM.resolveNode') return { object: { objectId: 'node' } };
+      if (method === 'DOM.describeNode') return { node: { backendNodeId: 3 } };
+      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 3, frameId: 'main' };
+      if (method === 'Page.getLayoutMetrics')
+        return {
+          cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
+          cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 },
+        };
+      if (
+        method === 'Runtime.callFunctionOn' &&
+        String(params?.['functionDeclaration']).includes('ownerDocument.visibilityState')
+      )
+        return { result: { value: 'visible' } };
       if (method === 'Runtime.callFunctionOn')
         return {
           result: {

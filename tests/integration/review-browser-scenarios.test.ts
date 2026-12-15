@@ -5,6 +5,7 @@ import {
   createCrossOriginHarness,
   destroyCrossOriginHarness,
 } from '../utils/cross-origin-harness.ts';
+import { checkFillDeadline } from '../utils/review-deadline.ts';
 
 let h: CrossOriginHarness;
 beforeAll(async () => {
@@ -50,8 +51,10 @@ test('review nested OOPIF and delayed frame identity and isolation', async () =>
 }, 20000);
 
 test('review detached same-origin selected evaluate must fail closed', async () => {
-  const p = await h.browser.newPage(`${h.parentOrigin}/review-frame-parent.html`);
+  const p = await h.browser.newPage();
   try {
+    // newPage attaches immediately. Wait for the child's initial load before detaching it.
+    await p.goto(`${h.parentOrigin}/review-frame-parent.html`);
     await p.switchToFrame('#same');
     expect(await p.evaluate<string>('document.querySelector("#identity").textContent')).toBe(
       'review child'
@@ -147,16 +150,7 @@ test('review detached nested document within OOPIF fails closed and recovers exp
   async () => {
     const p = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
     try {
-      await p.evaluate<unknown>(
-        'const original = document.querySelector.bind(document);document.querySelector = function(...args){const start=Date.now();while(Date.now()-start<600){};return original(...args)};true'
-      );
-      const started = Date.now();
-      await expect(p.fill('#value', 'late write', { timeout: 100 })).rejects.toThrow();
-      expect(Date.now() - started).toBeLessThan(400);
-      await Bun.sleep(650);
-      expect(await p.evaluate<string>('document.querySelector("#value").value')).toBe(
-        'leaf original'
-      );
+      await checkFillDeadline(p);
     } finally {
       await closeOwnedPage(p);
     }

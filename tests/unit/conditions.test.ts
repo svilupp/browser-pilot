@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  captureBeforeState,
   captureStateSignature,
   evaluateCondition,
   evaluateOutcome,
@@ -25,6 +26,39 @@ function createMockPage(options: { url?: string; text?: string; waitForResult?: 
       off: (_event: string, _handler: (...args: unknown[]) => void) => {},
     },
   } as unknown as Page;
+}
+
+function trackResponses() {
+  const tracker = new NetworkResponseTracker();
+  const handlers = new Set<Parameters<CDPClient['onAny']>[0]>();
+  const cdp = {
+    sessionId: 'page',
+    onAny: (handler: Parameters<CDPClient['onAny']>[0]) => handlers.add(handler),
+    offAny: (handler: Parameters<CDPClient['onAny']>[0]) => handlers.delete(handler),
+  } as unknown as CDPClient;
+  tracker.start(cdp);
+  const emit = (event: string, params: Record<string, unknown>, sessionId = 'page') => {
+    for (const fn of handlers) fn(event, params, sessionId);
+  };
+  const request = (
+    requestId: string,
+    url: string,
+    method = 'GET',
+    frameId = 'main',
+    sessionId = 'page'
+  ) =>
+    emit('Network.requestWillBeSent', { requestId, frameId, request: { url, method } }, sessionId);
+  const response = (
+    requestId: string,
+    url: string,
+    status: number,
+    frameId = 'main',
+    sessionId = 'page'
+  ) => {
+    emit('Network.responseReceived', { requestId, frameId, response: { url, status } }, sessionId);
+    emit('Network.loadingFinished', { requestId }, sessionId);
+  };
+  return { tracker, handlers, cdp, emit, request, response };
 }
 
 // ---------------------------------------------------------------------------
@@ -144,10 +178,13 @@ describe('evaluateCondition', () => {
   });
 
   describe('textChanges', () => {
-    it('matches when `to` text is found', async () => {
+    it('matches when text changes from the captured state to `to`', async () => {
       const page = createMockPage({ text: 'Updated content here' });
       const condition: Condition = { kind: 'textChanges', to: 'Updated' };
-      const result = await evaluateCondition(condition, page);
+      const beforeState = await captureBeforeState(createMockPage({ text: 'Previous' }), [
+        condition,
+      ]);
+      const result = await evaluateCondition(condition, page, { beforeState });
       expect(result.matched).toBe(true);
       expect(result.detail).toContain('changed to');
     });
@@ -155,27 +192,29 @@ describe('evaluateCondition', () => {
     it('does not match when `to` text is absent', async () => {
       const page = createMockPage({ text: 'Old content here' });
       const condition: Condition = { kind: 'textChanges', to: 'Updated' };
-      const result = await evaluateCondition(condition, page);
+      const beforeState = await captureBeforeState(createMockPage({ text: 'Other state' }), [
+        condition,
+      ]);
+      const result = await evaluateCondition(condition, page, { beforeState });
       expect(result.matched).toBe(false);
     });
 
-    it('defaults to true when `to` is not specified', async () => {
+    it('requires captured before text even when no destination text is specified', async () => {
       const page = createMockPage({ text: 'Anything' });
       const condition: Condition = { kind: 'textChanges' };
       const result = await evaluateCondition(condition, page);
-      expect(result.matched).toBe(true);
-      expect(result.detail).toContain('defaults to true');
+      expect(result.matched).toBe(false);
+      expect(result.incomplete).toBe(true);
     });
   });
 
   describe('networkResponse', () => {
     it('matches when tracker has a matching response', async () => {
       const page = createMockPage();
-      const tracker = new NetworkResponseTracker();
-      // Manually inject responses via the tracker
-      (tracker as unknown as { responses: Array<{ url: string; status: number }> }).responses = [
-        { url: 'https://api.example.com/users', status: 200 },
-      ];
+      const { tracker, request, response } = trackResponses();
+      const url = 'https://api.example.com/users';
+      request('1', url);
+      response('1', url, 200);
       const condition: Condition = {
         kind: 'networkResponse',
         urlPattern: '*api.example.com*',
@@ -188,10 +227,10 @@ describe('evaluateCondition', () => {
 
     it('does not match when no responses match the pattern', async () => {
       const page = createMockPage();
-      const tracker = new NetworkResponseTracker();
-      (tracker as unknown as { responses: Array<{ url: string; status: number }> }).responses = [
-        { url: 'https://cdn.example.com/image.png', status: 200 },
-      ];
+      const { tracker, request, response } = trackResponses();
+      const url = 'https://cdn.example.com/image.png';
+      request('1', url);
+      response('1', url, 200);
       const condition: Condition = {
         kind: 'networkResponse',
         urlPattern: '*api.example.com*',
@@ -204,10 +243,10 @@ describe('evaluateCondition', () => {
 
     it('filters by status code when specified', async () => {
       const page = createMockPage();
-      const tracker = new NetworkResponseTracker();
-      (tracker as unknown as { responses: Array<{ url: string; status: number }> }).responses = [
-        { url: 'https://api.example.com/save', status: 500 },
-      ];
+      const { tracker, request, response } = trackResponses();
+      const url = 'https://api.example.com/save';
+      request('1', url);
+      response('1', url, 500);
       const condition: Condition = {
         kind: 'networkResponse',
         urlPattern: '*api.example.com*',
@@ -391,22 +430,32 @@ describe('NetworkResponseTracker', () => {
     expect(tracker.getResponses()).toEqual([]);
   });
 
-  it('tracks responses when started', () => {
-    const tracker = new NetworkResponseTracker();
-    let handler: ((...args: unknown[]) => void) | null = null;
-    const mockCdp = {
-      on: (_event: string, h: (...args: unknown[]) => void) => {
-        handler = h;
-      },
-      off: () => {},
-    } as unknown as CDPClient;
-
-    tracker.start(mockCdp);
-    expect(handler).not.toBeNull();
-
-    // Simulate a network response event
-    handler!({ response: { url: 'https://api.example.com/data', status: 200 } });
-    expect(tracker.getResponses()).toEqual([{ url: 'https://api.example.com/data', status: 200 }]);
+  it('requires a complete start, response and finish within the same session and frame', () => {
+    const { tracker, emit, request, response } = trackResponses();
+    const url = 'https://api.example.com/data?order=42';
+    request('earlier', url, 'POST');
+    const window = tracker.open({ sessionId: 'page', frameId: 'main' });
+    window.arm();
+    response('earlier', url, 200);
+    request('other-tab', url, 'POST', 'main', 'other');
+    response('other-tab', url, 200, 'main', 'other');
+    request('other-frame', url, 'POST', 'child');
+    response('other-frame', url, 200, 'child');
+    response('missing-start', url, 200);
+    request('missing-response', url, 'POST');
+    emit('Network.loadingFinished', { requestId: 'missing-response' });
+    request('frame-mismatch', url, 'POST');
+    response('frame-mismatch', url, 200, 'child');
+    request('correlated', url, 'POST');
+    emit('Network.responseReceived', {
+      requestId: 'correlated',
+      frameId: 'main',
+      response: { url, status: 200 },
+    });
+    expect(window.getResponses()).toEqual([]);
+    emit('Network.loadingFinished', { requestId: 'correlated' });
+    expect(window.getResponses()).toEqual([{ url, method: 'POST', status: 200 }]);
+    expect(window.diagnostics()).toMatchObject({ incomplete: true, pendingRequests: 0 });
   });
 
   it('stops listening and cleans up', () => {
@@ -425,28 +474,20 @@ describe('NetworkResponseTracker', () => {
   });
 
   it('resets collected responses', () => {
-    const tracker = new NetworkResponseTracker();
-    (tracker as unknown as { responses: Array<{ url: string; status: number }> }).responses = [
-      { url: 'http://a.com', status: 200 },
-    ];
+    const { tracker, request, response } = trackResponses();
+    request('1', 'http://a.com');
+    response('1', 'http://a.com', 200);
     expect(tracker.getResponses().length).toBe(1);
     tracker.reset();
     expect(tracker.getResponses()).toEqual([]);
   });
 
   it('does not double-register when start is called twice', () => {
-    const tracker = new NetworkResponseTracker();
-    let onCallCount = 0;
-    const mockCdp = {
-      on: () => {
-        onCallCount++;
-      },
-      off: () => {},
-    } as unknown as CDPClient;
-
-    tracker.start(mockCdp);
-    tracker.start(mockCdp);
-    expect(onCallCount).toBe(1);
+    const { tracker, handlers, cdp } = trackResponses();
+    tracker.start(cdp);
+    expect(handlers.size).toBe(1);
+    tracker.stop(cdp);
+    expect(handlers.size).toBe(0);
   });
 });
 

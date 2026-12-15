@@ -283,10 +283,14 @@ bp exec -s dev '[
 ]'
 ```
 
-Outcome conditions available on any action step:
+### Verified writes
 
-- `expectAny`, `expectAll`, `failIf`: verify the action's effect
-- `dangerous`: prevent auto-retry on ambiguous outcomes
+Pass the same [order-save JSON](examples/save-order.json) to `bp exec -s orders --json -f save-order.json` or `bp run save-order.json -s orders --json` after adapting the record and origin. [Batch actions](guides/batch-actions.md#outcome-conditions) describes how to choose evidence and interpret a lost reply.
+
+- `strictTarget: true` requires all matching alternatives to agree. Use `{"within":"#order-42"}` to require one CSS container.
+- `dangerous: true` enables strict targeting and requires fresh positive evidence in `expectAny` or `expectAll`. `failIf` supplies terminal rejection checks.
+- `observeTimeoutMs` bounds verification separately from pre-dispatch `retry` and `retryDelay`. The default with conditions is 2,000 ms.
+- Read `dispatchState`, `outcomeStatus`, `failureReason`, `suggestion`, `retryDecisionReason` and `retrySafe` in JSON. Reconcile an uncertain write by record key before acting again.
 
 Supported condition kinds are `urlMatches`, `elementVisible`, `elementHidden`, `textAppears`,
 `textChanges`, `networkResponse`, `stateSignatureChanges`, `selectedTab`, `fieldValue`,
@@ -294,20 +298,7 @@ Supported condition kinds are `urlMatches`, `elementVisible`, `elementHidden`, `
 `fieldChanged`. Text and URL conditions support explicit match modes and scoped selectors or
 landmarks.
 
-Retries respect the dispatch boundary. A pre-dispatch failure may retry the input; after a
-dispatch or uncertain result, retry attempts observe the page and re-evaluate conditions rather
-than blindly sending the same input again. Set `effect` to `observe`, `idempotent`, or
-`at_most_once` when you need an explicit policy.
-
-Example:
-
-```bash
-bp exec -s dev '[
-  {"action":"click","selector":"#save",
-   "expectAny":[{"kind":"textAppears","text":"Saved"}],
-   "dangerous":true}
-]'
-```
+For `networkResponse`, set the `method`, exact `urlPattern` and expected `status`. Pair it with a scoped `textChanges` condition so an unrelated update or an old confirmation cannot establish success.
 
 New widget actions:
 

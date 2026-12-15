@@ -1,3 +1,4 @@
+import { prepareSavedWorkflow } from '../../actions/strict-target.ts';
 /**
  * Exec command - Execute actions on current session
  */
@@ -29,6 +30,12 @@ Usage:
   bp exec '<json>'              Execute action(s) from inline JSON
   bp exec -f <file>             Execute action(s) from a JSON file
   echo '<json>' | bp exec       Execute action(s) from stdin
+
+Writing to a record:
+  Use strictTarget: {"within":"#order-42"} to scope a control to one row.
+  dangerous: true requires positive evidence in expectAll or expectAny.
+  observeTimeoutMs bounds verification after input (default 2000 with conditions).
+  Check dispatchState, outcomeStatus and retrySafe before continuing.
 
 Local options:
   -f, --file <path>     Read actions from a JSON file
@@ -244,6 +251,8 @@ export async function execCommand(
     throw new Error(validation.formatted());
   }
 
+  if (execOptions.file) actions = prepareSavedWorkflow(stepsToValidate);
+
   // Get session (only after actions are validated)
   const session = await resolveSession(globalOptions.session);
 
@@ -271,7 +280,13 @@ export async function execCommand(
   }
 
   // Connect to browser (lazy — no preflight /json/version check)
-  const { browser, page } = await attachSession(session, { trace: globalOptions.trace });
+  const {
+    browser,
+    page,
+    session: attachment,
+  } = await attachSession(session, {
+    trace: globalOptions.trace,
+  });
 
   try {
     // Set up dialog handling if --dialog flag is provided
@@ -358,6 +373,11 @@ export async function execCommand(
           data: {
             outcomeStatus: stepResult.outcomeStatus,
             retrySafe: stepResult.retrySafe,
+            retryDecisionReason: stepResult.retryDecisionReason,
+            dispatchState: stepResult.dispatchState,
+            failureReason: stepResult.failureReason,
+            attempts: stepResult.attempts,
+            observation: stepResult.observation,
             matchedConditions: stepResult.matchedConditions?.map((mc) => ({
               kind: mc.condition.kind,
               matched: mc.matched,
@@ -388,28 +408,11 @@ export async function execCommand(
     const currentUrl = closesCurrentTarget
       ? urlBefore
       : await captureFinalUrl(page, steps, urlAfter);
-    const hasSnapshot = steps.some((step) => step.action === 'snapshot');
-    if (closesCurrentTarget) {
-      await updateSession(session.id, {
-        currentUrl,
-        targetId: undefined,
-      });
-    } else if (hasSnapshot) {
-      await updateSession(session.id, {
-        currentUrl,
-        metadata: {
-          refCache: {
-            url: currentUrl,
-            savedAt: new Date().toISOString(),
-            refMap: page.exportRefMap(),
-            documentIdentity: await page.documentIdentity(),
-            semantics: page.exportRefSemantics(),
-          },
-        },
-      });
-    } else {
-      await updateSession(session.id, { currentUrl });
-    }
+    await updateSession(
+      session.id,
+      closesCurrentTarget ? { currentUrl, targetId: undefined } : { currentUrl },
+      attachment
+    );
 
     // Output result
     const outputSteps = result.steps.map((s) => ({
@@ -420,16 +423,21 @@ export async function execCommand(
       error: s.error,
       text: s.text,
       result: s.result,
-      ...(s.outcomeStatus !== undefined ? { outcomeStatus: s.outcomeStatus } : {}),
-      ...(s.matchedConditions !== undefined ? { matchedConditions: s.matchedConditions } : {}),
-      ...(s.retrySafe !== undefined ? { retrySafe: s.retrySafe } : {}),
-      ...(s.dispatchState !== undefined ? { dispatchState: s.dispatchState } : {}),
-      ...(s.receipt !== undefined ? { receipt: s.receipt } : {}),
-      ...(s.attempts !== undefined ? { attempts: s.attempts } : {}),
-      ...(s.actionId !== undefined ? { actionId: s.actionId } : {}),
-      ...(s.executionId !== undefined ? { executionId: s.executionId } : {}),
-      ...(s.targetId !== undefined ? { targetId: s.targetId } : {}),
-      ...(s.targetProvenance !== undefined ? { targetProvenance: s.targetProvenance } : {}),
+      failureReason: s.failureReason,
+      coveringElement: s.coveringElement,
+      suggestion: s.suggestion,
+      outcomeStatus: s.outcomeStatus,
+      matchedConditions: s.matchedConditions,
+      observation: s.observation,
+      retrySafe: s.retrySafe,
+      retryDecisionReason: s.retryDecisionReason,
+      dispatchState: s.dispatchState,
+      receipt: s.receipt,
+      attempts: s.attempts,
+      actionId: s.actionId,
+      executionId: s.executionId,
+      targetId: s.targetId,
+      targetProvenance: s.targetProvenance,
     }));
 
     const payload = {

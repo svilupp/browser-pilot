@@ -1,7 +1,6 @@
 import type { FormField, InteractiveElement } from '../../browser/types.ts';
-import { attachSession, resolveSession } from '../attach.ts';
+import { resolveSession, withSnapshotRead } from '../attach.ts';
 import { output } from '../output.ts';
-import { updateSession } from '../session.ts';
 import { formatFormFieldsPretty, formatInteractiveElementsPretty } from './form-utils.ts';
 
 const PAGE_HELP = `
@@ -48,6 +47,8 @@ interface PageSummary {
   headings: HeadingInfo[];
   forms: FormField[];
   interactiveElements: InteractiveElement[];
+  refRevision?: number;
+  removedRefs?: string[];
 }
 
 async function getHeadings(page: {
@@ -102,43 +103,26 @@ export async function pageCommand(
   }
 
   const session = await resolveSession(globalOptions.session);
-  const { browser, page } = await attachSession(session, { trace: globalOptions.trace });
-
-  try {
-    const [url, title, headings, forms, snapshot] = await Promise.all([
-      page.url(),
-      page.title(),
+  await withSnapshotRead(session, globalOptions.trace, async (page) => {
+    const [headings, forms, snapshot] = await Promise.all([
       getHeadings(page),
       page.forms(),
       page.snapshot(),
     ]);
 
     const summary: PageSummary = {
-      url,
-      title,
+      url: snapshot.url,
+      title: snapshot.title,
       headings,
       forms,
       interactiveElements: snapshot.interactiveElements,
+      refRevision: snapshot.refRevision,
+      removedRefs: snapshot.removedRefs,
     };
 
     output(
       globalOptions.format === 'json' ? summary : formatPageSummary(summary),
       globalOptions.format
     );
-
-    await updateSession(session.id, {
-      currentUrl: url,
-      metadata: {
-        refCache: {
-          url,
-          savedAt: new Date().toISOString(),
-          refMap: page.exportRefMap(),
-          documentIdentity: await page.documentIdentity(),
-          semantics: page.exportRefSemantics(),
-        },
-      },
-    });
-  } finally {
-    await browser.disconnect();
-  }
+  });
 }

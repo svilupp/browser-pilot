@@ -3,9 +3,9 @@
  */
 
 import { type DiagnoseResult, diagnoseElement } from '../../browser/diagnose.ts';
-import { attachSession } from '../attach.ts';
+import { withSnapshotRead } from '../attach.ts';
 import { output } from '../output.ts';
-import { getDefaultSession, loadSession, type SessionData, updateSession } from '../session.ts';
+import { getDefaultSession, loadSession, type SessionData } from '../session.ts';
 
 const DIAGNOSE_HELP = `
 bp diagnose - Debug element selection and find alternatives
@@ -168,27 +168,10 @@ export async function diagnoseCommand(
   }
 
   // Connect to browser
-  const { browser, page } = await attachSession(session, { trace: globalOptions.trace });
-
-  try {
+  await withSnapshotRead(session, globalOptions.trace, async (page) => {
     // Run diagnose
     const result = await diagnoseElement(page, selector, {
       maxCandidates: options.maxCandidates,
-    });
-
-    // Update session with current snapshot info
-    const snapshot = await page.snapshot();
-    await updateSession(session.id, {
-      currentUrl: snapshot.url,
-      metadata: {
-        refCache: {
-          url: snapshot.url,
-          savedAt: new Date().toISOString(),
-          refMap: page.exportRefMap(),
-          documentIdentity: await page.documentIdentity(),
-          semantics: page.exportRefSemantics(),
-        },
-      },
     });
 
     // Output
@@ -201,7 +184,5 @@ export async function diagnoseCommand(
         console.log(formatFuzzyResult(result));
       }
     }
-  } finally {
-    await browser.disconnect();
-  }
+  });
 }

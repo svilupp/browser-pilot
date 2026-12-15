@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import type { BatchOptions, BatchResult, Step } from '../actions/types.ts';
 import type { Browser } from '../browser/browser.ts';
 import type { Page } from '../browser/page.ts';
+import { emptySnapshotRefState, SnapshotRefConflict } from '../browser/refs.ts';
 import { TargetNotFoundError } from '../browser/types.ts';
 import { CDPError } from '../cdp/client.ts';
 import { clearDaemonFromSession, isDaemonAlive, stopDaemon } from '../daemon/lifecycle.ts';
@@ -41,9 +42,10 @@ import {
   getDefaultSession,
   getSessionFilePath,
   loadSession,
+  pinSessionAttachment,
   type SessionData,
   saveSession,
-  updateSessionDaemon,
+  sessionRefStore,
 } from './session.ts';
 
 export interface AttachOptions {
@@ -354,10 +356,21 @@ async function recoverDaemonAttachment(
       // Another command may have recovered this browser while we waited for
       // the lock. Re-read and re-check before stopping or spawning anything.
       const fresh = await loadSession(session.id);
+      if (
+        fresh.incarnation !== session.incarnation ||
+        (fresh.wsUrl !== session.wsUrl && fresh.wsUrl !== resolvedSession.wsUrl)
+      ) {
+        throw new SnapshotRefConflict();
+      }
       const candidate: SessionData = {
         ...fresh,
         wsUrl: resolvedSession.wsUrl,
-        metadata: resolvedSession.metadata,
+        metadata: {
+          ...fresh.metadata,
+          connectionSource: resolvedSession.metadata?.connectionSource,
+          resolvedChannel: resolvedSession.metadata?.resolvedChannel,
+          resolvedUserDataDir: resolvedSession.metadata?.resolvedUserDataDir,
+        },
         transport: { mode: 'daemon', daemonId: expectedDaemonId },
       };
       if (
@@ -381,8 +394,7 @@ async function recoverDaemonAttachment(
             }
           : undefined;
         if (descriptorCandidate && (await isDaemonHealthy(descriptorCandidate))) {
-          await saveSession(descriptorCandidate);
-          recovered = descriptorCandidate;
+          recovered = await saveSession(descriptorCandidate, fresh);
         } else {
           if (descriptor) {
             const descriptorAlive = isDaemonAlive(descriptor.pid);
@@ -411,12 +423,12 @@ async function recoverDaemonAttachment(
             }
             await removeDaemonDescriptor(expectedDaemonId, descriptor.pid);
           }
-          if (fresh.daemon) {
-            await clearDaemonFromSession(getSessionFilePath(fresh.id), fresh.daemon);
-          }
-
           const recoverySession: SessionData = { ...candidate, daemon: undefined };
-          await saveSession(recoverySession);
+          const latest = await loadSession(fresh.id);
+          await saveSession(
+            recoverySession,
+            latest.daemon ? fresh : { ...fresh, daemon: undefined }
+          );
           const spawned = spawnDaemon(recoverySession.id);
           recoveryPid = spawned.pid;
           const readinessBudget = recoverySession.provider === 'cloudflare' ? 65000 : 3000;
@@ -453,6 +465,7 @@ async function recoverDaemonAttachment(
     }
   } catch (error) {
     if (recoveryPid) await stopDaemon(recoveryPid).catch(() => false);
+    if (error instanceof SnapshotRefConflict) throw error;
     throw new Error(
       `Daemon for session "${session.id}" is unavailable (${reason}); recovery failed: ${error instanceof Error ? error.message : String(error)}. ` +
         `Daemon log: ${session.daemon?.socketPath ? join(dirname(session.daemon.socketPath), 'daemon.log') : 'unavailable'}. ` +
@@ -475,6 +488,7 @@ export async function attachSession(
   allowRecovery = true
 ): Promise<AttachResult> {
   let session = savedSession;
+  const ownsBinding = options.policy !== 'observe' && options.persistBinding !== false;
   if (options.targetId && options.targetId !== session.targetId) {
     session = {
       ...session,
@@ -513,6 +527,7 @@ export async function attachSession(
         return recoverDaemonAttachment(session, options, allowRecovery, reason);
       }
       await cleanupStaleDaemon(session, reason);
+      session = { ...session, daemon: undefined };
     } else {
       let closeDaemonClient: (() => Promise<void>) | undefined;
       let daemonClientIsConnected: (() => boolean) | undefined;
@@ -593,45 +608,29 @@ export async function attachSession(
               )
             : addBatchToPage(await browser.page(undefined, pageOptions));
 
-        // Hydrate ref map from session cache if URL matches
         const currentUrl = await page.url();
         if (options.policy !== 'observe')
           await applySessionEnvironment(page, currentUrl, session.metadata?.env);
-        const refCache = session.metadata?.refCache;
-        if (
-          refCache &&
-          refCache.url === currentUrl &&
-          refCache.documentIdentity === (await page.documentIdentity())
-        ) {
-          page.importRefMap(refCache.refMap, refCache.semantics);
-        }
 
         // `bp connect` starts the daemon before a target is selected, so the
         // daemon cannot know the flat CDP session id until this first attach.
-        // Persist it per logical session so subsequent commands can pin their
-        // Page directly instead of re-attaching the target on every command.
         const activeCdpSessionId = page.cdpClient.sessionId;
         let attachedSession = session;
-        if (
-          options.persistBinding !== false &&
-          activeCdpSessionId &&
-          session.daemon &&
-          session.daemon.cdpSessionId !== activeCdpSessionId
-        ) {
+        if (ownsBinding) {
           const previousCdpSessionId = session.daemon.cdpSessionId;
-          const updatedDaemon = { ...session.daemon, cdpSessionId: activeCdpSessionId };
-          attachedSession = await updateSessionDaemon(session.id, updatedDaemon);
-
-          // Best-effort: detach the stale pinned CDP session so any
-          // session-keyed state it holds (e.g. network emulation rules) is
-          // cleared, unless another logical bp session still references it.
-          // Inherent TOCTOU: if two commands concurrently re-pin the same
-          // logical session, the second can read the first's freshly written
-          // cdpSessionId as "previous" and detach the session the first is
-          // still actively using. Best-effort + `.catch(() => {})` means the
-          // failure mode is a failed in-flight command, not corrupted state.
+          attachedSession = await pinSessionAttachment(
+            session,
+            page.targetId,
+            currentUrl,
+            activeCdpSessionId ?? undefined
+          );
+          page.configureSnapshotRefs(
+            attachedSession.snapshotRefs ?? emptySnapshotRefState(),
+            sessionRefStore(attachedSession)
+          );
           if (
             previousCdpSessionId &&
+            previousCdpSessionId !== activeCdpSessionId &&
             attachedSession.transport?.mode === 'daemon' &&
             attachedSession.transport.daemonId &&
             (await countSessionReferences(
@@ -656,7 +655,11 @@ export async function attachSession(
           viaDaemon: true,
         };
       } catch (err) {
-        if (err instanceof TargetNotFoundError || daemonClientIsConnected?.()) {
+        if (
+          err instanceof TargetNotFoundError ||
+          err instanceof SnapshotRefConflict ||
+          daemonClientIsConnected?.()
+        ) {
           // A healthy control socket plus a page/session error is not evidence
           // that the browser owner died. Restarting here can repeat Chrome's
           // permission prompt and can replay unrelated initialization work.
@@ -668,6 +671,7 @@ export async function attachSession(
           return recoverDaemonAttachment(session, options, allowRecovery, reason);
         }
         await cleanupStaleDaemon(session, reason);
+        session = { ...session, daemon: undefined };
         // Legacy sessions without an explicit transport policy retain the
         // historical direct reconnect behavior.
       }
@@ -701,17 +705,15 @@ export async function attachSession(
   try {
     const page = addBatchToPage(await browser.page(undefined, pageOptions));
 
-    // Hydrate ref map from session cache if URL matches
     const currentUrl = await page.url();
     if (options.policy !== 'observe')
       await applySessionEnvironment(page, currentUrl, session.metadata?.env);
-    const refCache = session.metadata?.refCache;
-    if (
-      refCache &&
-      refCache.url === currentUrl &&
-      refCache.documentIdentity === (await page.documentIdentity())
-    ) {
-      page.importRefMap(refCache.refMap, refCache.semantics);
+    if (ownsBinding) {
+      session = await pinSessionAttachment(session, page.targetId, currentUrl);
+      page.configureSnapshotRefs(
+        session.snapshotRefs ?? emptySnapshotRefState(),
+        sessionRefStore(session)
+      );
     }
 
     return { session, browser, page, viaDaemon: false };
@@ -723,3 +725,25 @@ export async function attachSession(
 
 /** Canonical connection entry point for stored CLI sessions. */
 export const openSession = attachSession;
+
+/** Only standalone reads may discard a conflicted capture and attach again. */
+export async function withSnapshotRead<T>(
+  session: SessionData,
+  trace: boolean | undefined,
+  read: (page: AttachResult['page']) => Promise<T>
+): Promise<T> {
+  let expected = session;
+  for (let attempt = 0; ; attempt++) {
+    let attached: AttachResult | undefined;
+    try {
+      attached = await attachSession(expected, { trace });
+      return await read(attached.page);
+    } catch (error) {
+      if (!(error instanceof SnapshotRefConflict) || attempt >= 1) throw error;
+    } finally {
+      await attached?.browser.disconnect();
+    }
+    expected = await loadSession(session.id);
+    if (expected.incarnation !== session.incarnation) throw new SnapshotRefConflict();
+  }
+}

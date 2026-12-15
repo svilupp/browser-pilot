@@ -54,6 +54,14 @@ test('same backend node with changed meaning fails before input and clears old r
   expect(page.exportRefMap()).toEqual({});
 });
 
+test('a legacy ref map cannot supply strict target proof', async () => {
+  const { page, sent } = fixture();
+  page.importRefMap({ e42: 42 }, { e42: { role: 'button', name: 'Pay' } });
+  const failure = await page.resolveRefSelector('ref:e42', true).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ capability: 'STALE_REF' });
+  expect(sent).toEqual([]);
+});
+
 test('SPA route event invalidates refs and document capability evidence, with listeners removed on dispose', async () => {
   const { page, events } = fixture();
   await page.init();

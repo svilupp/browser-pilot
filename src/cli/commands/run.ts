@@ -1,3 +1,4 @@
+import { prepareSavedWorkflow } from '../../actions/strict-target.ts';
 /**
  * Run command - Execute a workflow file (JSON array of steps)
  */
@@ -147,7 +148,7 @@ export async function runCommand(
     throw new Error(validation.formatted());
   }
 
-  const typedSteps = steps as Step[];
+  const typedSteps = prepareSavedWorkflow(steps as Step[]);
 
   // 4. Attach to session
   const session = await resolveSession(globalOptions.session);

@@ -97,6 +97,21 @@ describe('conditionAll', () => {
 });
 
 describe('conditionNot', () => {
+  it('does not invert a renderer failure into proof', async () => {
+    const page = {
+      waitFor: async () => {
+        throw new Error('execution context destroyed');
+      },
+    } as unknown as Page;
+    const hidden = { kind: 'elementHidden', selector: '#order-42' } as const;
+    const any = await conditionAny([hidden], page);
+    const not = await conditionNot(hidden, page);
+    for (const result of [any, not]) {
+      expect(result.matched).toBe(false);
+      expect(result.matchedConditions[0]?.incomplete).toBe(true);
+    }
+  });
+
   it('inverts true to false', async () => {
     const page = createMockPage({ url: 'http://example.com/test' });
     const condition: Condition = { kind: 'urlMatches', pattern: '*example*' };

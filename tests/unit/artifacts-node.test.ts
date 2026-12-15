@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { checkDestination } from '../../src/artifacts/destination.ts';
 import { NodeArtifactSink } from '../../src/artifacts/node.ts';
 import type { OperationContext } from '../../src/artifacts/types.ts';
+import { waitUntil } from '../utils/retry.ts';
 
 /** Minimal fake clock: `now()` is a mutable counter, `sleep` resolves after
  * a queued microtask unless aborted, without relying on real timers. */
@@ -269,9 +270,18 @@ describe('NodeArtifactSink', () => {
     // Late completion must not flip the already-returned result or delete
     // anything; it just finishes the write on disk afterwards.
     releaseWrite?.();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitUntil(
+      async () => {
+        const files = await readdir(root);
+        return (
+          files.includes('pending.txt') && !files.some((name) => name.startsWith('.artifact-tmp-'))
+        );
+      },
+      { timeout: 2000, interval: 10, message: 'Expected the late artifact to finish publishing' }
+    );
     const onDisk = await readFile(join(root, 'pending.txt'));
-    expect(onDisk.byteLength).toBe(bytes.byteLength);
+    expect(new Uint8Array(onDisk)).toEqual(bytes);
+    expect(result.status).toBe('write_pending_after_deadline');
     expect((await readdir(root)).filter((name) => name.startsWith('.artifact-tmp-'))).toHaveLength(
       0
     );

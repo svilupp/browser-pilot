@@ -7,10 +7,13 @@ import {
   parseJson,
   parseJsonRecord,
 } from '../utils/json.ts';
+import { targetingProblem } from './strict-target.ts';
+
 /**
  * Batch action executor
  */
 
+import { actionObservers } from '../browser/action-dispatch.ts';
 import {
   getHighlightLabel,
   injectActionHighlight,
@@ -20,11 +23,18 @@ import {
 import { ActionabilityError } from '../browser/actionability.ts';
 import { generateHints } from '../browser/hint-generator.ts';
 import type { Page } from '../browser/page.ts';
-import { captureStructureSignature } from '../browser/signature.ts';
+import { SnapshotRefConflict } from '../browser/refs.ts';
 import { classifyStaleError } from '../browser/stale-errors.ts';
+import { TargetIdentityError } from '../browser/targeting.ts';
 import type { ActionReceipt } from '../browser/types.ts';
 import { ElementNotFoundError, NavigationError, TimeoutError } from '../browser/types.ts';
 import { CDPError } from '../cdp/protocol.ts';
+import {
+  DEFAULT_POLL_INTERVAL_MS,
+  readWithinDeadline,
+  remainingTime,
+  sleepWithinDeadline,
+} from '../core/budget.ts';
 import { CapabilityError } from '../core/ports.ts';
 import {
   canonicalizeRecordingArtifact,
@@ -39,26 +49,27 @@ import { type CanonicalTraceEvent, createTraceId, normalizeTraceEvent } from '..
 import { TRACE_BINDING_NAME, TRACE_SCRIPT } from '../trace/script.ts';
 import { formatConsoleArg, globToRegex, readString, readStringOr } from '../utils/strings.ts';
 import {
-  type AssertionBeforeState,
-  captureBeforeState,
-  captureStateSignature,
-  evaluateOutcome,
+  hasPositiveExpectation,
   matchText,
   matchUrl,
-  NetworkResponseTracker,
-  type RetryDecision,
+  POSITIVE_EXPECTATION_REQUIRED,
   readScopedElementState,
   readScopedText,
   shouldRetry,
 } from './conditions.ts';
+import {
+  observationConfigError,
+  observationNotStarted,
+  prepareObservation,
+} from './observation.ts';
 import type {
   ActionEffect,
   ActionType,
   BatchOptions,
   BatchResult,
-  Condition,
   FailureReason,
   RecordOptions,
+  RetryDecisionReason,
   Step,
   StepResult,
 } from './types.ts';
@@ -165,8 +176,12 @@ function classifyFailure(error: unknown): {
   reason: FailureReason;
   coveringElement?: { tag: string; id?: string; className?: string };
 } {
+  if (error instanceof TargetIdentityError) return { reason: error.reason };
   if (error instanceof ElementNotFoundError) {
     return { reason: 'missing' };
+  }
+  if (error instanceof CapabilityError && error.capability === 'STALE_REF') {
+    return { reason: 'replaced' };
   }
   if (error instanceof ActionabilityError) {
     switch (error.failureType) {
@@ -209,6 +224,8 @@ function classifyFailure(error: unknown): {
 
 function getSuggestion(reason: FailureReason): string {
   switch (reason) {
+    case 'ambiguous_target':
+      return 'Use a locator and scope that identify the intended control uniquely.';
     case 'missing':
       return "Element not found. Run 'snapshot' to see available elements, or try alternative selectors.";
     case 'hidden':
@@ -250,51 +267,6 @@ function getDispatchSuggestion(receipt: ActionReceipt | undefined): string | und
 // Exported for testing
 export { classifyFailure, getSuggestion };
 
-/** Check if a step has any outcome conditions */
-function hasOutcomeConditions(step: Step): boolean {
-  return (
-    (step.expectAny !== undefined && step.expectAny.length > 0) ||
-    (step.expectAll !== undefined && step.expectAll.length > 0) ||
-    (step.failIf !== undefined && step.failIf.length > 0)
-  );
-}
-
-/** Check if any conditions need network tracking */
-function needsNetworkTracking(step: Step): boolean {
-  const allConditions: Condition[] = [
-    ...(step.expectAny ?? []),
-    ...(step.expectAll ?? []),
-    ...(step.failIf ?? []),
-  ];
-  return allConditions.some((c) => c.kind === 'networkResponse');
-}
-
-/**
- * Which before-state signatures a step's `stateSignatureChanges` conditions
- * require. A condition compares its "after" capture against a like-for-like
- * "before" capture, so a `mode:'structure'` condition needs a structural
- * before-signature while the default (`mode:'text'`) needs the text one. A
- * step may contain both, so we capture each mode only when actually needed.
- */
-function stateSignatureModes(step: Step): { text: boolean; structure: boolean } {
-  const allConditions: Condition[] = [
-    ...(step.expectAny ?? []),
-    ...(step.expectAll ?? []),
-    ...(step.failIf ?? []),
-  ];
-  let text = false;
-  let structure = false;
-  for (const c of allConditions) {
-    if (c.kind !== 'stateSignatureChanges') continue;
-    if (c.mode === 'structure') {
-      structure = true;
-    } else {
-      text = true;
-    }
-  }
-  return { text, structure };
-}
-
 function defaultActionEffect(action: ActionType): ActionEffect {
   switch (action) {
     case 'assertVisible':
@@ -334,28 +306,6 @@ function receiptFor(page: Page): ActionReceipt | undefined {
   return page.getLastActionReceipt?.();
 }
 
-type OutcomeEvaluationOptions = Parameters<typeof evaluateOutcome>[1];
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Re-check an outcome without re-running the action after dispatch. */
-async function evaluateOutcomeWithObservation(
-  page: Page,
-  options: OutcomeEvaluationOptions,
-  maxObservations: number,
-  retryDelay: number
-): Promise<Awaited<ReturnType<typeof evaluateOutcome>>> {
-  let outcome = await evaluateOutcome(page, options);
-  for (let observation = 1; observation < maxObservations; observation++) {
-    if (outcome.outcomeStatus === 'success') break;
-    await sleep(retryDelay);
-    outcome = await evaluateOutcome(page, options);
-  }
-  return outcome;
-}
-
 export class BatchExecutor {
   private page: Page;
 
@@ -383,474 +333,295 @@ export class BatchExecutor {
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
       const stepStart = clockNow();
+      const actionTimeout = step.timeout ?? timeout;
+      const hostDeadline = options.deadline ?? Infinity;
+      const immediateWait =
+        actionTimeout === 0 && (step.action === 'wait' || step.action === 'waitForReady');
+      const deadline = Math.min(
+        hostDeadline,
+        stepStart + (immediateWait ? DEFAULT_POLL_INTERVAL_MS : actionTimeout)
+      );
+      const signal = options.signal;
       const maxAttempts = (step.retry ?? 0) + 1;
-      const retryDelay = step.retryDelay ?? 500;
       const effect = step.effect ?? defaultActionEffect(step.action);
-
-      let lastError: Error | undefined;
-      let succeeded = false;
-      let attemptsMade = 0;
-      let lastReceipt: ActionReceipt | undefined;
-      let lastOutcome: Awaited<ReturnType<typeof evaluateOutcome>> | undefined;
-      let lastActionId: string | undefined;
-      let lastRetryDecision: RetryDecision = {
-        retry: false,
-        reason: 'max_attempts_reached',
+      const stepResult: StepResult = {
+        index: i,
+        action: step.action,
+        selector: step.selector,
+        effect,
+        anchor: step.anchor,
+        executionId,
+        targetId: this.page.targetId,
+        targetProvenance: this.page.getTargetProvenance
+          ? { ...this.page.getTargetProvenance() }
+          : undefined,
+        success: false,
+        durationMs: 0,
+        attempts: 0,
       };
 
-      // Pre-step: set up outcome tracking if conditions are present
-      const hasOutcome = hasOutcomeConditions(step);
-      let networkTracker: NetworkResponseTracker | undefined;
-      let beforeSignature: string | undefined;
-      let beforeStructureSignature: string | undefined;
-      let beforeState: AssertionBeforeState | undefined;
-      const signatureModes = stateSignatureModes(step);
-
-      if (hasOutcome) {
-        if (needsNetworkTracking(step)) {
-          networkTracker = new NetworkResponseTracker();
-          networkTracker.start(this.page.cdpClient);
-        }
-        if (signatureModes.text) {
-          beforeSignature = await captureStateSignature(this.page);
-        }
-        if (signatureModes.structure) {
-          beforeStructureSignature = await captureStructureSignature(this.page);
-        }
-        const assertionConditions = [
-          ...(step.expectAny ?? []),
-          ...(step.expectAll ?? []),
-          ...(step.failIf ?? []),
-        ];
-        if (
-          assertionConditions.some((condition) =>
-            ['fieldChanged', 'textChanges', 'urlChanged', 'newTarget'].includes(condition.kind)
-          )
-        ) {
-          beforeState = await captureBeforeState(this.page, assertionConditions);
-        }
-      }
-
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        if (attempt > 0) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelay));
-          // Reset network tracker for retry
-          if (networkTracker) networkTracker.reset();
-        }
-
-        const actionId = createActionId(executionId, i, attempt);
-        lastActionId = actionId;
-        if (recording) {
-          recording.traceEvents.push(
-            normalizeTraceEvent({
-              traceId: createTraceId('action'),
-              elapsedMs: clockNow() - startTime,
-              channel: 'action',
-              event: 'action.started',
-              summary: `${step.action}${step.selector ? ` ${Array.isArray(step.selector) ? step.selector[0] : step.selector}` : ''}`,
-              data: {
-                action: step.action,
-                selector: step.selector ?? null,
-                url: step.url ?? null,
-                attempt: attempt + 1,
-                executionId,
-                targetId: this.page.targetId,
-              },
-              actionId,
-              executionId,
-              attempt: attempt + 1,
-              targetId: this.page.targetId,
-              stepIndex: i,
-              selector: step.selector,
-              url: step.url,
-            })
-          );
-        }
-
-        try {
-          attemptsMade = attempt + 1;
-          this.page.resetLastActionPosition();
-          this.page.resetLastActionReceipt?.();
-          const result = await this.executeStep(step, timeout);
-          const rawReceipt = result.receipt ?? receiptFor(this.page);
-          lastReceipt = rawReceipt
-            ? {
-                ...rawReceipt,
-                executionId,
-                actionId,
-                attempt: attempt + 1,
-                targetId: this.page.targetId,
-              }
-            : undefined;
-
-          const stepResult: StepResult = {
-            index: i,
-            action: step.action,
-            selector: step.selector,
-            selectorUsed: result.selectorUsed,
-            effect,
-            anchor: step.anchor,
-            actionId,
+      const trace = (
+        event: string,
+        summary: string,
+        data: Record<string, unknown>,
+        severity?: 'error'
+      ) => {
+        if (!recording) return;
+        recording.traceEvents.push(
+          normalizeTraceEvent({
+            traceId: createTraceId('action'),
+            elapsedMs: clockNow() - startTime,
+            channel: 'action',
+            event,
+            summary,
+            severity,
+            data: { action: step.action, ...data },
+            actionId: stepResult.actionId,
             executionId,
-            attempt: attempt + 1,
+            attempt: stepResult.attempt,
             targetId: this.page.targetId,
-            targetProvenance: this.page.getTargetProvenance
-              ? { ...this.page.getTargetProvenance() }
-              : undefined,
-            success: true,
-            durationMs: clockNow() - stepStart,
-            result: result.value,
-            text: result.text,
-            timestamp: clockNow(),
-            coordinates: this.page.getLastActionCoordinates() ?? undefined,
-            boundingBox: this.page.getLastActionBoundingBox() ?? undefined,
-            receipt: lastReceipt,
-            dispatchState: lastReceipt?.dispatchState,
-            retrySafe: lastReceipt?.retrySafe,
-            attempts: attemptsMade,
-            retryDecisionReason: 'not_needed_success',
+            stepIndex: i,
+            selector: step.selector,
+            selectorUsed: stepResult.selectorUsed,
+            url: step.url,
+          })
+        );
+      };
+
+      const refuse = (error: string, reason: RetryDecisionReason) => {
+        stepResult.error = error;
+        if (!stepResult.receipt) {
+          stepResult.dispatchState = 'not_dispatched';
+          stepResult.retrySafe = false;
+          stepResult.receipt = {
+            dispatchState: 'not_dispatched',
+            retrySafe: false,
+            inputEventsSent: [],
           };
-
-          // Post-step: evaluate outcome conditions
-          if (hasOutcome) {
-            const outcomeOptions = {
-              expectAny: step.expectAny,
-              expectAll: step.expectAll,
-              failIf: step.failIf,
-              dangerous: step.dangerous,
-              networkTracker,
-              beforeSignature,
-              beforeStructureSignature,
-              beforeState,
-            } satisfies OutcomeEvaluationOptions;
-            const observesAfterDispatch =
-              lastReceipt?.dispatchState !== undefined &&
-              lastReceipt.dispatchState !== 'not_dispatched';
-            const outcome = observesAfterDispatch
-              ? await evaluateOutcomeWithObservation(
-                  this.page,
-                  outcomeOptions,
-                  maxAttempts - attempt,
-                  retryDelay
-                )
-              : await evaluateOutcome(this.page, outcomeOptions);
-            lastOutcome = outcome;
-            stepResult.outcomeStatus = outcome.outcomeStatus;
-            stepResult.matchedConditions = outcome.matchedConditions;
-            stepResult.retrySafe = lastReceipt?.retrySafe ?? outcome.retrySafe;
-            lastRetryDecision =
-              outcome.outcomeStatus === 'success'
-                ? { retry: false, reason: 'not_needed_success' }
-                : shouldRetry({
-                    effect,
-                    dangerous: step.dangerous === true,
-                    dispatchState: lastReceipt?.dispatchState,
-                    retrySafe: lastReceipt?.retrySafe ?? outcome.retrySafe,
-                    attempt,
-                    maxAttempts,
-                  });
-            stepResult.retryDecisionReason = lastRetryDecision.reason;
-
-            // If outcome is 'failed' or 'ambiguous'/'unsafe_to_retry', mark step as failed
-            if (outcome.outcomeStatus !== 'success') {
-              stepResult.success = false;
-              stepResult.error = `Outcome: ${outcome.outcomeStatus}`;
-              const failedDetails = outcome.matchedConditions
-                .filter((mc) => (outcome.outcomeStatus === 'failed' ? mc.matched : !mc.matched))
-                .map((mc) => mc.detail)
-                .filter(Boolean);
-              if (failedDetails.length > 0) {
-                stepResult.suggestion = failedDetails.join('; ');
-              }
-              stepResult.suggestion = getDispatchSuggestion(lastReceipt) ?? stepResult.suggestion;
-            }
-          }
-
-          if (recording && !recording.skipActions.has(step.action)) {
-            await this.captureRecordingFrame(step, stepResult, recording);
-          }
-          if (recording) {
-            recording.traceEvents.push(
-              normalizeTraceEvent({
-                traceId: createTraceId('action'),
-                elapsedMs: clockNow() - startTime,
-                channel: 'action',
-                event: stepResult.success ? 'action.succeeded' : 'action.outcome_failed',
-                summary: stepResult.success
-                  ? `${step.action} succeeded`
-                  : `${step.action} outcome: ${stepResult.outcomeStatus}`,
-                data: {
-                  action: step.action,
-                  selector: step.selector ?? null,
-                  selectorUsed: result.selectorUsed ?? null,
-                  durationMs: clockNow() - stepStart,
-                  outcomeStatus: stepResult.outcomeStatus ?? null,
-                  attempts: attemptsMade,
-                  retryDecisionReason: stepResult.retryDecisionReason ?? null,
-                  receipt: lastReceipt ?? null,
-                },
-                actionId,
-                executionId,
-                attempt: attempt + 1,
-                targetId: this.page.targetId,
-                stepIndex: i,
-                selector: step.selector,
-                selectorUsed: result.selectorUsed,
-                url: step.url,
-              })
+        }
+        stepResult.retryDecisionReason = reason;
+        stepResult.observation ??= observationNotStarted(
+          step,
+          reason === 'cancelled' || reason === 'deadline_exceeded'
+        );
+      };
+      const invalidObservation = observationConfigError(step);
+      const missingProof = step.dangerous === true && !hasPositiveExpectation(step);
+      if (missingProof) {
+        refuse(POSITIVE_EXPECTATION_REQUIRED, 'retry_unsafe');
+        stepResult.outcomeStatus = 'failed';
+        stepResult.suggestion =
+          'Provide a record-specific success condition before running the step.';
+      } else if (invalidObservation) {
+        refuse(invalidObservation, 'retry_unsafe');
+      } else {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (signal?.aborted || remainingTime(deadline) === 0) {
+            refuse(
+              signal?.aborted
+                ? 'Action cancelled before dispatch'
+                : 'Action deadline exceeded before dispatch',
+              signal?.aborted ? 'cancelled' : 'deadline_exceeded'
             );
-          }
-
-          // If step mechanically succeeded but outcome conditions failed
-          if (hasOutcome && !stepResult.success) {
-            if (lastRetryDecision.retry) {
-              lastError = new Error(stepResult.error ?? 'Outcome failed');
-              if (recording) {
-                recording.traceEvents.push(
-                  normalizeTraceEvent({
-                    traceId: createTraceId('action'),
-                    elapsedMs: clockNow() - startTime,
-                    channel: 'action',
-                    event: 'action.retrying',
-                    summary: `${step.action} retrying: ${lastRetryDecision.reason}`,
-                    data: {
-                      action: step.action,
-                      attempt: attemptsMade,
-                      maxAttempts,
-                      retryDecisionReason: lastRetryDecision.reason,
-                      receipt: lastReceipt ?? null,
-                    },
-                    actionId,
-                    executionId,
-                    attempt: attempt + 1,
-                    targetId: this.page.targetId,
-                    stepIndex: i,
-                    selector: step.selector,
-                    url: step.url,
-                  })
-                );
-              }
-              continue;
-            }
-            results.push(stepResult);
+            if (!signal?.aborted) stepResult.failureReason = 'timeout';
             break;
           }
-
-          results.push(stepResult);
-          succeeded = true;
-          break;
-        } catch (error) {
-          attemptsMade = attempt + 1;
-          lastError = error instanceof Error ? error : new Error(String(error));
-          const rawReceipt = receiptFor(this.page);
-          lastReceipt = rawReceipt
-            ? {
-                ...rawReceipt,
-                executionId,
-                actionId,
-                attempt: attempt + 1,
-                targetId: this.page.targetId,
-              }
-            : undefined;
-
-          // A transport/context error after dispatch is an observation failure,
-          // not permission to redispatch. Give a configured postcondition one
-          // chance to rescue the result on the new page.
-          if (hasOutcome && lastReceipt && lastReceipt.dispatchState !== 'not_dispatched') {
-            try {
-              const receipt = lastReceipt;
-              const outcomeOptions = {
-                expectAny: step.expectAny,
-                expectAll: step.expectAll,
-                failIf: step.failIf,
-                dangerous: step.dangerous,
-                networkTracker,
-                beforeSignature,
-                beforeStructureSignature,
-                beforeState,
-              } satisfies OutcomeEvaluationOptions;
-              const outcome = await evaluateOutcomeWithObservation(
-                this.page,
-                outcomeOptions,
-                maxAttempts - attempt,
-                retryDelay
+          const prepared = await prepareObservation(this.page, step, deadline, signal);
+          const attemptNumber = attempt + 1;
+          const actionId = createActionId(executionId, i, attempt);
+          let actionError: Error | undefined;
+          let value: Awaited<ReturnType<BatchExecutor['executeStep']>> | undefined;
+          let observed: Awaited<ReturnType<NonNullable<typeof prepared>['observe']>> | undefined;
+          try {
+            const left = remainingTime(deadline);
+            if (left === 0 || signal?.aborted) {
+              refuse(
+                signal?.aborted
+                  ? 'Action cancelled before dispatch'
+                  : 'Action deadline exceeded before dispatch',
+                signal?.aborted ? 'cancelled' : 'deadline_exceeded'
               );
-              lastOutcome = outcome;
-              lastRetryDecision = shouldRetry({
-                effect,
-                dangerous: step.dangerous === true,
-                dispatchState: receipt.dispatchState,
-                retrySafe: receipt.retrySafe,
-                attempt,
-                maxAttempts,
-              });
-
-              if (outcome.outcomeStatus === 'success') {
-                results.push({
-                  index: i,
-                  action: step.action,
-                  selector: step.selector,
-                  effect,
-                  anchor: step.anchor,
-                  success: true,
-                  durationMs: clockNow() - stepStart,
-                  receipt,
-                  dispatchState: receipt.dispatchState,
-                  attempts: attemptsMade,
-                  retrySafe: receipt.retrySafe,
-                  outcomeStatus: outcome.outcomeStatus,
-                  matchedConditions: outcome.matchedConditions,
-                  retryDecisionReason: 'not_needed_success',
-                  timestamp: clockNow(),
-                });
-                succeeded = true;
-                break;
-              }
-            } catch {
-              // Keep the original transport error when observation is also
-              // unavailable. The receipt still prevents a retry.
+              if (!signal?.aborted) stepResult.failureReason = 'timeout';
+              observed = await prepared?.observe(hostDeadline, false);
+              stepResult.observation = observed?.observation;
+              break;
             }
+            stepResult.actionId = actionId;
+            stepResult.attempt = attemptNumber;
+            stepResult.attempts = attemptNumber;
+            const selector = Array.isArray(step.selector) ? step.selector[0] : step.selector;
+            trace('action.started', selector ? `${step.action} ${selector}` : step.action, {
+              selector: step.selector ?? null,
+              url: step.url ?? null,
+              attempt: attemptNumber,
+              executionId,
+              targetId: this.page.targetId,
+            });
+            this.page.resetLastActionPosition();
+            this.page.resetLastActionReceipt?.();
+
+            try {
+              value = await this.executeStep(
+                step,
+                Math.min(actionTimeout, left),
+                deadline,
+                signal,
+                prepared?.arm
+              );
+            } catch (error) {
+              actionError = error instanceof Error ? error : new Error(String(error));
+            }
+            // Copy the dispatch receipt before any diagnostic read can fail.
+            const rawReceipt = value?.receipt ?? receiptFor(this.page);
+            stepResult.receipt = rawReceipt
+              ? {
+                  ...rawReceipt,
+                  executionId,
+                  actionId,
+                  attempt: attemptNumber,
+                  targetId: this.page.targetId,
+                }
+              : undefined;
+            stepResult.dispatchState = rawReceipt?.dispatchState;
+            stepResult.retrySafe = rawReceipt?.retrySafe;
+            const dispatched = rawReceipt && rawReceipt.dispatchState !== 'not_dispatched';
+            observed = await prepared?.observe(
+              hostDeadline,
+              Boolean(dispatched || (value && !value.skipped))
+            );
+          } finally {
+            prepared?.close();
           }
 
-          lastRetryDecision = shouldRetry({
+          const outcome = observed?.outcome;
+          stepResult.observation = observed?.observation;
+          stepResult.outcomeStatus = outcome?.outcomeStatus;
+          stepResult.matchedConditions = outcome?.matchedConditions;
+          stepResult.success = outcome ? outcome.outcomeStatus === 'success' : !actionError;
+          if (stepResult.receipt === undefined) stepResult.retrySafe = outcome?.retrySafe;
+          stepResult.selectorUsed = value?.selectorUsed;
+          stepResult.result = value?.value;
+          stepResult.text = value?.text;
+          stepResult.coordinates = this.page.getLastActionCoordinates() ?? undefined;
+          stepResult.boundingBox = this.page.getLastActionBoundingBox() ?? undefined;
+          stepResult.error = undefined;
+          stepResult.suggestion = undefined;
+          stepResult.failureReason = undefined;
+          stepResult.coveringElement = undefined;
+          stepResult.hints = undefined;
+
+          if (stepResult.success) {
+            stepResult.retryDecisionReason = 'not_needed_success';
+            break;
+          }
+          if (actionError) {
+            const { reason, coveringElement } = classifyFailure(actionError);
+            stepResult.failureReason = reason;
+            stepResult.coveringElement = coveringElement;
+            stepResult.hints =
+              actionError instanceof ElementNotFoundError ||
+              actionError instanceof TargetIdentityError
+                ? actionError.hints
+                : undefined;
+            stepResult.suggestion = getSuggestion(reason);
+          }
+          stepResult.error = outcome
+            ? `Outcome: ${outcome.outcomeStatus}`
+            : (actionError?.message ?? 'Action failed');
+          stepResult.suggestion =
+            getDispatchSuggestion(stepResult.receipt) ?? stepResult.suggestion;
+
+          const retryOptions = {
             effect,
             dangerous: step.dangerous === true,
-            dispatchState: lastReceipt?.dispatchState,
-            retrySafe: lastReceipt?.retrySafe,
+            dispatchState: stepResult.dispatchState,
+            retrySafe: stepResult.retrySafe,
             attempt,
-            maxAttempts,
-          });
-
-          if (lastRetryDecision.retry) {
-            if (recording) {
-              recording.traceEvents.push(
-                normalizeTraceEvent({
-                  traceId: createTraceId('action'),
-                  elapsedMs: clockNow() - startTime,
-                  channel: 'action',
-                  event: 'action.retrying',
-                  summary: `${step.action} retrying: ${lastRetryDecision.reason}`,
-                  data: {
-                    action: step.action,
-                    attempt: attemptsMade,
-                    maxAttempts,
-                    retryDecisionReason: lastRetryDecision.reason,
-                    receipt: lastReceipt ?? null,
-                  },
-                  actionId,
-                  executionId,
-                  attempt: attempt + 1,
-                  targetId: this.page.targetId,
-                  stepIndex: i,
-                  selector: step.selector,
-                  url: step.url,
-                })
-              );
-            }
-            continue;
+            maxAttempts: actionError instanceof SnapshotRefConflict ? attemptNumber : maxAttempts,
+            outcomeStatus: stepResult.outcomeStatus,
+            cancelled: signal?.aborted,
+            deadlineExceeded: remainingTime(deadline) === 0,
+          };
+          const decision = shouldRetry(retryOptions);
+          stepResult.retryDecisionReason = decision.reason;
+          if (!decision.retry) break;
+          if (!(await sleepWithinDeadline(step.retryDelay ?? 500, deadline, signal))) {
+            stepResult.retryDecisionReason = shouldRetry({
+              ...retryOptions,
+              cancelled: signal?.aborted,
+              deadlineExceeded: remainingTime(deadline) === 0,
+            }).reason;
+            break;
           }
-          break;
+          trace('action.retrying', `${step.action} retrying: ${decision.reason}`, {
+            attempt: attemptNumber,
+            maxAttempts,
+            retryDecisionReason: decision.reason,
+            receipt: stepResult.receipt ?? null,
+          });
         }
       }
 
-      // Clean up network tracker if still active
-      if (networkTracker) networkTracker.stop(this.page.cdpClient);
-
-      if (!succeeded) {
-        // Check if result was already pushed by outcome evaluation
-        const resultAlreadyPushed = results.length > 0 && results[results.length - 1]!.index === i;
-
-        if (!resultAlreadyPushed) {
-          const errorMessage = lastError?.message ?? 'Unknown error';
-          let hints = lastError instanceof ElementNotFoundError ? lastError.hints : undefined;
-          const { reason, coveringElement } = classifyFailure(lastError);
-
-          // Auto-generate hints on element-related failures
-          if (
-            step.selector &&
-            !step.optional &&
-            ['missing', 'hidden', 'covered', 'disabled', 'detached', 'replaced'].includes(reason)
-          ) {
-            try {
-              const selectors = Array.isArray(step.selector) ? step.selector : [step.selector];
-              const autoHints = await generateHints(this.page, selectors, step.action, 3);
-              if (autoHints.length > 0) {
-                hints = autoHints;
-              }
-            } catch {
-              // Hint generation is best-effort
-            }
-          }
-
-          const failedResult: StepResult = {
-            index: i,
-            action: step.action,
-            selector: step.selector,
-            effect,
-            anchor: step.anchor,
-            actionId: lastActionId,
-            executionId,
-            attempt: attemptsMade,
-            targetId: this.page.targetId,
-            targetProvenance: this.page.getTargetProvenance
-              ? { ...this.page.getTargetProvenance() }
-              : undefined,
-            success: false,
-            durationMs: clockNow() - stepStart,
-            error: errorMessage,
-            hints,
-            failureReason: reason,
-            coveringElement,
-            suggestion: getDispatchSuggestion(lastReceipt) ?? getSuggestion(reason),
-            timestamp: clockNow(),
-            receipt: lastReceipt,
-            dispatchState: lastReceipt?.dispatchState,
-            retrySafe: lastReceipt?.retrySafe,
-            attempts: attemptsMade,
-            retryDecisionReason: lastRetryDecision.reason,
-            outcomeStatus: lastOutcome?.outcomeStatus,
-            matchedConditions: lastOutcome?.matchedConditions,
-          };
-
-          if (recording && !recording.skipActions.has(step.action)) {
-            await this.captureRecordingFrame(step, failedResult, recording);
-          }
-          if (recording) {
-            recording.traceEvents.push(
-              normalizeTraceEvent({
-                traceId: createTraceId('action'),
-                elapsedMs: clockNow() - startTime,
-                channel: 'action',
-                event: 'action.failed',
-                severity: 'error',
-                summary: `${step.action} failed: ${errorMessage}`,
-                data: {
-                  action: step.action,
-                  selector: step.selector ?? null,
-                  error: errorMessage,
-                  reason,
-                  attempts: attemptsMade,
-                  retryDecisionReason: lastRetryDecision.reason,
-                  receipt: lastReceipt ?? null,
-                },
-                actionId: lastActionId,
-                executionId,
-                attempt: attemptsMade,
-                targetId: this.page.targetId,
-                stepIndex: i,
-                selector: step.selector,
-                url: step.url,
-              })
-            );
-          }
-
-          results.push(failedResult);
-        }
-
-        if (onFail === 'stop' && !step.optional) {
-          stoppedAtIndex = i;
-          break;
-        }
+      if (
+        !stepResult.success &&
+        step.selector &&
+        !step.optional &&
+        stepResult.failureReason &&
+        ['missing', 'hidden', 'covered', 'disabled', 'detached', 'replaced'].includes(
+          stepResult.failureReason
+        )
+      ) {
+        const selectors = Array.isArray(step.selector) ? step.selector : [step.selector];
+        const hints = await readWithinDeadline(
+          () => generateHints(this.page, selectors, step.action, 3),
+          deadline,
+          signal
+        ).catch(() => undefined);
+        if (hints?.length) stepResult.hints = hints;
+      }
+      stepResult.durationMs = clockNow() - stepStart;
+      stepResult.timestamp = clockNow();
+      if (recording && !recording.skipActions.has(step.action)) {
+        await this.captureRecordingFrame(step, stepResult, recording);
+      }
+      const event = stepResult.success
+        ? 'action.succeeded'
+        : stepResult.outcomeStatus && !stepResult.failureReason
+          ? 'action.outcome_failed'
+          : 'action.failed';
+      trace(
+        event,
+        stepResult.success
+          ? `${step.action} succeeded`
+          : `${step.action} failed: ${stepResult.error}`,
+        {
+          selector: step.selector ?? null,
+          selectorUsed: stepResult.selectorUsed ?? null,
+          durationMs: stepResult.durationMs,
+          error: stepResult.error ?? null,
+          reason: stepResult.failureReason ?? null,
+          outcomeStatus: stepResult.outcomeStatus ?? null,
+          observation: stepResult.observation ?? null,
+          attempts: stepResult.attempts,
+          retryDecisionReason: stepResult.retryDecisionReason ?? null,
+          receipt: stepResult.receipt ?? null,
+        },
+        event === 'action.failed' ? 'error' : undefined
+      );
+      results.push(stepResult);
+      if (
+        signal?.aborted ||
+        missingProof ||
+        invalidObservation ||
+        (!stepResult.success &&
+          (stepResult.failureReason === 'ambiguous_target' ||
+            stepResult.failureReason === 'replaced' ||
+            stepResult.outcomeStatus === 'unsafe_to_retry' ||
+            ((onFail === 'stop' || step.strictTarget !== undefined || step.dangerous) &&
+              !step.optional)))
+      ) {
+        stoppedAtIndex = i;
+        break;
       }
     }
 
@@ -1075,15 +846,46 @@ export class BatchExecutor {
    */
   private async executeStep(
     step: Step,
-    defaultTimeout: number
+    timeout: number,
+    deadline: number,
+    signal?: AbortSignal,
+    armObservation?: () => void
   ): Promise<{
     selectorUsed?: string;
     value?: unknown;
     text?: string;
     receipt?: ActionReceipt;
+    skipped?: boolean;
   }> {
-    const timeout = step.timeout ?? defaultTimeout;
     const optional = step.optional ?? false;
+    const problem = targetingProblem(step.action, step.strictTarget, step.dangerous === true);
+    if (problem) throw new CapabilityError('strict_target', problem);
+    const strictTarget = step.strictTarget ?? (step.dangerous === true ? true : undefined);
+    const actionOptions = {
+      timeout,
+      optional,
+      ...(strictTarget ? { strictTarget } : {}),
+      ...(signal ? { signal } : {}),
+    };
+    const observed = <T extends object>(options: T): T => {
+      if (armObservation) actionObservers.set(options, armObservation);
+      return options;
+    };
+    if (
+      ![
+        'click',
+        'fill',
+        'type',
+        'select',
+        'check',
+        'uncheck',
+        'submit',
+        'press',
+        'shortcut',
+      ].includes(step.action)
+    ) {
+      armObservation?.();
+    }
 
     switch (step.action) {
       case 'goto': {
@@ -1095,124 +897,141 @@ export class BatchExecutor {
       case 'click': {
         if (!step.selector) throw new Error('click requires selector');
 
-        // If waitForNavigation is set, set up listener BEFORE clicking
-        if (step.waitForNavigation === true) {
-          const navPromise = this.page.waitForNavigation({
-            timeout,
-            optional,
-            waitUntil: step.waitUntil,
-          });
-          await this.page.click(step.selector, { timeout, optional });
-          const observed = await navPromise;
-          if (observed) this.page.markLastActionNavigationObserved?.();
-        } else {
-          await this.page.click(step.selector, { timeout, optional });
-        }
+        const clicked = await this.page.click(
+          step.selector,
+          observed(
+            step.waitForNavigation === true
+              ? { ...actionOptions, waitUntil: step.waitUntil ?? 'load' }
+              : actionOptions
+          )
+        );
 
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: clicked === false,
         };
       }
 
       case 'fill': {
         if (!step.selector) throw new Error('fill requires selector');
         if (typeof step.value !== 'string') throw new Error('fill requires string value');
-        await this.page.fill(step.selector, step.value, {
-          timeout,
-          optional,
-          blur: step.blur,
-          verify: step.verify,
-        });
+        const filled = await this.page.fill(
+          step.selector,
+          step.value,
+          observed({
+            ...actionOptions,
+            blur: step.blur,
+            verify: step.verify,
+          })
+        );
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: filled === false,
         };
       }
 
       case 'type': {
         if (!step.selector) throw new Error('type requires selector');
         if (typeof step.value !== 'string') throw new Error('type requires string value');
-        await this.page.type(step.selector, step.value, {
-          timeout,
-          optional,
-          delay: step.delay ?? 50,
-        });
+        const typed = await this.page.type(
+          step.selector,
+          step.value,
+          observed({
+            ...actionOptions,
+            delay: step.delay ?? 50,
+          })
+        );
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: typed === false,
         };
       }
 
       case 'select': {
         // Custom select (with trigger and option)
         if (step.trigger && step.option && typeof step.value === 'string') {
-          await this.page.select(
+          const selected = await this.page.select(
             {
               trigger: step.trigger,
               option: step.option,
               value: step.value,
               match: step.match as 'text' | 'value' | 'contains' | undefined,
             },
-            { timeout, optional }
+            observed(actionOptions)
           );
           return {
             selectorUsed: this.getUsedSelector(step.trigger),
             receipt: receiptFor(this.page),
+            skipped: selected === false,
           };
         }
 
         // Native select
         if (!step.selector) throw new Error('select requires selector');
         if (!step.value) throw new Error('select requires value');
-        await this.page.select(step.selector, step.value, { timeout, optional });
+        const selected = await this.page.select(step.selector, step.value, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: selected === false,
         };
       }
 
       case 'check': {
         if (!step.selector) throw new Error('check requires selector');
-        await this.page.check(step.selector, { timeout, optional });
+        const checked = await this.page.check(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: checked === false,
         };
       }
 
       case 'uncheck': {
         if (!step.selector) throw new Error('uncheck requires selector');
-        await this.page.uncheck(step.selector, { timeout, optional });
+        const unchecked = await this.page.uncheck(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: unchecked === false,
         };
       }
 
       case 'submit': {
         if (!step.selector) throw new Error('submit requires selector');
-        await this.page.submit(step.selector, {
-          timeout,
-          optional,
-          method: step.method ?? 'enter+click',
-          waitForNavigation: step.waitForNavigation,
-          waitUntil: step.waitUntil,
-        });
+        const submitted = await this.page.submit(
+          step.selector,
+          observed({
+            ...actionOptions,
+            method: step.method ?? 'enter+click',
+            waitForNavigation: step.waitForNavigation,
+            waitUntil: step.waitUntil,
+          })
+        );
         return {
           selectorUsed: this.getUsedSelector(step.selector),
           receipt: receiptFor(this.page),
+          skipped: submitted === false,
         };
       }
 
       case 'press': {
         if (!step.key) throw new Error('press requires key');
         try {
-          await this.page.press(step.key, {
-            modifiers: step.modifiers,
-          });
+          await this.page.press(
+            step.key,
+            observed({
+              timeout,
+              ...(signal ? { signal } : {}),
+              modifiers: step.modifiers,
+            })
+          );
         } catch (e) {
-          if (optional) return {};
+          if (optional && receiptFor(this.page)?.dispatchState === 'not_dispatched')
+            return { skipped: true };
           throw e;
         }
         return { receipt: receiptFor(this.page) };
@@ -1221,9 +1040,10 @@ export class BatchExecutor {
       case 'shortcut': {
         if (!step.combo) throw new Error('shortcut requires combo');
         try {
-          await this.page.shortcut(step.combo);
+          await this.page.shortcut(step.combo, observed(actionOptions));
         } catch (e) {
-          if (optional) return {};
+          if (optional && receiptFor(this.page)?.dispatchState === 'not_dispatched')
+            return { skipped: true };
           throw e;
         }
         return { receipt: receiptFor(this.page) };
@@ -1231,14 +1051,20 @@ export class BatchExecutor {
 
       case 'focus': {
         if (!step.selector) throw new Error('focus requires selector');
-        await this.page.focus(step.selector, { timeout, optional });
-        return { selectorUsed: this.getUsedSelector(step.selector) };
+        await this.page.focus(step.selector, actionOptions);
+        return {
+          selectorUsed: this.getUsedSelector(step.selector),
+          receipt: receiptFor(this.page),
+        };
       }
 
       case 'hover': {
         if (!step.selector) throw new Error('hover requires selector');
-        await this.page.hover(step.selector, { timeout, optional });
-        return { selectorUsed: this.getUsedSelector(step.selector) };
+        await this.page.hover(step.selector, actionOptions);
+        return {
+          selectorUsed: this.getUsedSelector(step.selector),
+          receipt: receiptFor(this.page),
+        };
       }
 
       case 'scroll': {
@@ -1274,7 +1100,8 @@ export class BatchExecutor {
           step.domQuietForMs === undefined
         ) {
           const delay = step.timeout ?? 1000;
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          await sleepWithinDeadline(delay, deadline, signal);
+          signal?.throwIfAborted();
           return {};
         }
         if (step.waitFor === 'navigation') {
@@ -1282,8 +1109,8 @@ export class BatchExecutor {
           return {};
         }
         if (step.waitFor === 'networkIdle') {
-          await this.page.waitForNetworkIdle({ timeout, optional });
-          return {};
+          const idle = await this.page.waitForNetworkIdle(actionOptions);
+          return { skipped: idle === false, value: this.page.getNetworkIdleDiagnostics?.() };
         }
         if (step.waitFor === 'ready') {
           const selectorConditions = step.selector
@@ -1291,7 +1118,7 @@ export class BatchExecutor {
               ? step.selector
               : [step.selector]
             : [];
-          await this.page.waitForReady({
+          const ready = await this.page.waitForReady({
             any: step.any ?? selectorConditions,
             all: step.all,
             loadingHidden: step.loadingHidden,
@@ -1299,22 +1126,22 @@ export class BatchExecutor {
             stableForMs: step.stableForMs,
             domQuietForMs: step.domQuietForMs,
             pollInterval: step.pollInterval,
-            timeout,
-            optional,
+            ...actionOptions,
           });
-          return { value: this.page.getReadinessDiagnostics?.() };
+          return { skipped: ready === false, value: this.page.getReadinessDiagnostics?.() };
         }
         if (!step.selector)
           throw new Error(
             'wait requires selector (or waitFor: navigation/networkIdle/ready, or timeout for simple delay)'
           );
-        await this.page.waitFor(step.selector, {
-          timeout,
-          optional,
+        const found = await this.page.waitFor(step.selector, {
+          ...actionOptions,
+          pollInterval: step.pollInterval,
           state: step.waitFor ?? 'visible',
         });
         return {
           selectorUsed: Array.isArray(step.selector) ? step.selector[0]! : step.selector,
+          skipped: found === false,
         };
       }
 
@@ -1324,7 +1151,7 @@ export class BatchExecutor {
             ? step.selector
             : [step.selector]
           : [];
-        await this.page.waitForReady({
+        const ready = await this.page.waitForReady({
           any: step.any ?? selectorConditions,
           all: step.all,
           loadingHidden: step.loadingHidden,
@@ -1332,10 +1159,9 @@ export class BatchExecutor {
           stableForMs: step.stableForMs,
           domQuietForMs: step.domQuietForMs,
           pollInterval: step.pollInterval,
-          timeout,
-          optional,
+          ...actionOptions,
         });
-        return { value: this.page.getReadinessDiagnostics?.() };
+        return { skipped: ready === false, value: this.page.getReadinessDiagnostics?.() };
       }
 
       case 'snapshot': {
@@ -1400,7 +1226,7 @@ export class BatchExecutor {
 
       case 'switchFrame': {
         if (!step.selector) throw new Error('switchFrame requires selector');
-        await this.page.switchToFrame(step.selector, { timeout, optional });
+        await this.page.switchToFrame(step.selector, actionOptions);
         return { selectorUsed: this.getUsedSelector(step.selector) };
       }
 

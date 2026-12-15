@@ -203,6 +203,48 @@ describe('live session registry', () => {
   });
 });
 
+describe('lost sessions', () => {
+  test.each([
+    ['Target.detachedFromTarget', { sessionId: 'child' }, 'parent', 'detached'],
+    ['Inspector.detached', {}, 'child', 'detached'],
+    ['Inspector.targetCrashed', {}, 'child', 'crashed'],
+    ['Target.targetCrashed', { targetId: 'child-target' }, undefined, 'crashed'],
+  ] as const)('%s rejects only the affected commands and removes its handlers', async (method, params, sessionId, reason) => {
+    const { transport, client } = setup();
+    transport.autoRespond = false;
+    for (const id of ['child', 'parent']) {
+      transport.emitEvent('Target.attachedToTarget', {
+        sessionId: id,
+        targetInfo: { targetId: `${id}-target` },
+      });
+    }
+    let childEvents = 0;
+    let parentEvents = 0;
+    client.onSessionEvent('child', 'Page.lifecycleEvent', () => childEvents++);
+    client.onSessionEvent('parent', 'Page.lifecycleEvent', () => parentEvents++);
+
+    client.setSessionId('child');
+    const affected = client.send('DOM.getDocument');
+    void affected.catch(() => {});
+    const affectedId = transport.lastSent()['id'];
+    client.setSessionId('parent');
+    const unaffected = client.send('DOM.getDocument');
+    const unaffectedId = transport.lastSent()['id'];
+
+    transport.emitEvent(method, params, sessionId);
+    await expect(affected).rejects.toThrow(`session ${reason}`);
+    transport.emitRaw(JSON.stringify({ id: affectedId, result: {} }));
+    transport.emitRaw(JSON.stringify({ id: unaffectedId, result: { root: { nodeId: 1 } } }));
+    await expect(unaffected).resolves.toEqual({ root: { nodeId: 1 } });
+
+    transport.emitEvent('Page.lifecycleEvent', {}, 'child');
+    transport.emitEvent('Page.lifecycleEvent', {}, 'parent');
+    expect(childEvents).toBe(0);
+    expect(parentEvents).toBe(1);
+    expect([...client.sessions]).toEqual(['parent']);
+  });
+});
+
 describe('auto-attach and debugger-release helpers', () => {
   test('setAutoAttach targets a specific session with the correct params', async () => {
     const { transport, client } = setup();

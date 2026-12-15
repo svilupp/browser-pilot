@@ -3,6 +3,7 @@ import {
   jsonArray,
   jsonBoolean,
   jsonMap,
+  jsonNumber,
   jsonRecord,
   jsonString,
   optionalJson,
@@ -16,9 +17,9 @@ import { injectRefOverlay, removeRefOverlay } from '../../browser/overlay.ts';
 import { diffSnapshots, formatDiffPretty } from '../../browser/snapshot-diff.ts';
 import type { PageSnapshot, SnapshotNode } from '../../browser/types.ts';
 import { isRecord } from '../../utils/json.ts';
-import { attachSession } from '../attach.ts';
+import { withSnapshotRead } from '../attach.ts';
 import { output, renderOutput } from '../output.ts';
-import { getDefaultSession, loadSession, type SessionData, updateSession } from '../session.ts';
+import { getDefaultSession, loadSession, type SessionData } from '../session.ts';
 
 const SNAPSHOT_HELP = `
 bp snapshot - Inspect the page and collect refs
@@ -151,30 +152,9 @@ export async function snapshotCommand(
   }
 
   // Connect to browser
-  const { browser, page } = await attachSession(session, { trace: globalOptions.trace });
-
-  try {
+  await withSnapshotRead(session, globalOptions.trace, async (page) => {
     const snapshot = await page.snapshot(options.roles?.length ? { roles: options.roles } : {});
     const infoToStderr = globalOptions.format === 'json' || !!options.outputFile;
-
-    // Update session with current URL
-    await updateSession(session.id, {
-      currentUrl: snapshot.url,
-      metadata: {
-        refCache: {
-          url: snapshot.url,
-          savedAt: new Date().toISOString(),
-          refMap: page.exportRefMap(),
-          documentIdentity: await page.documentIdentity(),
-          semantics: Object.fromEntries(
-            snapshot.interactiveElements.map((element) => [
-              element.ref,
-              { role: element.role, name: element.name },
-            ])
-          ),
-        },
-      },
-    });
 
     // Handle diff mode
     if (options.diffFile) {
@@ -242,15 +222,13 @@ export async function snapshotCommand(
     } else {
       output(payload, globalOptions.format);
     }
-  } finally {
-    await browser.disconnect();
-  }
+  });
 }
 
 function decodeSnapshotNode(value: unknown): SnapshotNode {
   return decodeObject(value, {
     role: jsonString,
-    ref: jsonString,
+    ref: optionalJson(jsonString),
     name: optionalJson(jsonString),
     value: optionalJson(jsonString),
     children: optionalJson(jsonArray(decodeSnapshotNode)),
@@ -264,6 +242,8 @@ function decodeSnapshot(value: unknown): PageSnapshot {
     url: jsonString,
     title: jsonString,
     timestamp: jsonString,
+    refRevision: optionalJson(jsonNumber),
+    removedRefs: optionalJson(jsonArray(jsonString)),
     text: jsonString,
     accessibilityTree: jsonArray(decodeSnapshotNode),
     interactiveElements: jsonArray((item) =>

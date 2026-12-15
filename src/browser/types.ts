@@ -2,6 +2,8 @@
  * Browser and Page type definitions
  */
 
+import type { CDPClient } from '../cdp/client.ts';
+import type { OperationContext } from '../core/execution.ts';
 import type { WaitState } from '../wait/index.ts';
 import type { StaleRecoveryDiagnostics } from './stale-errors.ts';
 
@@ -85,8 +87,12 @@ export interface ExpectNewPageOptions {
 
 // Action options
 export interface ActionOptions {
+  /** Require one stable target across all matching selectors, optionally inside a unique CSS scope. */
+  strictTarget?: true | { within: string };
   /** Timeout in milliseconds */
   timeout?: number;
+  /** Cancel a pending wait or input action. */
+  signal?: AbortSignal;
   /** Don't throw on failure, return false instead */
   optional?: boolean;
   /** Navigation lifecycle milestone to await when this action navigates. */
@@ -144,6 +150,12 @@ export interface NetworkIdleOptions extends ActionOptions {
   idleTime?: number;
 }
 
+export interface NetworkIdleDiagnostics {
+  pendingRequests: number;
+  incomplete: boolean;
+  networkHistoryUnavailable: boolean;
+}
+
 // Select options
 export interface CustomSelectConfig {
   /** Selector for the dropdown trigger */
@@ -173,6 +185,26 @@ export interface Download {
   path?: string;
   /** Get file content as ArrayBuffer */
   content(): Promise<ArrayBuffer>;
+}
+
+export interface DownloadRequest {
+  /** Page's pinned CDP view. The host must verify ownership before configuring downloads. */
+  cdp: CDPClient;
+  targetId: string;
+  /** Invoke once, after the byte source and observation are ready. */
+  trigger(): Promise<void>;
+}
+
+/** Host capability for observing and materializing downloads from an owned context. */
+export interface DownloadAdapter {
+  capture(request: DownloadRequest, ctx: OperationContext): Promise<Download>;
+}
+
+export interface WaitForDownloadOptions extends ActionOptions {
+  /** Host capability required to invoke the trigger. */
+  adapter?: DownloadAdapter;
+  /** Host cancellation and absolute deadline, further bounded by `timeout`. */
+  ctx?: OperationContext;
 }
 
 // Element info
@@ -226,6 +258,10 @@ export interface PageSnapshot {
   title: string;
   /** Snapshot timestamp */
   timestamp: string;
+  /** Ref revision assigned when Page published this snapshot. */
+  refRevision?: number;
+  /** Previously active refs removed by this capture. */
+  removedRefs?: string[];
   /** Accessibility tree nodes */
   accessibilityTree: SnapshotNode[];
   /** Interactive elements for quick reference */
@@ -240,8 +276,7 @@ export interface SnapshotOptions {
   /**
    * Capture real DOM attributes (`id`, `data-testid`/`data-test`/`data-qa`,
    * stable `class`es, `name`, `type`) onto each `InteractiveElement.attributes`
-   * via a single batched in-page pass. Opt-in: when `false`/omitted the
-   * snapshot is byte-for-byte the cheap accessibility-only result. Default: false.
+   * via a single batched DOM read. Default: false.
    */
   attributes?: boolean;
   /**
@@ -261,8 +296,8 @@ export interface SnapshotNode {
   name?: string;
   /** Current value */
   value?: string;
-  /** Element reference (e.g., "e1", "e2") */
-  ref: string;
+  /** Element reference, if the node has a tracked backend identity. */
+  ref?: string;
   /** Child nodes */
   children?: SnapshotNode[];
   /** Whether the element is disabled */

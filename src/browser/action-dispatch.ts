@@ -1,5 +1,8 @@
 import type { ActionReceipt, DispatchState } from './types.ts';
 
+/** Arms an attempt's observation at its first effectful operation. */
+export const actionObservers = new WeakMap<object, () => void>();
+
 /**
  * Tracks the side-effect boundary for one logical browser action.
  *
@@ -14,12 +17,18 @@ export class ActionDispatch {
   private inputEventsSent: string[] = [];
   private navigationObserved = false;
 
+  constructor(private readonly onEffect?: () => void) {}
+
   get state(): DispatchState {
     return this.dispatchState;
   }
 
   get canRetryAction(): boolean {
     return this.dispatchState === 'not_dispatched' && this.retrySafe;
+  }
+
+  get hasSentInput(): boolean {
+    return this.inputEventsSent.length > 0;
   }
 
   get hasPotentiallyDispatched(): boolean {
@@ -38,6 +47,7 @@ export class ActionDispatch {
   ): Promise<T> {
     const effectful = options.effectful !== false;
     try {
+      if (effectful && !this.hasPotentiallyDispatched) this.onEffect?.();
       const result = await operation();
       this.record(eventName, effectful, false);
       return result;
@@ -54,6 +64,10 @@ export class ActionDispatch {
       }
       throw error;
     }
+  }
+
+  preventRetry(): void {
+    this.retrySafe = false;
   }
 
   observeNavigation(): void {

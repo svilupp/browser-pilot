@@ -22,7 +22,6 @@ let mockAttachImpl: (
   page: {
     batch: () => Promise<unknown>;
     url: () => Promise<string>;
-    importRefMap: (m: Record<string, number>) => void;
   };
 }>;
 
@@ -86,12 +85,10 @@ describe('resolveSession', () => {
 });
 
 describe('attachSession', () => {
-  const mockImportRefMap = mock<(refMap: Record<string, number>) => void>();
   const mockBatch = mock(() => Promise.resolve({ success: true, steps: [], totalDurationMs: 0 }));
   const mockClose = mock(() => Promise.resolve());
 
   beforeEach(() => {
-    mockImportRefMap.mockReset();
     mockBatch.mockReset();
     mockClose.mockReset();
   });
@@ -105,7 +102,6 @@ describe('attachSession', () => {
         page: {
           batch: mockBatch,
           url: () => Promise.resolve('https://example.com'),
-          importRefMap: mockImportRefMap,
         },
       });
 
@@ -127,65 +123,5 @@ describe('attachSession', () => {
       );
 
     await expect(attachSession(session)).rejects.toThrow('bp clean');
-  });
-
-  it('hydration can be verified via page url match', async () => {
-    const refMap = { e1: 10, e2: 20 };
-    const session = makeSession({
-      metadata: {
-        refCache: {
-          url: 'https://example.com/page',
-          savedAt: new Date().toISOString(),
-          refMap,
-        },
-      },
-    });
-    mockAttachImpl = (s) => {
-      // Simulate the real attach behavior: hydrate if URL matches
-      const page = {
-        batch: mockBatch,
-        url: () => Promise.resolve('https://example.com/page'),
-        importRefMap: mockImportRefMap,
-      };
-      // Real code checks url match and calls importRefMap
-      const cache = s.metadata?.refCache;
-      if (cache && cache.url === 'https://example.com/page') {
-        page.importRefMap(cache.refMap);
-      }
-      return Promise.resolve({ session: s, browser: { close: mockClose }, page });
-    };
-
-    await attachSession(session);
-
-    expect(mockImportRefMap).toHaveBeenCalledWith(refMap);
-  });
-
-  it('skips ref hydration when URL does not match', async () => {
-    const session = makeSession({
-      metadata: {
-        refCache: {
-          url: 'https://example.com/old-page',
-          savedAt: new Date().toISOString(),
-          refMap: { e1: 10 },
-        },
-      },
-    });
-    mockAttachImpl = (s) => {
-      const page = {
-        batch: mockBatch,
-        url: () => Promise.resolve('https://example.com/new-page'),
-        importRefMap: mockImportRefMap,
-      };
-      // Real code: URL doesn't match, no hydration
-      const cache = s.metadata?.refCache;
-      if (cache && cache.url === 'https://example.com/new-page') {
-        page.importRefMap(cache.refMap);
-      }
-      return Promise.resolve({ session: s, browser: { close: mockClose }, page });
-    };
-
-    await attachSession(session);
-
-    expect(mockImportRefMap).not.toHaveBeenCalled();
   });
 });

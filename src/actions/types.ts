@@ -3,6 +3,7 @@
  */
 
 import type {
+  ActionOptions,
   ActionReceipt,
   DispatchState,
   FailureHint,
@@ -20,6 +21,7 @@ export interface AssertionScope {
 }
 
 export type FailureReason =
+  | 'ambiguous_target'
   | 'missing'
   | 'hidden'
   | 'covered'
@@ -44,6 +46,9 @@ export type RetryDecisionReason =
   | 'dispatch_already_attempted'
   | 'dangerous_dispatched'
   | 'retry_unsafe'
+  | 'deadline_exceeded'
+  | 'cancelled'
+  | 'terminal_failure'
   | 'missing_retry_metadata'
   | 'dangerous_pre_dispatch_not_explicit';
 
@@ -70,7 +75,7 @@ export type Condition =
       scope?: AssertionScope;
       landmark?: string;
     }
-  | { kind: 'networkResponse'; urlPattern: string; status?: number }
+  | { kind: 'networkResponse'; urlPattern: string; status?: number; method?: string }
   | { kind: 'stateSignatureChanges'; mode?: 'text' | 'structure' }
   | { kind: 'selectedTab'; selector?: string | string[]; name?: string; landmark?: string }
   | { kind: 'fieldValue'; selector: string | string[]; value: string; landmark?: string }
@@ -102,6 +107,8 @@ export type Condition =
 export interface MatchedCondition {
   condition: Condition;
   matched: boolean;
+  /** The current state could not be established. Negation does not convert this to a match. */
+  incomplete?: boolean;
   detail?: string;
 }
 
@@ -310,6 +317,11 @@ export interface Step {
   /** Mark step as dangerous - never auto-retry after ambiguous outcome */
   dangerous?: boolean;
 
+  /** Require one stable target across all matching selectors. Implied by dangerous. */
+  strictTarget?: ActionOptions['strictTarget'];
+  /** Independent verification budget. Zero takes one immediate sample. */
+  observeTimeoutMs?: number;
+
   /** Semantic readiness conditions for the waitForReady batch action. */
   any?: ReadyCondition[];
   all?: ReadyCondition[];
@@ -371,12 +383,43 @@ export interface RecordOptions {
 export interface BatchOptions {
   /** Default timeout for all steps (ms) */
   timeout?: number;
+  /** Absolute host deadline in epoch milliseconds. */
+  deadline?: number;
+  /** Cancel pending input and verification. */
+  signal?: AbortSignal;
 
   /** How to handle failures */
   onFail?: 'stop' | 'continue';
 
   /** Enable screenshot recording */
   record?: RecordOptions;
+}
+
+export interface ObservationFailure {
+  kind: 'network' | 'http';
+  origin?: string;
+  method?: string;
+  status?: number;
+}
+
+export interface ObservationPageError {
+  kind: 'exception';
+  origin?: string;
+}
+
+export interface StepObservation {
+  elapsedMs: number;
+  samples: number;
+  incomplete: boolean;
+  overflow: boolean;
+  networkHistoryUnavailable: boolean;
+  pendingRequests: number;
+  failedRequests: number;
+  failures: ObservationFailure[];
+  pageErrorCount: number;
+  pageErrors: ObservationPageError[];
+  /** Kinds of changes established by the conditions, with no page content. */
+  delta?: { changes: Array<import('../browser/delta.ts').DeltaChange['kind']> };
 }
 
 export interface StepResult {
@@ -445,6 +488,9 @@ export interface StepResult {
 
   /** Which conditions matched during evaluation */
   matchedConditions?: MatchedCondition[];
+
+  /** Bounded verification diagnostics, when observation was requested. */
+  observation?: StepObservation;
 
   /** Whether it's safe to retry this step */
   retrySafe?: boolean;

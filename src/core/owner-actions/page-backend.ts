@@ -1,5 +1,8 @@
+import { ActionabilityError } from '../../browser/actionability.ts';
+import { verifyPointerReceiver } from '../../browser/pointer-receiver.ts';
 import { now as clockNow } from '../../runtime/clock.ts';
 import { decodeObject, jsonBoolean, jsonNumber, jsonString, parseJson } from '../../utils/json.ts';
+import { CapabilityError } from '../ports.ts';
 import {
   extractionExpression,
   type OwnerExtractRequest,
@@ -17,6 +20,7 @@ import type {
 interface CDPResult {
   root?: { nodeId: number; backendNodeId: number };
   nodeIds?: number[];
+  node?: { backendNodeId?: number };
   object?: { objectId?: string };
   result?: { value?: unknown };
   exceptionDetails?: unknown;
@@ -29,6 +33,7 @@ export interface BoundAction {
   sessionId: string;
   documentId: string;
   objectId?: string;
+  backendNodeId?: number;
   fingerprint?: string;
   pageFingerprint: string;
   observation: OwnerObservation;
@@ -190,6 +195,8 @@ export class OwnerPageBackend {
     const object = await this.send('DOM.resolveNode', { nodeId: found.nodeIds[0] });
     const objectId = object.object?.objectId;
     if (!objectId) throw new Error('Owner target unavailable');
+    const { node } = await this.send('DOM.describeNode', { objectId });
+    if (!node?.backendNodeId) throw new Error('Owner target has no backend identity');
     const fingerprint = await this.fingerprint(objectId);
     const facts = decodeObject(parseJson(fingerprint), {
       connected: jsonBoolean,
@@ -206,6 +213,7 @@ export class OwnerPageBackend {
       documentId: observation.documentId,
       observation,
       objectId,
+      backendNodeId: node.backendNodeId,
       fingerprint,
       elementIdentity: crypto.randomUUID(),
     };
@@ -238,6 +246,18 @@ export class OwnerPageBackend {
     await cleanupSend('Target.detachFromTarget', { sessionId: this.sessionId }).catch(
       () => undefined
     );
+  }
+  private async hasFocus(objectId: string): Promise<boolean> {
+    const { result, exceptionDetails } = await this.send('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: `function() {
+        let active = document.activeElement;
+        while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+        return this.isConnected && document.hasFocus() && active === this;
+      }`,
+      returnByValue: true,
+    });
+    return !exceptionDetails && result?.value === true;
   }
   async execute(bound: BoundAction): Promise<OwnerActionReceipt> {
     const receipt: OwnerActionReceipt = {
@@ -275,17 +295,27 @@ export class OwnerPageBackend {
       if (action.kind === 'goto') {
         await effect('Page.navigate', { url: action.url });
       } else {
+        if (!bound.objectId || !bound.backendNodeId)
+          return { ...receipt, reason: 'stale_evidence' };
+        const objectId = bound.objectId;
         const facts = decodeObject(parseJson(bound.fingerprint ?? '{}'), {
           x: jsonNumber,
           y: jsonNumber,
           width: jsonNumber,
           height: jsonNumber,
         });
-        const x = facts.x + facts.width / 2;
-        const y = facts.y + facts.height / 2;
+        const x = Math.round(facts.x + facts.width / 2);
+        const y = Math.round(facts.y + facts.height / 2);
         if (action.kind === 'click' || action.kind === 'hover') {
+          const target = { objectId, backendNodeId: bound.backendNodeId };
+          const verifyReceiver = () =>
+            verifyPointerReceiver(this.send.bind(this), { x, y }, target);
+          await verifyReceiver();
           await effect('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
           if (action.kind === 'click') {
+            const current = await this.current(bound);
+            await verifyReceiver();
+            if (!current) return { ...receipt, reason: 'stale_evidence' };
             await effect('Input.dispatchMouseEvent', {
               type: 'mousePressed',
               x,
@@ -302,7 +332,9 @@ export class OwnerPageBackend {
             });
           }
         } else if (action.kind === 'type' || action.kind === 'fill' || action.kind === 'press') {
-          await effect('DOM.focus', { objectId: bound.objectId });
+          await effect('DOM.focus', { objectId });
+          if (!(await this.current(bound)) || !(await this.hasFocus(objectId)))
+            return { ...receipt, reason: 'stale_evidence' };
           if (action.kind === 'fill') {
             await effect('Input.dispatchKeyEvent', {
               type: 'keyDown',
@@ -346,6 +378,8 @@ export class OwnerPageBackend {
               windowsVirtualKeyCode: key.windowsVirtualKeyCode,
             });
           } else {
+            if (action.kind === 'fill' && !(await this.hasFocus(objectId)))
+              return { ...receipt, reason: 'stale_evidence' };
             await effect('Input.insertText', { text: action.value });
             if (action.kind === 'fill' && action.verify !== false) {
               const result = await this.send('Runtime.callFunctionOn', {
@@ -367,9 +401,15 @@ export class OwnerPageBackend {
           }
         } else return { ...receipt, reason: 'unsupported_action' };
       }
-    } catch {
-      receipt.reason =
-        receipt.dispatchState === 'not_dispatched' ? 'preparation_failed' : 'dispatch_failed';
+    } catch (error) {
+      if (error instanceof ActionabilityError && error.failureType === 'hitTarget') {
+        receipt.reason = 'covered';
+      } else if (error instanceof CapabilityError && error.capability === 'pointer_receiver') {
+        receipt.reason = 'receiver_unavailable';
+      } else {
+        receipt.reason =
+          receipt.dispatchState === 'not_dispatched' ? 'preparation_failed' : 'dispatch_failed';
+      }
     }
     return receipt;
   }

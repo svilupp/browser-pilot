@@ -13,9 +13,13 @@ export function formatConsoleArg(entry: Record<string, unknown>): string {
   return readString(entry['value']) ?? readString(entry['description']) ?? '';
 }
 
+export function isHttpMethod(value: unknown): value is string {
+  return typeof value === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);
+}
+
 /** Convert a simple glob pattern to a RegExp. Supports * only. */
 export function globToRegex(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const escaped = pattern.replace(/[.?+^${}()|[\]\\]/g, '\\$&');
   const withWildcards = escaped.replace(/\*/g, '.*');
   return new RegExp(`^${withWildcards}$`, 's');
 }

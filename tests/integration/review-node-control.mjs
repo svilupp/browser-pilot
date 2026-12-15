@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createNodeTransportFactory } from '../../src/adapters/node/transport.ts';
 import { connect } from '../../src/index.ts';
+import { checkFillDeadline } from '../utils/review-deadline.ts';
 
 const browser = await connect({
   provider: 'generic',
@@ -15,14 +16,7 @@ try {
   await p.evaluate('history.pushState({},"","?spa=1");true');
   await assert.rejects(p.fill(`ref:${ref}`, 'wrong stale', { timeout: 500 }));
   assert.equal(await p.evaluate('document.querySelector("#value").value'), 'leaf original');
-  await p.evaluate(
-    'const original=document.querySelector.bind(document);document.querySelector=function(...args){const start=Date.now();while(Date.now()-start<600){};return original(...args)};true'
-  );
-  const start = Date.now();
-  await assert.rejects(p.fill('#value', 'late write', { timeout: 100 }));
-  assert.ok(Date.now() - start < 400);
-  await new Promise((r) => setTimeout(r, 650));
-  assert.equal(await p.evaluate('document.querySelector("#value").value'), 'leaf original');
+  await checkFillDeadline(p);
   console.log('NODE CONTROL PASS stale-ref and slow-action deadline');
 } finally {
   try {

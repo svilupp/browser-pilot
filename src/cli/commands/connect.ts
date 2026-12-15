@@ -777,6 +777,7 @@ export async function connectCommand(
     // Save session
     const session: SessionData = {
       id: sessionId,
+      incarnation: daemonSession?.incarnation,
       provider,
       wsUrl: daemonSession?.wsUrl ?? browser.wsUrl,
       cloudflareRequest: daemonSession?.cloudflareRequest,
@@ -811,7 +812,7 @@ export async function connectCommand(
     const outputMetadata = withoutViewerUrls(session.metadata);
 
     if (daemonSession) {
-      await saveSession(session);
+      await saveSession(session, daemonSession);
     } else {
       try {
         await createSession(session);

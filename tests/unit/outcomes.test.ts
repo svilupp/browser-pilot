@@ -170,14 +170,20 @@ describe('dangerous flag', () => {
     expect(result.retrySafe).toBe(false);
   });
 
-  it('success + dangerous returns retrySafe true', async () => {
+  it('a fresh scoped success is still unsafe to retry', async () => {
     const page = createMockPage({ text: 'Payment confirmed' });
+    const condition = {
+      kind: 'textAppears',
+      selector: '#payment-42',
+      text: 'Payment confirmed',
+    } as const;
     const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Payment confirmed' }],
+      expectAll: [condition],
+      beforeMatches: new Map([[condition, false]]),
       dangerous: true,
     });
     expect(result.outcomeStatus).toBe('success');
-    expect(result.retrySafe).toBe(true);
+    expect(result.retrySafe).toBe(false);
   });
 
   it('non-dangerous ambiguous returns retrySafe true', async () => {
@@ -206,7 +212,7 @@ describe('dangerous flag', () => {
 // ---------------------------------------------------------------------------
 
 describe('edge cases', () => {
-  it('all conditions as empty arrays returns success', async () => {
+  it('empty condition arrays do not establish a dangerous outcome', async () => {
     const page = createMockPage();
     const result = await evaluateOutcome(page, {
       failIf: [],
@@ -214,8 +220,8 @@ describe('edge cases', () => {
       expectAny: [],
       dangerous: true,
     });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.retrySafe).toBe(true);
+    expect(result.outcomeStatus).toBe('unsafe_to_retry');
+    expect(result.retrySafe).toBe(false);
   });
 
   it('single condition in failIf', async () => {
