@@ -175,6 +175,8 @@ function createClickPage(
         const declaration = String(params?.['functionDeclaration'] ?? '');
         if (declaration.includes('this.verify(focused, related)'))
           return { result: { value: null } };
+        if (declaration.includes('setPointerCapture')) return { result: { objectId: 'capture' } };
+        if (declaration.includes('capture.verify')) return { result: { value: true } };
         if (declaration.includes('ownerDocument.visibilityState'))
           return { result: { value: visibilityState } };
         if (declaration.includes('instanceof HTMLInputElement')) {

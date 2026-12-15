@@ -89,6 +89,11 @@ export class LeaseController {
     lease.pending.add(admitted);
     return admitted;
   }
+  /** A disconnected client may still have an admitted gesture to neutralize before handback. */
+  assertPending(admission: OwnerAdmission): void {
+    if (!this.lease?.pending.has(admission))
+      throw new OwnerLeaseError('session_busy: admitted operation has been revoked');
+  }
   assertCurrent(admission: OwnerAdmission): void {
     const lease = this.lease;
     if (

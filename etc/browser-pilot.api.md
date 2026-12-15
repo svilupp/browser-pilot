@@ -1606,6 +1606,7 @@ export interface OwnerActionCapabilities {
 export interface OwnerActionContext {
     // (undocumented)
     assertCurrent?(): void;
+    cancelPointerPress?(sessionId: string): Promise<void>;
     // (undocumented)
     grant: OwnerGrant;
     // (undocumented)

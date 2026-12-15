@@ -78,6 +78,7 @@ test('canceling an in-flight batch goto stops the pending navigation before it c
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const stopped = Promise.withResolvers<void>();
+  const observed = Promise.withResolvers<void>();
   let requests = 0;
   const delayed = Bun.serve({
     hostname: '127.0.0.1',
@@ -93,7 +94,10 @@ test('canceling an in-flight batch goto stops the pending navigation before it c
   let requestId: unknown;
   const sent = (params: Record<string, unknown>) => {
     const request = params['request'] as { url?: string } | undefined;
-    if (request?.url === delayed.url.href) requestId = params['requestId'];
+    if (request?.url === delayed.url.href) {
+      requestId = params['requestId'];
+      observed.resolve();
+    }
   };
   const failed = (params: Record<string, unknown>) => {
     if (requestId && params['requestId'] === requestId && params['canceled'] === true)
@@ -110,7 +114,9 @@ test('canceling an in-flight batch goto stops the pending navigation before it c
       ],
       { signal: controller.signal, onFail: 'continue' }
     );
-    await withinBudget(started.promise, { timeout: 2000 });
+    // The server can receive the request before the tab's navigation events
+    // reach this client. Cancel after both sides have observed the owned load.
+    await withinBudget(Promise.all([started.promise, observed.promise]), { timeout: 2000 });
     controller.abort(new Error('batch navigation canceled'));
     await withinBudget(stopped.promise, { timeout: 1000 });
     release.resolve();

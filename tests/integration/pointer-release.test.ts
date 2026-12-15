@@ -19,11 +19,15 @@ const fixture = `
     <button id="save" style="width:140px;height:48px">Save</button>
     <p id="status">Idle</p>
   </section>
+  <section data-order-id="43">
+    <button id="other-save" onpointerup="log.push('43');fetch('/orders/43/save',{method:'POST'})">Save other order</button>
+  </section>
   <button id="next" onclick="log.push('next')">Next</button>
   <button id="cover" hidden style="position:absolute;left:8px;top:8px;width:140px;height:48px"
     onclick="log.push('cover');fetch('/orders/43/save',{method:'POST'})">Cover</button>
   <script>
     const replace = location.search === '?replace';
+    const transferCapture = location.search === '?transfer-capture';
     const row = document.querySelector('#row');
     const save = document.querySelector('#save');
     window.ends = [];
@@ -33,10 +37,11 @@ const fixture = `
     window.isHeld = () => Boolean(capture?.hasPointerCapture(pointerId) || row.matches(':active'));
     save.addEventListener('pointerdown', event => {
       pointerId = event.pointerId;
-      capture = replace ? row : save;
+      capture = transferCapture ? document.querySelector('#other-save') : (replace ? row : save);
       capture.setPointerCapture(pointerId);
     });
     save.addEventListener('mousedown', () => {
+      if (transferCapture || location.search === '?exact-capture') return;
       if (location.search === '?cover') {
         document.querySelector('#cover').hidden = false;
       } else if (replace) {
@@ -137,7 +142,7 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
     };
   }
 
-  for (const mode of ['rekey', 'replace', 'cover']) {
+  for (const mode of ['rekey', 'replace', 'cover', 'transfer-capture']) {
     test(`Page refuses ${mode} between press and release`, async () => {
       await open(mode);
       const {
@@ -157,7 +162,7 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
       await assertNeutralized();
       expect(result).toMatchObject({
         success: false,
-        failureReason: mode === 'cover' ? 'covered' : 'replaced',
+        failureReason: ['cover', 'transfer-capture'].includes(mode) ? 'covered' : 'replaced',
         dispatchState: 'dispatched',
         retrySafe: false,
         attempts: 1,
@@ -203,7 +208,7 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
         console.log('owner', mode, JSON.stringify({ ...(await evidence()), native, result }));
         await assertNeutralized();
         expect(result).toMatchObject({
-          reason: 'stale_evidence',
+          reason: mode === 'transfer-capture' ? 'covered' : 'stale_evidence',
           dispatchState: 'dispatched',
           retrySafe: false,
         });
@@ -214,6 +219,22 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
       }
     });
   }
+  test('allows a capture on the exact pressed control', async () => {
+    await open('exact-capture');
+    const {
+      steps: [result],
+    } = await page.batch([{ ...save(), observeTimeoutMs: 600 }]);
+    expect(result).toMatchObject({
+      success: true,
+      dispatchState: 'dispatched',
+      retrySafe: false,
+      attempts: 1,
+    });
+    expect(await page.evaluate<string[]>('window.log')).toEqual(['42']);
+    expect([...site.posts]).toEqual([['42', 1]]);
+    expect(await page.evaluate<boolean>('window.isHeld()')).toBe(false);
+  });
+
   test('CLI JSON reports the refused press and stays nonretryable', async () => {
     await open('rekey');
     const cliHome = await mkdtemp(join(tmpdir(), 'bp-release-cli-'));

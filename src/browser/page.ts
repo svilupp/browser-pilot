@@ -68,7 +68,9 @@ import {
 } from './keyboard.ts';
 import {
   cancelPointerPress,
+  disposePointerCapture,
   getPointerViewport,
+  type PointerCaptureCheck,
   type PointerPoint,
   verifyPointerReceiver,
 } from './pointer-receiver.ts';
@@ -1291,7 +1293,8 @@ export class Page {
           return trigger(budget, stopWaiting);
         },
         (timeout) => {
-          // A newer navigation on this Page may already own the browser load.
+          // The wait verified the loader. Also fence a newer local command
+          // whose browser events may not have arrived yet.
           if (this.navigationDispatch === navigation) {
             void this.cdp
               .send('Page.stopLoading', undefined, undefined, { timeout })
@@ -6792,15 +6795,15 @@ export class Page {
       );
       controlObjectId = association.objectId ?? null;
     }
-    const check = async (point: PointerPoint) => {
+    const check = async (point: PointerPoint, capture?: PointerCaptureCheck) => {
       if (trigger) await this.verifyActionTarget(trigger);
-      await this.checkPointer(element, point, control, controlObjectId);
+      await this.checkPointer(element, point, control, controlObjectId, capture);
     };
     const point = await this.preparePointer(element);
     await check(point);
     await this.movePointer(point, dispatch);
     await dispatch.captureBeforeInput();
-    await check(point);
+    const capture: PointerCaptureCheck = {};
     const sendMouse = (type: 'mousePressed' | 'mouseReleased') =>
       dispatch.send(
         () =>
@@ -6816,10 +6819,11 @@ export class Page {
       );
     let pressed = false;
     try {
+      await check(point, capture);
       await sendMouse('mousePressed');
       pressed = true;
-      // A mousedown handler can rekey or replace a retained target.
-      await check(point);
+      // A mousedown handler can rekey, replace, or capture away from the retained target.
+      await check(point, capture);
       await sendMouse('mouseReleased');
     } catch (error) {
       if (pressed || dispatch.state === 'uncertain') {
@@ -6839,6 +6843,11 @@ export class Page {
           });
       }
       throw error;
+    } finally {
+      await disposePointerCapture(
+        (method, params) => this.pinnedCDP.send(method, params, undefined, { timeout: 500 }),
+        capture
+      );
     }
   }
 
@@ -6879,21 +6888,27 @@ export class Page {
     element: ActionElement,
     point: PointerPoint,
     control?: ActionElement,
-    controlObjectId?: string | null
+    controlObjectId?: string | null,
+    capture?: PointerCaptureCheck
   ): Promise<void> {
     await this.verifyActionTarget(
       control ?? element,
       false,
       control ? undefined : (controlObjectId ?? undefined)
     );
-    await verifyPointerReceiver(this.cdp.send, point, {
-      ...element,
-      contextId: this.currentFrameContextId ?? undefined,
-      frameId: [...this.frameExecutionContexts].find(
-        ([, id]) => id === this.currentFrameContextId
-      )?.[0],
-      controlObjectId,
-    });
+    await verifyPointerReceiver(
+      this.cdp.send,
+      point,
+      {
+        ...element,
+        contextId: this.currentFrameContextId ?? undefined,
+        frameId: [...this.frameExecutionContexts].find(
+          ([, id]) => id === this.currentFrameContextId
+        )?.[0],
+        controlObjectId,
+      },
+      capture
+    );
   }
 
   private async movePointer(

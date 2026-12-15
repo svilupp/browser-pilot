@@ -9,6 +9,7 @@
 import { chmodSync } from 'node:fs';
 import { lstat, unlink } from 'node:fs/promises';
 import { createServer, connect as netConnect, type Server, type Socket } from 'node:net';
+import { cancelPointerPress } from '../browser/pointer-receiver.ts';
 import type { CDPClient } from '../cdp/client.ts';
 import { CDPError, type CDPErrorData } from '../cdp/protocol.ts';
 import { RuntimeResultError } from '../cdp/runtime-result.ts';
@@ -352,6 +353,13 @@ export async function startDaemonServer(
             result = await identity.ownerActions.dispatch(request.method, request.params ?? {}, {
               grant: admission.fence,
               assertCurrent: () => owner.assertCurrent(admission),
+              async cancelPointerPress(sessionId) {
+                // Only a buttonless reset may outlive the request. Never send a late release.
+                owner.assertPending(admission);
+                await cancelPointerPress((method, params) =>
+                  cdp.send(method, params, sessionId, { timeout: 500 })
+                );
+              },
               send: async (method, params, sessionId) => {
                 owner.assertCurrent(admission);
                 const budget = request.ipcBudget;
@@ -371,8 +379,11 @@ export async function startDaemonServer(
                 );
               },
             });
-            const state = (result as { dispatchState?: string } | undefined)?.dispatchState;
-            uncertain = state === 'unknown' || state === 'uncertain';
+            const receipt = result as { dispatchState?: string; reason?: string } | undefined;
+            uncertain =
+              receipt?.dispatchState === 'unknown' ||
+              receipt?.dispatchState === 'uncertain' ||
+              receipt?.reason === 'pointer_cleanup_failed';
           } catch (error) {
             const state = (error as { dispatchState?: string }).dispatchState;
             uncertain = state === 'unknown' || state === 'uncertain';

@@ -15,7 +15,12 @@ const firstGuid = '00000000-0000-4000-8000-000000000001';
 const secondGuid = '00000000-0000-4000-8000-000000000002';
 const frame = 'page-frame';
 
-function fixture(maxBytes?: number, context = randomUUID()) {
+function fixture(
+  maxBytes?: number,
+  context = randomUUID(),
+  targetId = frame,
+  wsUrl = 'ws://127.0.0.1:12345/devtools/browser/owned'
+) {
   const onAny = new Set<Parameters<CDPClient['onAny']>[0]>();
   const preparing = Promise.withResolvers<void>();
   const cancelling = Promise.withResolvers<void>();
@@ -25,6 +30,7 @@ function fixture(maxBytes?: number, context = randomUUID()) {
     session?: string | null;
   }> = [];
   let directory = '';
+  let connected = true;
   let configGate: Promise<void> | undefined;
   let deferCancellation = false;
   const denyErrors: Error[] = [];
@@ -32,8 +38,10 @@ function fixture(maxBytes?: number, context = randomUUID()) {
     for (const handler of onAny) handler(method, params, session);
   };
   const cdp = {
-    isConnected: true,
-    hasSession: (session: string) => session === 'page-session',
+    get isConnected() {
+      return connected;
+    },
+    hasSession: (session: string) => connected && session === 'page-session',
     onAny: onAny.add.bind(onAny),
     offAny: onAny.delete.bind(onAny),
     async send(method: string, params?: Record<string, unknown>, session?: string | null) {
@@ -41,10 +49,10 @@ function fixture(maxBytes?: number, context = randomUUID()) {
       switch (method) {
         case 'Target.getTargetInfo':
           return {
-            targetInfo: { type: 'page', targetId: frame, browserContextId: context },
+            targetInfo: { type: 'page', targetId, browserContextId: context },
           };
         case 'Page.getFrameTree':
-          return { frameTree: { frame: { id: frame } } };
+          return { frameTree: { frame: { id: targetId } } };
         case 'Target.getBrowserContexts':
           return { defaultBrowserContextId: context };
         case 'Browser.setDownloadBehavior':
@@ -68,9 +76,9 @@ function fixture(maxBytes?: number, context = randomUUID()) {
   const ownedBrowser = {
     cdpClient: cdp,
     metadata: { provider: 'generic' },
-    wsUrl: 'ws://127.0.0.1:12345/devtools/browser/owned',
+    wsUrl,
   } as unknown as Browser;
-  const page = new Page(createSessionScopedCDP(cdp, 'page-session'), frame);
+  const page = new Page(createSessionScopedCDP(cdp, 'page-session'), targetId);
   const adapter: DownloadAdapter = createNodeDownloadAdapter({ ownedBrowser, maxBytes });
   return {
     adapter,
@@ -94,7 +102,10 @@ function fixture(maxBytes?: number, context = randomUUID()) {
     failDenials(...errors: Error[]) {
       denyErrors.push(...errors);
     },
-    begin(guid: string, frameId = frame, session?: string) {
+    disconnect() {
+      connected = false;
+    },
+    begin(guid: string, frameId = targetId, session?: string) {
       emit(
         'Browser.downloadWillBegin',
         { guid, frameId, suggestedFilename: '../display.bin' },
@@ -406,6 +417,99 @@ test('preserves the trigger error when staging cleanup also fails', async () => 
   expect(new TextDecoder().decode(await recovered.content())).toBe('recovered');
   await expect(lstat(oldRoot)).rejects.toMatchObject({ code: 'ENOENT' });
   await expectCleanup(f);
+});
+
+test('recovers staging cleanup on a verified reconnect before triggering a fresh tab', async () => {
+  const f = fixture();
+  const result = await f.page
+    .waitForDownload(
+      async () => {
+        f.begin(firstGuid);
+        await writeFile(join(f.directory, firstGuid), 'first');
+        f.progress(firstGuid);
+        f.disconnect();
+      },
+      { adapter: f.adapter }
+    )
+    .catch((error: unknown) => error);
+  expect(result).toMatchObject({
+    capability: 'download',
+    message: 'Chrome disconnected before confirming download cleanup',
+  });
+  const previousRoot = dirname(f.directory);
+  expect((await lstat(previousRoot)).isDirectory()).toBe(true);
+
+  const foreign = fixture(
+    undefined,
+    f.context,
+    'fresh',
+    'ws://127.0.0.1:12345/devtools/browser/foreign'
+  );
+  const trigger = async () => {
+    throw new Error('Unexpected trigger');
+  };
+  const refused = await foreign.page
+    .waitForDownload(trigger, { adapter: foreign.adapter })
+    .catch((error: unknown) => error);
+  expect(refused).toMatchObject({ capability: 'download' });
+  expect(foreign.calls.some((call) => call.method === 'Browser.setDownloadBehavior')).toBe(false);
+
+  const reconnected = fixture(undefined, f.context, 'fresh');
+  const denied = new Error('Reconnect cleanup failed');
+  reconnected.failDenials(denied);
+  expect(
+    await reconnected.page
+      .waitForDownload(trigger, { adapter: reconnected.adapter })
+      .catch((error: unknown) => error)
+  ).toBe(denied);
+  expect((await lstat(previousRoot)).isDirectory()).toBe(true);
+  const recovered = await reconnected.page.waitForDownload(
+    async () => {
+      await expect(lstat(previousRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+      reconnected.begin(secondGuid);
+      await writeFile(join(reconnected.directory, secondGuid), 'reconnected');
+      reconnected.progress(secondGuid);
+    },
+    { adapter: reconnected.adapter }
+  );
+  expect(new TextDecoder().decode(await recovered.content())).toBe('reconnected');
+  expect(
+    reconnected.calls
+      .filter((call) => call.method === 'Browser.setDownloadBehavior')
+      .map((call) => call.params?.['behavior'])
+  ).toEqual(['deny', 'deny', 'allowAndName', 'deny']);
+  await expectCleanup(reconnected);
+});
+
+test('reconnect cleanup keeps a frame fenced after an inconclusive trigger', async () => {
+  const f = fixture();
+  const primary = new Error('Inconclusive trigger');
+  const original = await f.page
+    .waitForDownload(
+      async () => {
+        f.disconnect();
+        throw primary;
+      },
+      { adapter: f.adapter }
+    )
+    .catch((error: unknown) => error);
+  expect(original).toBe(primary);
+  const reconnected = fixture(undefined, f.context);
+  const refused = await reconnected.page
+    .waitForDownload(
+      async () => {
+        throw new Error('Unexpected trigger in an uncertain frame');
+      },
+      { adapter: reconnected.adapter }
+    )
+    .catch((error: unknown) => error);
+  expect(refused).toMatchObject({ capability: 'download' });
+  await expect(lstat(dirname(f.directory))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(
+    reconnected.calls
+      .filter((call) => call.method === 'Browser.setDownloadBehavior')
+      .map((call) => call.params?.['behavior'])
+  ).toEqual(['deny']);
 });
 
 test('refuses path-shaped GUIDs and symlink staging entries', async () => {

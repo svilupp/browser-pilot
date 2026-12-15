@@ -58,6 +58,8 @@ await page.click(['.edit-order', '.edit'], {
 
 The CSS container must be unique. Scope by a record key that still identifies the same row when the input is sent. If a control is replaced, covered or ambiguous, inspect a fresh snapshot and the reported failure before continuing. Use [verified outcomes](batch-actions.md#outcome-conditions) to confirm that a write took effect.
 
+A page can change the target between mouse press and release. If Browser Pilot cancels a press, `mouseCanceled` in the action receipt records pointer cleanup. A handler for `pointerdown` or `mousedown` may already have run. Check the record before deciding whether to try again.
+
 ## Best Practices
 
 ### 1. Order by Specificity

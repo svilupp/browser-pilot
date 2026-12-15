@@ -30,6 +30,9 @@ await page.goto('https://example.com', { timeout: 60000 });
 **Parameters:**
 - `url: string` - URL to navigate to
 - `options.timeout?: number` - Timeout in ms (default: 30000)
+- `options.signal?: AbortSignal` - Cancel the navigation wait
+
+Aborting before dispatch prevents navigation. Once Chrome has received the command, the load can still commit. For example, another attachment may have started navigating the same tab. Read the current URL and check the active document before continuing.
 
 ### url()
 
@@ -550,6 +553,8 @@ const bytes = await download.content();
 The adapter listens before calling the trigger. It matches a top-level frame and Chrome's download GUID, reads the file from private staging, then removes staging when the last capture finishes. `content()` returns an `ArrayBuffer` even for a zero-byte file. `filename` is untrusted display text. Choose your own destination if you export the bytes.
 
 Without an adapter, or if the Node adapter cannot establish support, the call fails with a download capability error before the trigger. A timeout after the trigger can leave the browser action uncertain. Check the record before starting another action.
+
+If Chrome disconnects before the adapter confirms cleanup, reconnect to the same owned browser and check the original operation before starting a new download. Use a fresh tab for the new download. The adapter must finish cleaning up the previous staging directory before it can run the next trigger.
 
 ## Batch Execution
 

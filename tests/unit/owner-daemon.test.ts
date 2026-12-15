@@ -194,6 +194,73 @@ test('owner private sends recheck deadline after a delayed guard instead of disp
   expect(forwarded).toBe(0);
 });
 
+test('an expired owner request can only clear the pointer on its admitted session', async () => {
+  const sends: unknown[] = [];
+  const f = fixture((async (method, params, session, options) => {
+    sends.push({ method, params, session, options });
+    return {};
+  }) as CDPClient['send']);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let late: (() => Promise<void>) | undefined;
+  await open(f.path, f.cdp, {
+    ownerActions: {
+      rawAllowed: false,
+      async revoke() {},
+      async dispatch(_method, _params, context) {
+        entered.resolve();
+        await finish.promise;
+        late = () => context.cancelPointerPress!('pinned');
+        try {
+          await context.send('Input.dispatchMouseEvent', { type: 'mouseReleased' }, 'pinned');
+        } catch {
+          await late();
+        }
+        return { dispatchState: 'dispatched' };
+      },
+    },
+  });
+  const a = await client(f.path);
+  await a.send('daemon.acquireLease');
+  const timed = expect(
+    a.send('owner.action.dispatch', {}, null, { timeout: 100 })
+  ).rejects.toThrow();
+  await entered.promise;
+  await timed;
+  finish.resolve();
+  await a.send('daemon.ping');
+  expect(sends).toEqual([
+    {
+      method: 'Input.dispatchMouseEvent',
+      session: 'pinned',
+      options: { timeout: 500 },
+      params: { type: 'mouseMoved', button: 'none', buttons: 0, modifiers: 0, x: -1, y: -1 },
+    },
+  ]);
+  await expect(late!()).rejects.toThrow('revoked');
+  expect(sends).toHaveLength(1);
+});
+
+test('unconfirmed pointer cleanup quarantines even an acknowledged owner press', async () => {
+  const f = fixture((async () => ({})) as CDPClient['send']);
+  await open(f.path, f.cdp, {
+    ownerActions: {
+      rawAllowed: false,
+      async revoke() {},
+      async dispatch() {
+        return { dispatchState: 'dispatched', retrySafe: false, reason: 'pointer_cleanup_failed' };
+      },
+    },
+  });
+  const a = await client(f.path);
+  await a.send('daemon.acquireLease');
+  await a.send('owner.action.dispatch', {});
+  await expect(a.send('daemon.acquireLease')).rejects.toThrow('session_busy');
+  await a.close();
+  const b = await client(f.path);
+  await expect(b.send('daemon.acquireLease')).rejects.toThrow('session_busy');
+});
+
 test('strict typed clients do not receive raw browser CDP events', async () => {
   const f = fixture((async () => ({})) as CDPClient['send']);
   let emit: Parameters<CDPClient['onAny']>[0] | undefined;

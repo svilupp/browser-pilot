@@ -71,19 +71,100 @@ interface PointerTarget {
   frameId?: string;
 }
 
+/** Retained browser-side probe for one native press and release. */
+export interface PointerCaptureCheck {
+  objectId?: string;
+}
+
+export async function disposePointerCapture(
+  send: Send,
+  capture: PointerCaptureCheck
+): Promise<void> {
+  const { objectId } = capture;
+  if (!objectId) return;
+  await send('Runtime.callFunctionOn', {
+    objectId,
+    functionDeclaration: 'function() { this.dispose(); }',
+  }).catch(() => {});
+  await send('Runtime.releaseObject', { objectId }).catch(() => {});
+}
+
+const ARM_CAPTURE = `function(control, verifyLabel) {
+  ${POINTER_RECEIVER_RELATION}
+  const target = this;
+  const doc = target.ownerDocument;
+  if (doc.visibilityState !== 'visible' && doc.visibilityState !== 'hidden') return null;
+  const view = doc.defaultView;
+  const observer = new AbortController();
+  let pointerId;
+  let pressReceiver;
+  function onDown(event) {
+    if (!event.isTrusted || event.pointerType !== 'mouse' || !event.isPrimary || event.button !== 0) return;
+    observer.abort();
+    const receiver = event.composedPath()[0];
+    if (!bpReceivesPointer(target, receiver, control, verifyLabel)) return;
+    // Hold a pending capture on the proven receiver. If an application overrides
+    // it, hasPointerCapture exposes the change even for an inaccessible node.
+    receiver.setPointerCapture(event.pointerId);
+    if (!receiver.hasPointerCapture(event.pointerId)) return;
+    pointerId = event.pointerId;
+    pressReceiver = receiver;
+  }
+  view.addEventListener('pointerdown', onDown, {
+    capture: true,
+    signal: AbortSignal.any([observer.signal, AbortSignal.timeout(2000)])
+  });
+  return {
+    verify(receiver) {
+      if (pointerId === undefined) return false;
+      if (pressReceiver.hasPointerCapture(pointerId)) {
+        if (!bpReceivesPointer(target, pressReceiver, control, verifyLabel)) return false;
+        // The temporary capture has not been processed by another input event.
+        // Clear it so a normal release retains its native DOM hit behavior.
+        pressReceiver.releasePointerCapture(pointerId);
+        return true;
+      }
+      // A transfer is safe only if it names a receiver we have already proved.
+      return target.hasPointerCapture(pointerId) ||
+        receiver.hasPointerCapture(pointerId) || !!control?.hasPointerCapture(pointerId);
+    },
+    dispose() {
+      observer.abort();
+      if (pressReceiver?.hasPointerCapture(pointerId)) pressReceiver.releasePointerCapture(pointerId);
+    }
+  };
+}`;
+
 /** Verify the receiver from the top-level renderer, including any intervening frame owners. */
 export async function verifyPointerReceiver(
   send: Send,
   point: PointerPoint,
-  target: PointerTarget
+  target: PointerTarget,
+  capture?: PointerCaptureCheck
 ): Promise<void> {
-  const { result: visibility } = (await send('Runtime.callFunctionOn', {
+  const captureId = capture?.objectId;
+  const association = [
+    target.controlObjectId ? { objectId: target.controlObjectId } : { value: null },
+    { value: target.controlObjectId !== undefined },
+  ];
+  const arming = capture && !captureId;
+  const { result: visibility, exceptionDetails } = (await send('Runtime.callFunctionOn', {
     objectId: target.objectId,
-    functionDeclaration: 'function() { return this.ownerDocument.visibilityState; }',
-    returnByValue: true,
-  })) as { result?: { value?: string } };
-  if (visibility?.value !== 'visible' && visibility?.value !== 'hidden')
+    functionDeclaration: arming
+      ? ARM_CAPTURE
+      : 'function() { return this.ownerDocument.visibilityState; }',
+    ...(arming ? { arguments: association } : {}),
+    returnByValue: !arming,
+  })) as { result?: { value?: string; objectId?: string }; exceptionDetails?: unknown };
+  if (exceptionDetails)
+    throw new CapabilityError('pointer_receiver', 'Could not inspect the pointer receiver');
+  if (capture && arming) {
+    if (!visibility?.objectId)
+      throw new CapabilityError('pointer_receiver', 'Could not arm pointer capture verification');
+    capture.objectId = visibility.objectId;
+  } else if (visibility?.value !== 'visible' && visibility?.value !== 'hidden') {
     throw new CapabilityError('pointer_receiver', 'Cannot establish document visibility');
+  }
   const viewport = await getPointerViewport(send);
   if (
     point.x < 0 ||
@@ -111,29 +192,42 @@ export async function verifyPointerReceiver(
     throw new CapabilityError('pointer_receiver', 'Chrome returned no pointer receiver identity');
 
   if (!target.frameId || hit.frameId === target.frameId) {
-    if (hit.backendNodeId === target.backendNodeId && target.controlObjectId === undefined) return;
+    const exact =
+      hit.backendNodeId === target.backendNodeId && target.controlObjectId === undefined;
+    if (exact && !captureId) return;
     let actual: string | undefined;
     try {
-      const { object } = (await send('DOM.resolveNode', {
-        backendNodeId: hit.backendNodeId,
-        ...(target.contextId === undefined ? {} : { executionContextId: target.contextId }),
-      })) as { object?: { objectId?: string } };
-      actual = object?.objectId;
+      if (exact) {
+        actual = target.objectId;
+      } else {
+        const { object } = (await send('DOM.resolveNode', {
+          backendNodeId: hit.backendNodeId,
+          ...(target.contextId === undefined ? {} : { executionContextId: target.contextId }),
+        })) as { object?: { objectId?: string } };
+        actual = object?.objectId;
+      }
       if (actual) {
         const { result } = (await send('Runtime.callFunctionOn', {
           objectId: target.objectId,
-          functionDeclaration: `function(receiver, control, verifyLabel) {
+          functionDeclaration: `function(receiver, control, verifyLabel, capture) {
             ${POINTER_RECEIVER_RELATION}
-            return bpReceivesPointer(this, receiver, control, verifyLabel);
+            if (!bpReceivesPointer(this, receiver, control, verifyLabel)) return false;
+            return capture && !capture.verify(receiver) ? 'capture' : true;
           }`,
           arguments: [
             { objectId: actual },
-            target.controlObjectId ? { objectId: target.controlObjectId } : { value: null },
-            { value: target.controlObjectId !== undefined },
+            ...association,
+            captureId ? { objectId: captureId } : { value: null },
           ],
           returnByValue: true,
-        })) as { result?: { value?: boolean } };
+        })) as { result?: { value?: boolean | string } };
         if (result?.value === true) return;
+        if (result?.value === 'capture') {
+          throw new ActionabilityError(
+            'Pointer capture escaped the intended receiver',
+            'hitTarget'
+          );
+        }
       }
     } catch (error) {
       // An ancestor frame can supply the hit in a different JavaScript world.

@@ -1,5 +1,10 @@
 import { ActionabilityError } from '../../browser/actionability.ts';
-import { cancelPointerPress, verifyPointerReceiver } from '../../browser/pointer-receiver.ts';
+import {
+  cancelPointerPress,
+  disposePointerCapture,
+  type PointerCaptureCheck,
+  verifyPointerReceiver,
+} from '../../browser/pointer-receiver.ts';
 import { now as clockNow } from '../../runtime/clock.ts';
 import { decodeObject, jsonBoolean, jsonNumber, jsonString, parseJson } from '../../utils/json.ts';
 import { CapabilityError } from '../ports.ts';
@@ -308,17 +313,18 @@ export class OwnerPageBackend {
         const y = Math.round(facts.y + facts.height / 2);
         if (action.kind === 'click' || action.kind === 'hover') {
           const target = { objectId, backendNodeId: bound.backendNodeId };
-          const verifyReceiver = () =>
-            verifyPointerReceiver(this.send.bind(this), { x, y }, target);
+          const verifyReceiver = (capture?: PointerCaptureCheck) =>
+            verifyPointerReceiver(this.send.bind(this), { x, y }, target, capture);
           await verifyReceiver();
           await effect('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
           if (action.kind === 'click') {
             const current = await this.current(bound);
-            await verifyReceiver();
-            if (!current) return { ...receipt, reason: 'stale_evidence' };
+            const capture: PointerCaptureCheck = {};
             const cancel = async (): Promise<boolean> => {
               try {
-                await cancelPointerPress(this.send.bind(this));
+                if (this.context.cancelPointerPress)
+                  await this.context.cancelPointerPress(this.sessionId);
+                else await cancelPointerPress(this.send.bind(this));
                 receipt.inputEventsSent.push('Input.dispatchMouseEvent');
                 return true;
               } catch {
@@ -327,6 +333,8 @@ export class OwnerPageBackend {
             };
             let pressed = false;
             try {
+              await verifyReceiver(capture);
+              if (!current) return { ...receipt, reason: 'stale_evidence' };
               await effect('Input.dispatchMouseEvent', {
                 type: 'mousePressed',
                 x,
@@ -339,7 +347,7 @@ export class OwnerPageBackend {
                 receipt.reason = (await cancel()) ? 'stale_evidence' : 'pointer_cleanup_failed';
                 return receipt;
               }
-              await verifyReceiver();
+              await verifyReceiver(capture);
               await effect('Input.dispatchMouseEvent', {
                 type: 'mouseReleased',
                 x,
@@ -351,6 +359,8 @@ export class OwnerPageBackend {
               if ((pressed || receipt.dispatchState === 'unknown') && !(await cancel()))
                 return { ...receipt, reason: 'pointer_cleanup_failed' };
               throw error;
+            } finally {
+              await disposePointerCapture(this.send.bind(this), capture);
             }
           }
         } else if (action.kind === 'type' || action.kind === 'fill' || action.kind === 'press') {

@@ -440,6 +440,9 @@ export async function waitForNavigation(
     let sameDocument = false;
     let milestone: NavigationMilestone | undefined;
     let clientRedirectUrl: string | undefined;
+    let commandDispatched = false;
+    // null means the event stream no longer identifies one navigation we can stop.
+    const observedStarts = new Map<string, { loaderId: string; url: string } | null>();
 
     const close = () => {
       if (finished) return false;
@@ -551,6 +554,24 @@ export async function waitForNavigation(
     };
     const record = (event: NavigationEvent) => {
       if (frameId && frameId !== event.frameId) return;
+      // Observe target-wide loader changes even while milestones are buffered
+      // awaiting this attachment's command reply.
+      const observedStart = observedStarts.get(event.frameId);
+      if (options.onCancel && commandDispatched && observedStart !== null) {
+        if (event.kind === 'start') {
+          observedStarts.set(
+            event.frameId,
+            event.loaderId && (!observedStart || observedStart.loaderId === event.loaderId)
+              ? event
+              : null
+          );
+        } else if (
+          event.kind === 'sameDocument' ||
+          (event.kind === 'commit' && observedStart && event.loaderId !== observedStart.loaderId)
+        ) {
+          observedStarts.set(event.frameId, null);
+        }
+      }
       buffered.push(event);
       replay();
     };
@@ -584,9 +605,11 @@ export async function waitForNavigation(
         url: string;
         navigationType?: string;
       };
-      if (!navigationType?.toLowerCase().includes('samedocument')) {
-        record({ kind: 'start', frameId, loaderId, url });
+      if (navigationType?.toLowerCase().includes('samedocument')) {
+        if (options.onCancel && commandDispatched) observedStarts.set(frameId, null);
+        return;
       }
+      record({ kind: 'start', frameId, loaderId, url });
     });
     listen('Page.frameNavigated', (params) => {
       const frame = params['frame'] as
@@ -654,9 +677,20 @@ export async function waitForNavigation(
 
     if (signal) {
       const onAbort = () => {
+        // Chrome can announce a load before getFrameTree answers. Accept only a
+        // start on the pinned page target in that interval, never a child frame.
+        const mainFrame = frameId ?? options.targetId;
+        const observedStart = mainFrame ? observedStarts.get(mainFrame) : undefined;
+        const canStop =
+          observedStart &&
+          (navigateReply
+            ? observedStart.loaderId === navigateReply.loaderId
+            : expectedUrl &&
+              observedStart.loaderId !== initialLoader &&
+              matchesNavigationUrl(observedStart.url, expectedUrl));
         fail(signal.reason);
         const remaining = commandOptions().timeout;
-        if (remaining > 0) options.onCancel?.(remaining);
+        if (canStop && remaining > 0) options.onCancel?.(remaining);
       };
       signal.addEventListener('abort', onAbort, { once: true });
       cleanup.push(() => signal.removeEventListener('abort', onAbort));
@@ -688,6 +722,7 @@ export async function waitForNavigation(
           signal?.throwIfAborted();
           const budget = commandOptions();
           if (budget.timeout <= 0) return done(false);
+          commandDispatched = true;
           return trigger(budget, () => done(false));
         })
         .then((reply) => {

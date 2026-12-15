@@ -3,8 +3,12 @@ import { Page } from '../../src/browser/page.ts';
 import type { CDPClient, CDPSendOptions } from '../../src/cdp/client.ts';
 
 function navigationFixture(
-  navigate: (emit: (method: string, params: Record<string, unknown>) => void) => unknown,
-  frameTree?: Promise<unknown>
+  navigate: (
+    emit: (method: string, params: Record<string, unknown>) => void,
+    options?: CDPSendOptions
+  ) => unknown,
+  frameTree?: Promise<unknown>,
+  sessionId?: string
 ) {
   type Handler = (params: Record<string, unknown>) => void;
   const handlers = new Map<string, Handler>();
@@ -14,17 +18,18 @@ function navigationFixture(
       method: string,
       _params?: Record<string, unknown>,
       _sessionId?: string,
-      _options?: CDPSendOptions
+      options?: CDPSendOptions
     ) => {
       if (method === 'Page.getFrameTree') {
         return frameTree ?? { frameTree: { frame: { id: 'main', loaderId: 'old-loader' } } };
       }
-      if (method === 'Page.navigate' || method === 'Page.reload') return navigate(emit);
+      if (method === 'Page.navigate' || method === 'Page.reload') return navigate(emit, options);
       throw new Error(`Unexpected command ${method}`);
     }
   );
   const cdp = {
     send,
+    sessionId,
     on: (method: string, handler: Handler) => handlers.set(method, handler),
     off: (method: string) => handlers.delete(method),
   } as unknown as CDPClient;
@@ -49,6 +54,13 @@ const redirectStart = {
   loaderId: 'client-redirect-loader',
   navigationType: 'differentDocument',
 };
+
+function pendingNavigate(options?: CDPSendOptions): Promise<never> {
+  return new Promise((_, reject) => {
+    const signal = options?.signal;
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+}
 
 describe('Page navigation', () => {
   test('reload ignores a stale same-document event and waits for the new loader', async () => {
@@ -108,8 +120,15 @@ describe('Page navigation', () => {
   test('canceling an older goto leaves the newer navigation in flight', async () => {
     const bothDispatched = Promise.withResolvers<void>();
     let dispatched = 0;
-    const { page, send } = navigationFixture(() => {
-      if (++dispatched === 2) bothDispatched.resolve();
+    const { page, send } = navigationFixture((emit) => {
+      if (++dispatched === 2) {
+        emit('Page.frameStartedNavigating', {
+          frameId: 'main',
+          loaderId: result.loaderId,
+          url: `${destination}/newer`,
+        });
+        bothDispatched.resolve();
+      }
       return result;
     });
     const older = new AbortController();
@@ -125,6 +144,109 @@ describe('Page navigation', () => {
     newer.abort(new Error('newer navigation canceled'));
     await expect(second).rejects.toThrow('newer navigation canceled');
     expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(1);
+  });
+
+  test('canceling a pending command cannot stop a newer loader on another attachment', async () => {
+    const firstStarted = Promise.withResolvers<void>();
+    const first = navigationFixture(
+      (emit, options) => {
+        emit('Page.frameStartedNavigating', {
+          frameId: 'main',
+          loaderId: 'first',
+          url: destination,
+        });
+        firstStarted.resolve();
+        return pendingNavigate(options);
+      },
+      undefined,
+      'attachment-a'
+    );
+    const secondStarted = Promise.withResolvers<void>();
+    const second = navigationFixture(
+      (emit) => {
+        const start = { frameId: 'main', loaderId: 'second', url: destination };
+        first.emit('Page.frameStartedNavigating', start);
+        emit('Page.frameStartedNavigating', start);
+        secondStarted.resolve();
+        return { ...result, loaderId: 'second' };
+      },
+      undefined,
+      'attachment-b'
+    );
+
+    const controller = new AbortController();
+    const older = first.page.goto(destination, { signal: controller.signal, timeout: 1000 });
+    await firstStarted.promise;
+    const newer = second.page.goto(destination, { timeout: 1000 });
+    await secondStarted.promise;
+    controller.abort(new Error('older attachment canceled'));
+    await expect(older).rejects.toThrow('older attachment canceled');
+    second.emit('Page.lifecycleEvent', { ...load, loaderId: 'second' });
+    await newer;
+
+    expect(first.send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(
+      0
+    );
+    expect(first.handlers.size).toBe(0);
+  });
+
+  test('canceling stops an owned slow navigation while its command reply is pending', async () => {
+    const started = Promise.withResolvers<void>();
+    const { page, send } = navigationFixture((emit, options) => {
+      emit('Page.frameStartedNavigating', { frameId: 'main', loaderId: 'owned', url: destination });
+      started.resolve();
+      return pendingNavigate(options);
+    });
+    const controller = new AbortController();
+    const pending = page.goto(destination, { signal: controller.signal, timeout: 1000 });
+    await started.promise;
+    controller.abort(new Error('owned navigation canceled'));
+
+    await expect(pending).rejects.toThrow('owned navigation canceled');
+    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(1);
+  });
+
+  test.each([
+    'target-1',
+    'child',
+  ])('cancellation while frame metadata is pending checks the pinned target (%s)', async (frameId) => {
+    const started = Promise.withResolvers<void>();
+    const { page, send } = navigationFixture(
+      (emit, options) => {
+        emit('Page.frameStartedNavigating', { frameId, loaderId: 'pending', url: destination });
+        started.resolve();
+        return pendingNavigate(options);
+      },
+      new Promise(() => {})
+    );
+    const controller = new AbortController();
+    const pending = page.goto(destination, { signal: controller.signal, timeout: 1000 });
+    await started.promise;
+    controller.abort(new Error('navigation canceled before metadata'));
+    await expect(pending).rejects.toThrow('navigation canceled before metadata');
+    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(
+      frameId === 'target-1' ? 1 : 0
+    );
+  });
+
+  test('canceling without a matching main-frame loader only cancels the local wait', async () => {
+    const dispatched = Promise.withResolvers<void>();
+    const { page, send } = navigationFixture((emit, options) => {
+      emit('Page.frameStartedNavigating', {
+        frameId: 'main',
+        loaderId: 'other',
+        url: `${destination}/other`,
+      });
+      dispatched.resolve();
+      return pendingNavigate(options);
+    });
+    const controller = new AbortController();
+    const pending = page.goto(destination, { signal: controller.signal, timeout: 1000 });
+    await dispatched.promise;
+    controller.abort(new Error('navigation wait canceled'));
+
+    await expect(pending).rejects.toThrow('navigation wait canceled');
+    expect(send.mock.calls.filter(([method]) => method === 'Page.stopLoading')).toHaveLength(0);
   });
 
   test('batch cancellation reaches an armed navigation wait and stops later steps', async () => {

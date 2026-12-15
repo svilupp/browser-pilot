@@ -34,10 +34,10 @@ function budget(ctx: OperationContext) {
   return { timeout, signal: ctx.signal };
 }
 
-function isLocalChrome(browser: Browser): boolean {
+function localChromeBrowserPath(browser: Browser): string | undefined {
   try {
     const url = new URL(browser.wsUrl);
-    return (
+    if (
       browser.metadata?.['provider'] === 'generic' &&
       browser.metadata?.['ownership'] !== 'borrowed' &&
       url.protocol === 'ws:' &&
@@ -47,10 +47,12 @@ function isLocalChrome(browser: Browser): boolean {
       !url.password &&
       !url.search &&
       !url.hash
-    );
+    )
+      return url.pathname;
   } catch {
-    return false;
+    return undefined;
   }
+  return undefined;
 }
 
 async function removeStagedFiles(directory: string): Promise<void> {
@@ -112,19 +114,19 @@ class DownloadStaging {
     return directory;
   }
 
-  async close(): Promise<void> {
+  async close(cdp: CDPClient): Promise<void> {
     this.lifetime.abort();
     await this.ready.catch(() => {});
     let denied = !this.configured;
     try {
       // Keep late in-page downloads out of Chrome's ambient download directory.
       if (this.configured) {
-        if (!this.cdp.isConnected)
+        if (!cdp.isConnected)
           throw new CapabilityError(
             'download',
             'Chrome disconnected before confirming download cleanup'
           );
-        await this.cdp.send(
+        await cdp.send(
           'Browser.setDownloadBehavior',
           { behavior: 'deny', eventsEnabled: false },
           null,
@@ -144,7 +146,8 @@ class DownloadStaging {
 }
 
 interface BrowserDownloads {
-  owner: symbol;
+  cdp: CDPClient;
+  browserPath: string;
   staging?: DownloadStaging;
   closing?: Promise<void>;
   seenGuids: Set<string>;
@@ -152,10 +155,10 @@ interface BrowserDownloads {
 }
 
 const browsers = new WeakMap<CDPClient, BrowserDownloads>();
-const activeContexts = new Map<string, symbol>();
+const activeContexts = new Map<string, BrowserDownloads>();
 
 function closeStaging(state: BrowserDownloads, staging: DownloadStaging): Promise<void> {
-  state.closing ??= staging.close().then(
+  state.closing ??= staging.close(state.cdp).then(
     () => {
       state.staging = undefined;
       state.closing = undefined;
@@ -337,9 +340,11 @@ export function createNodeDownloadAdapter(options: NodeDownloadAdapterOptions): 
   return {
     async capture(request, ctx) {
       const cdp = ownedBrowser?.cdpClient;
+      const browserPath = localChromeBrowserPath(ownedBrowser);
       if (
         !cdp ||
-        !isLocalChrome(ownedBrowser) ||
+        !cdp.isConnected ||
+        !browserPath ||
         sessionScopeConnection(request.cdp) !== cdp ||
         !request.cdp.sessionId ||
         !cdp.hasSession(request.cdp.sessionId) ||
@@ -393,16 +398,49 @@ export function createNodeDownloadAdapter(options: NodeDownloadAdapterOptions): 
         );
 
       let state = browsers.get(cdp);
-      if (!state) {
-        state = { owner: Symbol(), seenGuids: new Set(), uncertainFrames: new Set() };
-        browsers.set(cdp, state);
-      }
-      const previous = state.staging;
-      if (previous && previous.contextId !== defaultBrowserContextId)
+      if (state?.staging && state.staging.contextId !== defaultBrowserContextId)
         throw new CapabilityError(
           'download',
           'Owned Chrome context changed during download staging'
         );
+
+      const reserved = activeContexts.get(defaultBrowserContextId);
+      if (reserved && reserved !== state) {
+        if (
+          reserved.cdp.isConnected ||
+          reserved.browserPath !== browserPath ||
+          reserved.staging?.frames.size !== 0
+        )
+          throw new CapabilityError(
+            'download',
+            'Another download may belong to this frame or context'
+          );
+
+        const cleanupBudget = budget(ctx);
+        if (!cdp.isConnected)
+          throw new CapabilityError('download', 'Chrome disconnected before download cleanup');
+        // Retain the abandoned staging and frame history under the verified connection.
+        if (state) {
+          for (const frame of state.uncertainFrames) reserved.uncertainFrames.add(frame);
+          for (const guid of state.seenGuids) reserved.seenGuids.add(guid);
+        }
+        browsers.delete(reserved.cdp);
+        reserved.cdp = cdp;
+        state = reserved;
+        browsers.set(cdp, state);
+        if (state.closing)
+          await withinBudget(
+            state.closing.catch(() => {}),
+            cleanupBudget
+          );
+      }
+      if (!state) {
+        state = { cdp, browserPath, seenGuids: new Set(), uncertainFrames: new Set() };
+        browsers.set(cdp, state);
+      }
+      if (!cdp.isConnected || state.cdp !== cdp)
+        throw new CapabilityError('download', 'Chrome disconnected before download cleanup');
+      const previous = state.staging;
       if (previous?.frames.size === 0) {
         const cleanupBudget = budget(ctx);
         await withinBudget(closeStaging(state, previous), cleanupBudget);
@@ -410,7 +448,9 @@ export function createNodeDownloadAdapter(options: NodeDownloadAdapterOptions): 
       budget(ctx);
       const owner = activeContexts.get(defaultBrowserContextId);
       if (
-        (owner && owner !== state.owner) ||
+        !cdp.isConnected ||
+        state.cdp !== cdp ||
+        (owner && owner !== state) ||
         state.staging?.frames.has(frameId) ||
         state.uncertainFrames.has(frameId)
       )
@@ -421,7 +461,7 @@ export function createNodeDownloadAdapter(options: NodeDownloadAdapterOptions): 
 
       state.staging ??= new DownloadStaging(cdp, defaultBrowserContextId);
       const staging = state.staging;
-      activeContexts.set(defaultBrowserContextId, state.owner);
+      activeContexts.set(defaultBrowserContextId, state);
       staging.frames.add(frameId);
       let captured = false;
       try {
