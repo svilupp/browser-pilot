@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.0] - 2026-12-15
+
+### Added
+
+- [`bp live`](docs/cli.md#live-preview) gets private preview links on demand for Cloudflare Chromium, Browserbase and Browser Use. Cloudflare defaults to read-only.
 
 ### Breaking changes
 
@@ -8,12 +12,6 @@
   is uncertain. Dangerous actions require positive outcome evidence. Snapshot refs
   may be absent, strict refs require record scope, and downloads require a host
   adapter. ([#40](https://github.com/svilupp/browser-pilot/pull/40))
-
-## [0.10.0] - 2026-12-15
-
-### Added
-
-- [`bp live`](docs/cli.md#live-preview) gets private preview links on demand for Cloudflare Chromium, Browserbase and Browser Use. Cloudflare defaults to read-only.
 
 ## [0.9.0] - 2026-11-26
 
