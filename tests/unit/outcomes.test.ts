@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { evaluateOutcome } from '../../src/actions/conditions.ts';
+import { prepareObservation } from '../../src/actions/observation.ts';
 import type { Page } from '../../src/browser/page.ts';
 
 function createMockPage(options: { url?: string; text?: string; waitForResult?: boolean } = {}) {
@@ -19,6 +20,61 @@ function createMockPage(options: { url?: string; text?: string; waitForResult?: 
     },
   } as unknown as Page;
 }
+
+// ---------------------------------------------------------------------------
+// Observation window
+// ---------------------------------------------------------------------------
+
+describe('observation with a failure guard', () => {
+  it('keeps a confirmed transition when there is no time for another complete read', async () => {
+    let value = 'Idle';
+    let reads = 0;
+    const page = createMockPage();
+    page.text = async () => {
+      if (value === 'Saved') {
+        reads++;
+        await Bun.sleep(70);
+      }
+      return value;
+    };
+    const observation = prepareObservation(
+      page,
+      {
+        dangerous: true,
+        observeTimeoutMs: 140,
+        pollInterval: 40,
+        expectAll: [{ kind: 'textChanges', selector: '#order-42', from: 'Idle', to: 'Saved' }],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    await observation.observer.capture();
+    value = 'Saved';
+    const result = await observation.observe(Infinity, true);
+    expect(result.outcome?.outcomeStatus).toBe('success');
+    expect(result.observation.incomplete).toBe(false);
+    expect(reads).toBe(1);
+  });
+
+  it('a later explicit rejection still wins over a successful sample', async () => {
+    let reads = 0;
+    const page = createMockPage({ text: 'Saved' });
+    page.url = async () => (++reads === 1 ? 'https://example.com/' : 'https://example.com/error');
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 500,
+        pollInterval: 5,
+        expectAll: [{ kind: 'textAppears', text: 'Saved' }],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(result.outcome?.outcomeStatus).toBe('failed');
+    expect(result.observation.samples).toBe(2);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // hasOutcomeConditions behavior (through evaluateOutcome)

@@ -146,6 +146,7 @@ export function prepareObservation(
       const interval = options.pollInterval ?? DEFAULT_POLL_INTERVAL_MS;
       const failIf = options.failIf ?? [];
       let samples = 0;
+      let completedReadMs = 0;
       let outcome: Outcome | undefined;
       const networkMayChangeVerdict = (conditions: Condition[]) => {
         const network = conditions.filter((c) => c.kind === 'networkResponse');
@@ -161,7 +162,16 @@ export function prepareObservation(
         await sleepWithinDeadline(timeout, deadline, signal);
       }
       while (sample && hasConditions && remainingTime(deadline) > 0 && !signal?.aborted) {
+        // A success with a failure guard keeps the window open. Don't start
+        // another browser read if the remaining budget cannot fit a complete
+        // sample. Keep listening for terminal network evidence until expiry.
+        const remaining = remainingTime(deadline);
+        if (outcome?.outcomeStatus === 'success' && remaining <= completedReadMs) {
+          await sleepWithinDeadline(remaining, deadline, signal);
+          continue;
+        }
         samples++;
+        const sampleStart = clockNow();
         outcome = await evaluateOutcome(page, {
           ...options,
           ...context,
@@ -173,6 +183,8 @@ export function prepareObservation(
           timeout === 0
         )
           break;
+        if (outcome.outcomeStatus === 'success')
+          completedReadMs = Math.max(completedReadMs, 1, clockNow() - sampleStart);
         if (!(await sleepWithinDeadline(interval, deadline, signal))) break;
       }
 
