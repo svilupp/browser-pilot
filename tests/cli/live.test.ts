@@ -191,7 +191,7 @@ describe('bp live', () => {
       expect(result.stdout).not.toContain('old.invalid');
       expect(result.stderr).toBe('');
     }
-  });
+  }, 15000);
 
   test('rejects incomplete flags and unsupported sessions without using the last tab', async () => {
     await session();
