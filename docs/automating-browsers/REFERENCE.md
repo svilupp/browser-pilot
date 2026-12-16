@@ -10,7 +10,6 @@ For simple, reusable, low-cost automation on top of browser-pilot, use the compa
 - Inspect page state: `snapshot`, `page`, `forms`, `text`, `diagnose`
 - Act in the browser: `exec`, `run`
 - Select an exact tab: `use-target`
-- Watch a cloud browser with [`bp live -s <name>`](../cli.md#live-preview). Use the initial Cloudflare Chromium tab for a read-only preview. Background tabs can stream blank frames. Browserbase and Browser Use require `--interactive`.
 - Capture a manual demo: `record`
 - Analyze behavior over time: `trace`
 - Exercise voice/media: `audio`
@@ -334,6 +333,9 @@ engine. Provider authentication differs from page Cloudflare Access auth.
 Node header handshakes use the optional `ws` peer; Bun native transport has an
 unresolved compressed-socket diagnostic failure. See the repository's
 `docs/cloudflare-validation.md` before claiming engine support.
+
+If the user asks to watch, check which access the existing session supports before
+generating a private link. See the [live preview reference](../cli.md#live-preview).
 
 Reusable workflows belong in Flightplan. `[config.connect] mode = "hosted"`
 acquires an owned Cloudflare browser; `mode = "session"` needs a host acquirer,

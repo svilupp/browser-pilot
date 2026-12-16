@@ -128,52 +128,7 @@ payment support. See the [provider guide](providers.md#cloudflare-browser-run),
 - `bp diagnose`: debug missing selectors or targeting failures
 - `bp exec` / `bp run`: act in the browser
 - `bp use-target`: explicitly switch a session to a known tab
-- `bp live` prints a [private preview link](#live-preview) for a cloud session
 - `bp trace`: inspect time-based behavior
-
-## Live preview
-
-Use `bp live` to watch an existing cloud browser while automation runs. With no
-`-s`, it uses the most recently active session. Plain output is a single URL.
-`--json` includes `url`, `sessionId`, `provider`, `access`, `mode` and, when
-supported, `targetId` and `expiresInSeconds`.
-
-```sh
-bp connect --provider cloudflare --name shop
-bp exec -s shop '{"action":"goto","url":"https://example.com"}'
-bp live -s shop                                  # Read-only link for the pinned tab
-bp live -s shop --mode full --expires-in 120      # Browser with all open tabs
-bp live -s shop --interactive --json              # Allow control
-bp close -s shop                                 # End the owned session when done
-```
-
-| Provider | Scope | Access | `--expires-in` in seconds |
-| --- | --- | --- | --- |
-| [Cloudflare Chromium](https://developers.cloudflare.com/browser-run/features/live-view/) | `tab` (default), `full`, `devtools` | Read-only unless `--interactive` | 60–3600, default 300 |
-| [Browserbase](https://docs.browserbase.com/reference/api/session-live-urls) | `tab` (default), `devtools` | Requires `--interactive` | 60–21600, default 300 |
-| [Browser Use](https://docs.browser-use.com/cloud/api-v2/browsers/get-browser-session) | Entire session | Requires `--interactive` | Provider-managed |
-
-For Cloudflare and Browserbase, use `bp targets -s shop` to find a different tab,
-then `bp live -s shop --target-id <id>` to preview it without changing the session's
-pinned tab. **If Cloudflare shows a blank preview**, check whether the target is
-a background tab. In live testing, a background tab created with `--new-tab`
-showed its title but streamed no frames. Navigating the initial tab as shown
-above worked in both read-only and interactive modes. `bp live` never activates a tab.
-
-Browser Use accepts no target, mode or expiry override. Local Chrome,
-generic endpoints and connection-bound Kitesurf sessions have no supported
-viewer in this command. Use `bp screenshot` for a still image.
-
-The command contacts the provider API directly. Supply the same Cloudflare
-credential pair, `BROWSERBASE_API_KEY` or `BROWSER_USE_API_KEY` to the invoking
-process. For a separate dotenv file, put `--env-file <path>` before the command.
-`bp connect` and `bp list` show a `liveViewCommand` hint without fetching a link.
-
-**Treat the URL as a credential.** Even read-only access exposes the page.
-Interactive viewers can act alongside automation, so pause automation before
-handing over control. Generating a link does not pause automation or extend the
-browser lifetime. Cloudflare's expiry is the deadline to connect. An established
-viewer can remain connected until the browser session ends.
 
 ## Inspect
 
@@ -594,7 +549,6 @@ Core session commands:
 
 - `bp connect`
 - `bp list`
-- `bp live`
 - `bp close`
 - `bp clean`
 - `bp daemon`
@@ -615,6 +569,46 @@ bp daemon stop --daemon-id <id>
 browser fingerprint before trusting a live PID. If a registered daemon is
 unresponsive, inspect the PID first and pass `--force` only when you intend to
 signal it without that identity proof.
+
+### Live preview
+
+Use `bp live` only when the user asks to watch and the existing session's provider
+supports the requested access. Without `-s`, the command selects the most recently
+active session. Plain output is a single URL.
+`--json` includes `url`, `sessionId`, `provider`, `access`, `mode` and, when
+supported, `targetId` and `expiresInSeconds`.
+
+For example, `bp live -s shop` returns a read-only link to the pinned tab of an
+existing Cloudflare Chromium session.
+
+| Provider | Scope | Access | `--expires-in` in seconds |
+| --- | --- | --- | --- |
+| [Cloudflare Chromium](https://developers.cloudflare.com/browser-run/features/live-view/) | `tab` (default), `full`, `devtools` | Read-only unless `--interactive` | 60–3600, default 300 |
+| [Browserbase](https://docs.browserbase.com/reference/api/session-live-urls) | `tab` (default), `devtools` | Interactive only | 60–21600, default 300 |
+| [Browser Use](https://docs.browser-use.com/cloud/api-v2/browsers/get-browser-session) | Entire session | Interactive only | Provider-managed |
+
+Pass `--interactive` only if the user also asks to control the browser.
+
+For Cloudflare, `--json` reports a shorter expiry if the service confirms one.
+Otherwise it reports the requested duration.
+
+For Cloudflare and Browserbase, use `bp targets -s shop` to find a different tab,
+then `bp live -s shop --target-id <id>` to preview it without changing the session's
+pinned tab. If a Cloudflare background tab streams blank frames, try previewing
+the initial tab.
+
+Browser Use accepts no target, mode or expiry override. Local Chrome,
+generic endpoints and connection-bound Kitesurf sessions have no supported
+viewer in this command. Use `bp screenshot` for a still image.
+
+The command contacts the provider API directly. Supply the same Cloudflare
+credential pair, `BROWSERBASE_API_KEY` or `BROWSER_USE_API_KEY` to the invoking
+process. For a separate dotenv file, put `--env-file <path>` before the command.
+
+**Treat the URL as a credential.** Even read-only access exposes the page.
+Pause automation before handing over control. Generating a link does not pause
+automation or extend the browser lifetime. Cloudflare's expiry is the deadline
+to connect. An established viewer can remain connected until the session ends.
 
 ## Routing summary
 

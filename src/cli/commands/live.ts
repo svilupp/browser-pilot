@@ -6,15 +6,15 @@ import { output } from '../output.ts';
 import type { SessionData } from '../session.ts';
 
 const LIVE_HELP = `
-bp live - Print a private live preview URL for an existing cloud browser
+bp live - Get a private viewer link on request for a supported cloud session
 
 Usage:
   bp live [-s <session>] [--mode tab|full|devtools] [--target-id <id>]
           [--expires-in <seconds>] [--interactive] [--json]
 
   Cloudflare Chromium   Read-only by default. Supports tab, full and devtools.
-  Browserbase           Requires --interactive. Supports tab and devtools.
-  Browser Use           Requires --interactive. Session-wide, provider-managed expiry.
+  Browserbase           Interactive only. Supports tab and devtools.
+  Browser Use           Interactive only. Session-wide, provider-managed expiry.
 
 Options:
   -s, --session <id>     Session to view (default: most recent)
@@ -22,21 +22,16 @@ Options:
   --mode <mode>          tab (default), full (all tabs) or devtools
   --expires-in <seconds> Link lifetime, default 300. Cloudflare 60–3600,
                          Browserbase 60–21600. Does not extend the session.
-  --interactive          Allow the viewer to control the browser
+  --interactive          Allow control if the user explicitly requests it
   --json                 Include provider, session, scope and access in JSON
   -h, --help             Show this help
 
 Uses provider credentials from the environment. Plain output is the URL alone.
 Treat it as a credential. Anyone with the link can see the page.
-Cloudflare expiry only limits when a viewer can connect. Background tabs can
-stream blank frames. For a new session, navigate the initial tab with bp exec.
+Cloudflare expiry sets the deadline for a viewer to connect.
 
-Examples:
-  bp connect --provider cloudflare --name shop
-  bp exec -s shop '{"action":"goto","url":"https://example.com"}'
+Example for an existing Cloudflare Chromium session:
   bp live -s shop
-  bp live -s shop --mode full --expires-in 120 --json
-  bp live -s shop --interactive
 `.trimEnd();
 
 function parseLiveArgs(args: string[]): LiveViewOptions {
@@ -67,16 +62,6 @@ function isKitesurf(session: SessionData): boolean {
     session.metadata?.['detectedEngine'] === 'kitesurf' ||
     session.cloudflareRequest?.provider === 'cloudflare:kitesurf'
   );
-}
-
-/** Local discovery only. Never fetch a signed URL during connect or list. */
-export function liveViewHint(session: SessionData): string | undefined {
-  if (!session.providerSessionId) return;
-  const command = `bp live -s ${session.id}`;
-  if (session.provider === 'browser-use') return `${command} --interactive`;
-  if (!session.targetId) return;
-  if (session.provider === 'browserbase') return `${command} --interactive`;
-  return session.provider === 'cloudflare' && !isKitesurf(session) ? command : undefined;
 }
 
 export async function liveCommand(

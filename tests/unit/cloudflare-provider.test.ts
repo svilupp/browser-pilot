@@ -214,6 +214,17 @@ describe('Cloudflare live view', () => {
     });
   });
 
+  test('reports a shorter confirmed admission window and rejects invalid confirmations', async () => {
+    const response = (expiresInMs: unknown) =>
+      Response.json({ ...reply, options: { ...reply.options, expiresInMs } });
+    const { p } = provider([response(60000)]);
+    expect((await p.getLiveView('id', { targetId: 'tab-2' })).expiresInSeconds).toBe(60);
+    for (const value of [null, '60000', 0, 59999, 60500, 301000]) {
+      const { p: invalid } = provider([response(value)]);
+      await expect(invalid.getLiveView('id', { targetId: 'tab-2' })).rejects.toThrow('expiry');
+    }
+  });
+
   test('only explicit interactive requests omit the guardrail', async () => {
     const { p, calls } = provider([
       Response.json({

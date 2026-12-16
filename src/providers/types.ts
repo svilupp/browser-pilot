@@ -78,7 +78,7 @@ export interface LiveView {
   mode: 'tab' | 'full' | 'devtools' | 'session';
   /** The requested CDP page, absent for a session-wide viewer. */
   targetId?: string;
-  /** Requested expiry. Cloudflare applies it to starting the viewer connection. */
+  /** Link expiry in seconds. For Cloudflare, this is the window to start a viewer connection. */
   expiresInSeconds?: number;
 }
 

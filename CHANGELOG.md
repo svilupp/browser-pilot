@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.1] - 2026-12-16
+
+### Changed
+
+- `bp connect` and `bp list` no longer suggest a viewer link or include
+  `liveViewCommand` in JSON. The viewer remains available on request.
+
+### Fixed
+
+- `bp live --json` reports the shorter admission window when a Cloudflare endpoint confirms one.
+
 ## [0.10.0] - 2026-12-15
 
 ### Added

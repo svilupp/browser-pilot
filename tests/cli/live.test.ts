@@ -121,6 +121,22 @@ describe('bp live', () => {
     expect(await readFile(record, 'utf8')).toBe(before);
   });
 
+  test('reports the confirmed Cloudflare expiry in JSON without saving the link', async () => {
+    await session();
+    const before = await readFile(record, 'utf8');
+    await writeFile(
+      mock,
+      `globalThis.fetch = async () => Response.json({
+        id: 'pinned', options: {mode: 'tab', guardrails: {mode: 'readonly'}, expiresInMs: 60000},
+        devtoolsFrontendUrl: 'https://live.browser.run/ui/view?mode=tab&jwt=synthetic'
+      });`
+    );
+    const result = await cli('live', '-s', 'shop', '--json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).expiresInSeconds).toBe(60);
+    expect(await readFile(record, 'utf8')).toBe(before);
+  });
+
   test('requires explicit permission for providers with interactive links', async () => {
     for (const provider of ['browserbase', 'browser-use'] as const) {
       await session({ provider });
@@ -144,9 +160,18 @@ describe('bp live', () => {
     expect(JSON.parse(await readFile(record, 'utf8')).metadata).toEqual({ status: 'active' });
   });
 
-  test('help and session discovery show commands without legacy viewer links', async () => {
+  test('keeps preview links and prompts out of routine session discovery', async () => {
     expect((await cli('help', 'live')).stdout).toContain('--interactive');
-    expect((await cli('list', '--help')).stdout).toContain('bp live');
+    const rootHelp = await cli('--help');
+    expect(rootHelp.stdout.match(/\blive\b/g)).toHaveLength(1);
+    expect(rootHelp.stdout).toContain(
+      'Private viewer link on request for supported cloud sessions'
+    );
+    for (const args of [['quickstart'], ['list', '--help'], ['connect', '--help']]) {
+      const result = await cli(...args);
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain('bp live');
+    }
     await session({
       provider: 'browser-use',
       metadata: { liveUrl: 'https://old.invalid', debugUrl: 'https://old.invalid' },
@@ -154,12 +179,15 @@ describe('bp live', () => {
     for (const args of [
       ['list'],
       ['list', '--json'],
+      ['list', '--info'],
       ['list', '--info', '--json'],
+      ['connect', '--resume', 'shop'],
       ['connect', '--resume', 'shop', '--json'],
     ]) {
       const result = await cli(...args);
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain('bp live -s shop --interactive');
+      expect(result.stdout).not.toContain('bp live');
+      expect(result.stdout).not.toContain('liveViewCommand');
       expect(result.stdout).not.toContain('old.invalid');
       expect(result.stderr).toBe('');
     }

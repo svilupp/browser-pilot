@@ -192,6 +192,17 @@ export class CloudflareProvider implements Provider {
       isRecord(guardrails) && guardrails['mode'] === 'readonly' ? 'readonly' : 'interactive';
     if (confirmedAccess !== access)
       throw new Error('Cloudflare did not confirm the requested live view access');
+    const expiry = confirmed['expiresInMs'];
+    if (expiry !== undefined) {
+      if (
+        typeof expiry !== 'number' ||
+        expiry % 1000 !== 0 ||
+        expiry < 60000 ||
+        expiry > page.expiresInSeconds * 1000
+      )
+        throw new Error('Cloudflare returned an invalid live view expiry');
+      page.expiresInSeconds = expiry / 1000;
+    }
     return {
       ...page,
       access,

@@ -5,8 +5,8 @@ browser-pilot supports multiple browser providers. Choose based on your use case
 | Provider | Best For | Pros | Cons |
 |----------|----------|------|------|
 | Generic | Development, local testing | Free, works locally, fastest | Must manage Chrome |
-| Cloudflare Chromium | Cloud automation | Read-only or interactive live preview, reusable allocations | Requires a Browser Run token |
-| Browser Use | Production, AI agents (recommended cloud) | CAPTCHA solving, anti-detect, residential proxies in 195+ countries, live viewer | Requires account |
+| Cloudflare Chromium | Cloud automation | Reusable allocations | Requires a Browser Run token |
+| Browser Use | Production, AI agents (recommended cloud) | CAPTCHA solving, anti-detect, residential proxies in 195+ countries | Requires account |
 | BrowserBase | Production | Managed, scalable, session recording | Requires account |
 | Browserless | Simple automation | Simple API, good free tier | Fewer features |
 
@@ -29,9 +29,6 @@ const browser = await connect({
   provider: 'browser-use',
   apiKey: process.env.BROWSER_USE_API_KEY,
 });
-
-// Keep this URL private. Anyone who receives it may control the browser.
-const liveUrl = browser.metadata?.['liveUrl'];
 ```
 
 ### Proxy Options
@@ -436,7 +433,8 @@ interface ConnectOptions {
 
 ### Live preview links
 
-Use [`bp live`](cli.md#live-preview) from the CLI. In code, call
+If the user asks to watch a supported session, [`bp live`](cli.md#live-preview)
+can generate a private link. In code, call
 `getLiveView` on a provider with the existing provider session ID.
 This operation does not allocate a browser, attach to CDP or switch tabs.
 
@@ -454,8 +452,8 @@ if (provider.getLiveView && browser.sessionId) {
 }
 ```
 
-Cloudflare defaults to a read-only tab. Request `interactive: true` for a
-viewer that can control the browser. Browserbase requires both an exact
+Cloudflare defaults to a read-only tab. Set `interactive: true` only if the user
+requests control. Browserbase requires both an exact
 `targetId` and `interactive: true`. Browser Use accepts only `{ interactive: true }`
 and returns its existing session-wide viewer. Direct library connections may
 also expose `metadata.liveUrl` or `metadata.debugUrl`. Keep these out of logs.
