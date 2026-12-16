@@ -47,7 +47,6 @@ import {
   updateSession,
   withoutViewerUrls,
 } from '../session.ts';
-import { liveViewHint } from './live.ts';
 
 const CONNECT_HELP = `
 bp connect - Create or resume a browser session
@@ -141,7 +140,7 @@ Examples:
   bp connect --record                            # Connect with session-level recording
   bp connect --new-tab --page-url https://example.com
   bp connect --no-daemon                         # Connect without daemon (file-based only)
-  bp connect --provider cloudflare --name shop   # Preview with bp live -s shop
+  bp connect --provider cloudflare --name shop
   bp connect --provider browser-use                              # UK proxy (default)
   bp connect --provider browser-use --proxy-country de           # German proxy
   bp connect --provider browser-use --proxy-country null         # No proxy
@@ -153,8 +152,6 @@ Likely next commands:
   bp exec -s dev '{"action":"goto","url":"https://example.com"}'
   bp snapshot -i -s dev
   bp text -s dev
-  bp live -s shop                  # Cloudflare read-only preview
-  bp live -s shop --interactive    # Allow control (also Browserbase and Browser Use)
 `.trimEnd();
 
 interface ConnectOptions {
@@ -390,7 +387,6 @@ export async function connectCommand(
         resumed: true,
         sessionId: session.id,
         provider: session.provider,
-        liveViewCommand: liveViewHint(session),
         currentUrl: session.currentUrl,
         recording: !!session.metadata?.record,
         transport: session.transport?.mode ?? (session.daemon ? 'daemon' : 'direct'),
@@ -903,7 +899,6 @@ export async function connectCommand(
         success: true,
         sessionId,
         provider,
-        liveViewCommand: liveViewHint(session),
         currentUrl,
         recording: !!recordSettings,
         transport: daemonResult ? 'daemon' : 'direct',

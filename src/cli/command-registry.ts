@@ -13,11 +13,6 @@ export interface CLIRouteGroup {
 export const CLI_COMMANDS: readonly CLICommandMeta[] = [
   { name: 'quickstart', description: 'Getting started guide', showInRootHelp: true },
   { name: 'connect', description: 'Create or resume a browser session', showInRootHelp: true },
-  {
-    name: 'live',
-    description: 'Print a private live preview URL for a cloud session',
-    showInRootHelp: true,
-  },
   { name: 'exec', description: 'Execute high-level actions', showInRootHelp: true },
   { name: 'eval', description: 'Run raw JavaScript as an escape hatch', showInRootHelp: true },
   { name: 'snapshot', description: 'Inspect current page with refs', showInRootHelp: true },
@@ -52,6 +47,11 @@ export const CLI_COMMANDS: readonly CLICommandMeta[] = [
   { name: 'list', description: 'List sessions', showInRootHelp: true },
   { name: 'close', description: 'Close session', showInRootHelp: true },
   { name: 'clean', description: 'Clean old sessions and artifacts', showInRootHelp: true },
+  {
+    name: 'live',
+    description: 'Private viewer link on request for supported cloud sessions',
+    showInRootHelp: true,
+  },
   { name: 'actions', description: 'Complete action reference', showInRootHelp: true },
 ] as const;
 
@@ -65,10 +65,6 @@ export const CLI_ROUTE_GROUPS: readonly CLIRouteGroup[] = [
   {
     label: 'Act in the browser',
     commands: ['exec', 'run'],
-  },
-  {
-    label: 'Watch a cloud browser',
-    commands: ['live'],
   },
   {
     label: 'Capture a workflow or video',

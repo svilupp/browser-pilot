@@ -35,7 +35,6 @@ status block and a temporary log path; failures print the captured diagnostics.
 | Inspect page state | `snapshot`, `page`, `forms`, `text`, `targets`, `diagnose` |
 | Review structured state | `review`, `delta` |
 | Act in the browser | `exec`, `run` |
-| Watch a cloud session | [`live`](docs/cli.md#live-preview) |
 | Capture a human workflow | `record` |
 | Analyze behavior over time | `trace` |
 | Inject protocol traffic | `emit` |

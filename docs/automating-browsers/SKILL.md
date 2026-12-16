@@ -30,7 +30,6 @@ An uncertain action requires reconciliation before another controller can act. S
 5. Analyze time-based behavior: `bp trace`
 6. Exercise voice/media or browser conditions: `bp audio`, `bp env`
 7. Use page-provided tools: `bp webmcp status|list|call`
-8. Watch a cloud session with [`bp live -s <name>`](../cli.md#live-preview). Check `bp list` for the supported command. Treat the URL as a credential and request `--interactive` only when the viewer may control the browser.
 
 ## If the task is...
 

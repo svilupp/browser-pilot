@@ -48,11 +48,6 @@ bp record -s demo --profile automation -f ./artifacts/demo.recording.json
 # perform the flow manually, then stop with Ctrl+C
 ```
 
-To watch a Cloudflare Chromium demo, run [`bp live -s demo`](../cli.md#live-preview)
-in another terminal. Navigate the initial tab for a working stream. Only request
-`--interactive` for an operator who should control the browser. Keep the link
-out of recordings and logs.
-
 Use a profile that matches the job:
 
 - `automation`
