@@ -42,7 +42,12 @@ import {
   waitForReady as waitForReadyStrategy,
 } from '../wait/index.ts';
 import { pollSelectors } from '../wait/strategies.ts';
-import { ActionDispatch, actionObservers } from './action-dispatch.ts';
+import {
+  ActionDispatch,
+  actionObservers,
+  getActionReceiptCapture,
+  mergeActionReceipts,
+} from './action-dispatch.ts';
 import { ActionabilityError, ensureActionable } from './actionability.ts';
 import { CapabilityCache } from './capabilities.ts';
 import { computeDelta, type DeltaResult, extractPageState, type PageState } from './delta.ts';
@@ -794,9 +799,9 @@ export class Page {
       if (group) {
         void this.cdp.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => {});
       }
-      this._lastActionReceipt = {
-        ...dispatch.toReceipt(),
-      };
+      this._lastActionReceipt = dispatch.toReceipt();
+      const capture = getActionReceiptCapture(options);
+      if (capture) capture.receipt = mergeActionReceipts(capture.receipt, dispatch.toReceipt());
     }
   }
 

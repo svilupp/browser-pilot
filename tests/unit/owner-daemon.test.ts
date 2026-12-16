@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { CDPClient } from '../../src/cdp/client.ts';
 import { createCDPClientFromTransport } from '../../src/cdp/client.ts';
 import { type DaemonIdentity, startDaemonServer } from '../../src/daemon/server.ts';
@@ -94,6 +94,16 @@ test('unknown remote result survives daemon restart and cannot silently reacquir
   await open(f.path, f.cdp);
   const b = await client(f.path);
   await expect(b.send('daemon.acquireLease')).rejects.toThrow('reconciliation');
+});
+
+test('unfinished owner work blocks a daemon on a replacement socket', async () => {
+  const f = fixture((async () => ({})) as CDPClient['send']);
+  const ownerJournalPath = `${f.path}.owner-pending`;
+  writeFileSync(ownerJournalPath, '{}', { mode: 0o600 });
+  const replacement = join(dirname(f.path), 'replacement.sock');
+  await open(replacement, f.cdp, { ownerJournalPath });
+  const next = await client(replacement);
+  await expect(next.send('daemon.acquireLease')).rejects.toThrow('reconciliation');
 });
 
 test('disconnect between gesture messages quarantines the whole logical operation', async () => {

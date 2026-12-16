@@ -2,7 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { shouldRetry } from '../../src/actions/conditions.ts';
 import { BatchExecutor } from '../../src/actions/executor.ts';
 import { validateSteps } from '../../src/actions/validate.ts';
-import { ActionDispatch, actionObservers } from '../../src/browser/action-dispatch.ts';
+import {
+  ActionDispatch,
+  type ActionReceiptCapture,
+  actionObservers,
+  getActionReceiptCapture,
+} from '../../src/browser/action-dispatch.ts';
 import type { Page } from '../../src/browser/page.ts';
 import { Page as RealPage } from '../../src/browser/page.ts';
 import type { ActionReceipt } from '../../src/browser/types.ts';
@@ -20,23 +25,16 @@ function receipt(
 }
 
 function createExecutorPage(options: {
-  click?: (page: ReturnType<typeof createExecutorPage>) => Promise<void>;
+  click?: (capture: ActionReceiptCapture) => Promise<void>;
   text?: string;
 }) {
   const calls: string[] = [];
-  let lastReceipt: ActionReceipt | undefined;
   let text = options.text ?? 'pending';
 
   const page = {
     calls,
     targetId: 'test-target',
     cdpClient: {},
-    getLastActionReceipt() {
-      return lastReceipt;
-    },
-    resetLastActionReceipt() {
-      lastReceipt = undefined;
-    },
     resetLastActionPosition() {},
     getLastMatchedSelector() {
       return '#action';
@@ -57,11 +55,9 @@ function createExecutorPage(options: {
         await observer.capture();
         observer.arm();
       }
-      if (options.click) {
-        await options.click(page);
-        return true;
-      }
-      lastReceipt = receipt('dispatched', ['mousePressed', 'mouseReleased']);
+      const capture = getActionReceiptCapture(actionOptions)!;
+      if (options.click) await options.click(capture);
+      else capture.receipt = receipt('dispatched', ['mousePressed', 'mouseReleased']);
       return true;
     },
     async text() {
@@ -375,16 +371,9 @@ describe('BatchExecutor dispatch-aware retries', () => {
   test('does not redispatch after a mechanical error with uncertain receipt', async () => {
     let clicks = 0;
     const page = createExecutorPage({
-      click: async (currentPage) => {
+      click: async (capture) => {
         clicks += 1;
-        const target = currentPage as typeof currentPage & {
-          getLastActionReceipt(): ActionReceipt | undefined;
-        };
-        // The mock's receipt is intentionally updated through the private-ish
-        // test seam used by the page contract below.
-        Object.defineProperty(target, 'getLastActionReceipt', {
-          value: () => receipt('uncertain', ['mousePressed']),
-        });
+        capture.receipt = receipt('uncertain', ['mousePressed']);
         throw new Error('execution context destroyed after dispatch');
       },
     });
@@ -405,11 +394,9 @@ describe('BatchExecutor dispatch-aware retries', () => {
     let reads = 0;
     const page = createExecutorPage({
       text: 'pending',
-      click: async (currentPage) => {
+      click: async (capture) => {
         clicks += 1;
-        Object.defineProperty(currentPage, 'getLastActionReceipt', {
-          value: () => receipt('dispatched', ['mousePressed', 'mouseReleased']),
-        });
+        capture.receipt = receipt('dispatched', ['mousePressed', 'mouseReleased']);
       },
     });
     page.text = async () => {
@@ -437,14 +424,12 @@ describe('BatchExecutor dispatch-aware retries', () => {
     let textReads = 0;
     const page = createExecutorPage({
       text: 'pending',
-      click: async (currentPage) => {
+      click: async (capture) => {
         clicks += 1;
-        Object.defineProperty(currentPage, 'getLastActionReceipt', {
-          value: () =>
-            clicks === 1
-              ? receipt('not_dispatched')
-              : receipt('dispatched', ['mousePressed', 'mouseReleased']),
-        });
+        capture.receipt =
+          clicks === 1
+            ? receipt('not_dispatched')
+            : receipt('dispatched', ['mousePressed', 'mouseReleased']);
         if (clicks === 1) throw new Error('stale before dispatch');
       },
     });
@@ -474,10 +459,8 @@ describe('BatchExecutor dispatch-aware retries', () => {
 
   test('a retry delay cannot launch another attempt beyond the action deadline', async () => {
     const page = createExecutorPage({
-      click: async (currentPage) => {
-        Object.defineProperty(currentPage, 'getLastActionReceipt', {
-          value: () => receipt('not_dispatched'),
-        });
+      click: async (capture) => {
+        capture.receipt = receipt('not_dispatched');
         throw new Error('stale before dispatch');
       },
     });
@@ -498,11 +481,9 @@ describe('BatchExecutor dispatch-aware retries', () => {
     let clicks = 0;
     const page = createExecutorPage({
       text: 'done',
-      click: async (currentPage) => {
+      click: async (capture) => {
         clicks += 1;
-        Object.defineProperty(currentPage, 'getLastActionReceipt', {
-          value: () => receipt('uncertain', ['mousePressed']),
-        });
+        capture.receipt = receipt('uncertain', ['mousePressed']);
         throw new Error('navigation destroyed execution context');
       },
     });

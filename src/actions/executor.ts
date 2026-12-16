@@ -13,7 +13,12 @@ import { targetingProblem } from './strict-target.ts';
  * Batch action executor
  */
 
-import { type ActionObserver, actionObservers } from '../browser/action-dispatch.ts';
+import {
+  type ActionObserver,
+  type ActionReceiptCapture,
+  actionObservers,
+  setActionReceiptCapture,
+} from '../browser/action-dispatch.ts';
 import {
   getHighlightLabel,
   injectActionHighlight,
@@ -302,8 +307,8 @@ function defaultActionEffect(action: ActionType): ActionEffect {
   }
 }
 
-function receiptFor(page: Page): ActionReceipt | undefined {
-  return page.getLastActionReceipt?.();
+interface AttemptDispatch extends ActionReceiptCapture {
+  skipIfNotDispatched?: boolean;
 }
 
 export class BatchExecutor {
@@ -429,6 +434,7 @@ export class BatchExecutor {
           const prepared = prepareObservation(this.page, step, deadline, signal);
           const attemptNumber = attempt + 1;
           const actionId = createActionId(executionId, i, attempt);
+          const dispatch: AttemptDispatch = {};
           let actionError: Error | undefined;
           let value: Awaited<ReturnType<BatchExecutor['executeStep']>> | undefined;
           let observed: Awaited<ReturnType<NonNullable<typeof prepared>['observe']>> | undefined;
@@ -465,14 +471,22 @@ export class BatchExecutor {
                 step,
                 Math.min(actionTimeout, left),
                 deadline,
+                dispatch,
                 signal,
                 prepared?.observer
               );
             } catch (error) {
               actionError = error instanceof Error ? error : new Error(String(error));
             }
-            // Copy the dispatch receipt before any diagnostic read can fail.
-            const rawReceipt = value?.receipt ?? receiptFor(this.page);
+            const rawReceipt = dispatch.receipt;
+            if (
+              actionError &&
+              dispatch.skipIfNotDispatched &&
+              rawReceipt?.dispatchState === 'not_dispatched'
+            ) {
+              actionError = undefined;
+              value = { skipped: true };
+            }
             stepResult.receipt = rawReceipt
               ? {
                   ...rawReceipt,
@@ -849,13 +863,13 @@ export class BatchExecutor {
     step: Step,
     timeout: number,
     deadline: number,
+    dispatch: AttemptDispatch,
     signal?: AbortSignal,
     observer?: ActionObserver
   ): Promise<{
     selectorUsed?: string;
     value?: unknown;
     text?: string;
-    receipt?: ActionReceipt;
     skipped?: boolean;
   }> {
     const optional = step.optional ?? false;
@@ -869,6 +883,7 @@ export class BatchExecutor {
       ...(signal ? { signal } : {}),
     };
     const observed = <T extends object>(options: T): T => {
+      setActionReceiptCapture(options, dispatch);
       if (observer) actionObservers.set(options, observer);
       return options;
     };
@@ -914,7 +929,6 @@ export class BatchExecutor {
 
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: clicked === false,
         };
       }
@@ -933,7 +947,6 @@ export class BatchExecutor {
         );
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: filled === false,
         };
       }
@@ -951,7 +964,6 @@ export class BatchExecutor {
         );
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: typed === false,
         };
       }
@@ -970,7 +982,6 @@ export class BatchExecutor {
           );
           return {
             selectorUsed: this.getUsedSelector(step.trigger),
-            receipt: receiptFor(this.page),
             skipped: selected === false,
           };
         }
@@ -981,7 +992,6 @@ export class BatchExecutor {
         const selected = await this.page.select(step.selector, step.value, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: selected === false,
         };
       }
@@ -991,7 +1001,6 @@ export class BatchExecutor {
         const checked = await this.page.check(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: checked === false,
         };
       }
@@ -1001,7 +1010,6 @@ export class BatchExecutor {
         const unchecked = await this.page.uncheck(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: unchecked === false,
         };
       }
@@ -1019,40 +1027,29 @@ export class BatchExecutor {
         );
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
           skipped: submitted === false,
         };
       }
 
       case 'press': {
         if (!step.key) throw new Error('press requires key');
-        try {
-          await this.page.press(
-            step.key,
-            observed({
-              timeout,
-              ...(signal ? { signal } : {}),
-              modifiers: step.modifiers,
-            })
-          );
-        } catch (e) {
-          if (optional && receiptFor(this.page)?.dispatchState === 'not_dispatched')
-            return { skipped: true };
-          throw e;
-        }
-        return { receipt: receiptFor(this.page) };
+        dispatch.skipIfNotDispatched = optional;
+        await this.page.press(
+          step.key,
+          observed({
+            timeout,
+            ...(signal ? { signal } : {}),
+            modifiers: step.modifiers,
+          })
+        );
+        return {};
       }
 
       case 'shortcut': {
         if (!step.combo) throw new Error('shortcut requires combo');
-        try {
-          await this.page.shortcut(step.combo, observed(actionOptions));
-        } catch (e) {
-          if (optional && receiptFor(this.page)?.dispatchState === 'not_dispatched')
-            return { skipped: true };
-          throw e;
-        }
-        return { receipt: receiptFor(this.page) };
+        dispatch.skipIfNotDispatched = optional;
+        await this.page.shortcut(step.combo, observed(actionOptions));
+        return {};
       }
 
       case 'focus': {
@@ -1060,7 +1057,6 @@ export class BatchExecutor {
         await this.page.focus(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
         };
       }
 
@@ -1069,7 +1065,6 @@ export class BatchExecutor {
         await this.page.hover(step.selector, observed(actionOptions));
         return {
           selectorUsed: this.getUsedSelector(step.selector),
-          receipt: receiptFor(this.page),
         };
       }
 
@@ -1232,6 +1227,7 @@ export class BatchExecutor {
 
       case 'switchFrame': {
         if (!step.selector) throw new Error('switchFrame requires selector');
+        setActionReceiptCapture(actionOptions, dispatch);
         await this.page.switchToFrame(step.selector, actionOptions);
         return { selectorUsed: this.getUsedSelector(step.selector) };
       }
@@ -1394,7 +1390,7 @@ export class BatchExecutor {
       case 'chooseOption': {
         const { chooseOption } = await import('../browser/combobox.ts');
         if (!step.value) throw new Error('chooseOption requires value');
-        const result = await chooseOption(this.page, {
+        const config = {
           trigger: step.trigger ?? step.selector ?? '',
           listbox: step.option
             ? Array.isArray(step.option)
@@ -1404,7 +1400,9 @@ export class BatchExecutor {
           value: typeof step.value === 'string' ? step.value : (step.value[0] ?? ''),
           match: step.match as 'exact' | 'contains' | 'startsWith' | undefined,
           timeout: step.timeout ?? timeout,
-        });
+        };
+        setActionReceiptCapture(config, dispatch);
+        const result = await chooseOption(this.page, config);
         if (!result.success) {
           throw new Error(result.error ?? `chooseOption failed at ${result.failedAt}`);
         }

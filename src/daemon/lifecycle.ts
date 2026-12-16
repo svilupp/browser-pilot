@@ -188,8 +188,9 @@ export function isDaemonAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // EPERM proves a process exists even though this caller cannot signal it.
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
@@ -203,7 +204,7 @@ export async function stopDaemon(pid: number, timeoutMs: number = 2000): Promise
   try {
     process.kill(pid, 'SIGTERM');
   } catch {
-    return true; // Already dead
+    return !isDaemonAlive(pid);
   }
 
   // Wait for exit

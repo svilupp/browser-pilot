@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { rejects } from 'node:assert/strict';
 import { parseJsonRecord } from '../../src/utils/json.ts';
 
 const deleteCalls: string[] = [];
@@ -13,17 +14,18 @@ let sessionToLoad: {
   providerSessionId?: string;
 };
 
-const actualSessionModule = await import(
+const actualSessionModule = (await import(
   new URL('../../src/cli/session.ts?actual', import.meta.url).href
-);
+)) as typeof import('../../src/cli/session.ts');
 
-mock.module('../../src/cli/session.ts', () => ({
+await mock.module('../../src/cli/session.ts', () => ({
   ...actualSessionModule,
   loadSession: (id: string) => {
     if (id !== sessionToLoad.id) throw new Error(`Session not found: ${id}`);
     return Promise.resolve(sessionToLoad);
   },
   getDefaultSession: () => Promise.resolve(sessionToLoad),
+  withStoppedSessionTrace: (_id: string, close: () => Promise<void>) => close(),
   deleteSession: (id: string) => {
     deleteCalls.push(id);
     return Promise.resolve();
@@ -79,9 +81,7 @@ describe('bp close --force', () => {
   });
 
   test('without --force, a keyless browserbase session throws and keeps the local record', async () => {
-    await expect(closeCommand([STUCK_SESSION_ID], { format: 'json' })).rejects.toThrow(
-      /BROWSERBASE_API_KEY/
-    );
+    await rejects(closeCommand([STUCK_SESSION_ID], { format: 'json' }), /BROWSERBASE_API_KEY/);
     expect(deleteCalls).toEqual([]);
   });
 

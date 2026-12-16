@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { createDeadlineSignal } from './deadline.ts';
+import { createDeadlineSignal, preDispatchError } from './deadline.ts';
 import { checkDestination, type DestinationFs, resolveScopedPath } from './destination.ts';
 import { sha256Hex } from './hash.ts';
 import type { ArtifactPutOptions, ArtifactPutResult, ArtifactSink, Clock } from './types.ts';
@@ -18,8 +18,9 @@ export interface NodeArtifactSinkOptions {
   beforeWriteFile?: () => Promise<void>;
 }
 
-function failed(displayPath: string, error: string, dispatched: boolean): ArtifactPutResult {
-  return { status: 'failed', path: displayPath, error, dispatched };
+function failed(displayPath: string, error: unknown, dispatched: boolean): ArtifactPutResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return { status: 'failed', path: displayPath, error: message, dispatched };
 }
 
 function fileRef(fullPath: string): string {
@@ -110,10 +111,8 @@ export function NodeArtifactSink(options: NodeArtifactSinkOptions): ArtifactSink
     async put(bytes: Uint8Array, opts: ArtifactPutOptions): Promise<ArtifactPutResult> {
       const { ctx } = opts;
 
-      if (ctx.signal.aborted) return failed(opts.path, 'aborted before start', false);
-      if (ctx.deadline !== undefined && ctx.clock.now() >= ctx.deadline) {
-        return failed(opts.path, 'deadline exceeded before start', false);
-      }
+      const earlyError = preDispatchError(ctx);
+      if (earlyError) return failed(opts.path, earlyError, false);
 
       // Arm the deadline signal before the preflight checks so a slow
       // `checkDestination` (parent-directory walk, mkdir) is itself bounded
@@ -122,6 +121,22 @@ export function NodeArtifactSink(options: NodeArtifactSinkOptions): ArtifactSink
       try {
         const resolved = resolveScopedPath(root, opts.path);
         if ('error' in resolved) return failed(opts.path, resolved.error, false);
+
+        if (raceSignal.aborted) {
+          return failed(opts.path, preDispatchError(ctx, raceSignal), false);
+        }
+
+        // Capture the exact view before asynchronous filesystem preflight.
+        let snapshot: Uint8Array;
+        try {
+          snapshot = new Uint8Array(bytes);
+        } catch (error) {
+          return failed(opts.path, error, false);
+        }
+
+        // Destination preflight can create directories, so recheck after the copy.
+        const preflightError = preDispatchError(ctx, raceSignal);
+        if (preflightError) return failed(opts.path, preflightError, false);
 
         const checkPromise = checkDestination(root, resolved, opts.overwrite === true, destFs);
         const checkAbortPromise = new Promise<{ kind: 'aborted' }>((resolve) => {
@@ -140,17 +155,15 @@ export function NodeArtifactSink(options: NodeArtifactSinkOptions): ArtifactSink
         }
         if (!checkRaced.check.ok) return failed(opts.path, checkRaced.check.error, false);
 
-        if (ctx.signal.aborted) return failed(opts.path, 'aborted before start', false);
-        if (ctx.deadline !== undefined && ctx.clock.now() >= ctx.deadline) {
-          return failed(opts.path, 'deadline exceeded before start', false);
-        }
+        const dispatchError = preDispatchError(ctx, raceSignal);
+        if (dispatchError) return failed(opts.path, dispatchError, false);
 
         // Dispatch: once the write starts, cancellation no longer deletes
         // the destination — it only changes what result is returned.
         const writePromise = writeAtomic(
           resolved.full,
           opts.path,
-          bytes,
+          snapshot,
           opts.type,
           opts.overwrite === true,
           options.beforeWriteFile
@@ -183,8 +196,7 @@ export function NodeArtifactSink(options: NodeArtifactSinkOptions): ArtifactSink
 
         return { status: 'written', ...raced.outcome };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return failed(opts.path, message, true);
+        return failed(opts.path, error, true);
       } finally {
         dispose();
       }

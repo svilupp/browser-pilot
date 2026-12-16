@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { acquireFileLock, reclaimStaleFileLock } from '../runtime/file-lock.ts';
 import { isRecord } from '../utils/json.ts';
 import { isDaemonAlive } from './lifecycle.ts';
 
@@ -176,31 +177,12 @@ export async function cleanStaleDaemonLocks(): Promise<string[]> {
   const removed: string[] = [];
   for (const file of await fs.readdir(DAEMON_REGISTRY_DIR)) {
     if (!file.endsWith('.lock')) continue;
-    const path = join(DAEMON_REGISTRY_DIR, file);
     try {
-      const stat = await fs.stat(path);
-      const raw = await fs.readFile(path, 'utf8');
-      let ownerAlive = true;
-      let ownerKnown = false;
-      try {
-        const owner: unknown = JSON.parse(raw);
-        if (isRecord(owner) && typeof owner['pid'] === 'number') {
-          ownerKnown = true;
-          ownerAlive = isDaemonAlive(owner['pid']);
-        }
-      } catch {
-        const legacyPid = Number.parseInt(raw.trim(), 10);
-        if (Number.isFinite(legacyPid)) {
-          ownerKnown = true;
-          ownerAlive = isDaemonAlive(legacyPid);
-        }
-      }
-      if (!ownerAlive || (!ownerKnown && Date.now() - stat.mtimeMs > 30_000)) {
-        await fs.unlink(path);
+      if (await reclaimStaleFileLock(join(DAEMON_REGISTRY_DIR, file))) {
         removed.push(file.slice(0, -'.lock'.length));
       }
     } catch {
-      // A concurrent owner may have released the lock.
+      // Another process may be reclaiming the same lock.
     }
   }
   return removed;
@@ -243,68 +225,5 @@ export async function acquireDaemonLock(
   timeoutMs = 5000
 ): Promise<() => Promise<void>> {
   await ensureRegistryDir();
-  const path = lockPath(id);
-  const deadline = Date.now() + timeoutMs;
-  const token = randomUUID();
-  for (;;) {
-    try {
-      const handle = await fs.open(path, 'wx');
-      try {
-        await handle.writeFile(
-          `${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString(), token })}\n`,
-          'utf8'
-        );
-        await handle.sync();
-      } catch (error) {
-        await fs.unlink(path).catch(() => {});
-        throw error;
-      } finally {
-        await handle.close();
-      }
-      return async () => {
-        try {
-          const lock: unknown = JSON.parse(await fs.readFile(path, 'utf8'));
-          if (isRecord(lock) && lock['token'] === token) await fs.unlink(path).catch(() => {});
-        } catch {
-          // The lock may already have been cleaned after a process failure.
-        }
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw new Error(`Timed out acquiring daemon registry lock for ${id}`);
-      }
-      try {
-        const stat = await fs.stat(path);
-        const raw = await fs.readFile(path, 'utf8');
-        let ownerAlive = true;
-        let ownerKnown = false;
-        try {
-          const owner: unknown = JSON.parse(raw);
-          if (isRecord(owner) && typeof owner['pid'] === 'number') {
-            ownerKnown = true;
-            ownerAlive = isDaemonAlive(owner['pid']);
-          }
-        } catch {
-          const legacyPid = Number.parseInt(raw.trim(), 10);
-          if (Number.isFinite(legacyPid)) {
-            ownerKnown = true;
-            ownerAlive = isDaemonAlive(legacyPid);
-          }
-        }
-        if (
-          !ownerAlive ||
-          (!ownerKnown && Date.now() - stat.mtimeMs > Math.max(timeoutMs * 2, 30_000))
-        ) {
-          await fs.unlink(path).catch(() => {});
-          continue;
-        }
-      } catch {
-        // Another contender may have released the lock between stat/open.
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring daemon registry lock for ${id}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
+  return acquireFileLock(lockPath(id), timeoutMs);
 }

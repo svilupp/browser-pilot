@@ -1,4 +1,4 @@
-import { createDeadlineSignal } from './deadline.ts';
+import { createDeadlineSignal, preDispatchError } from './deadline.ts';
 import { sha256Hex } from './hash.ts';
 import type { ArtifactPutOptions, ArtifactPutResult, ArtifactSink } from './types.ts';
 
@@ -82,8 +82,9 @@ function checkPathShape(
   return undefined;
 }
 
-function failed(displayPath: string, error: string, dispatched: boolean): ArtifactPutResult {
-  return { status: 'failed', path: displayPath, error, dispatched };
+function failed(displayPath: string, error: unknown, dispatched: boolean): ArtifactPutResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return { status: 'failed', path: displayPath, error: message, dispatched };
 }
 
 /**
@@ -99,10 +100,8 @@ export function MemoryArtifactSink(options: MemoryArtifactSinkOptions = {}): Mem
     async put(bytes: Uint8Array, opts: ArtifactPutOptions): Promise<ArtifactPutResult> {
       const { ctx } = opts;
 
-      if (ctx.signal.aborted) return failed(opts.path, 'aborted before start', false);
-      if (ctx.deadline !== undefined && ctx.clock.now() >= ctx.deadline) {
-        return failed(opts.path, 'deadline exceeded before start', false);
-      }
+      const earlyError = preDispatchError(ctx);
+      if (earlyError) return failed(opts.path, earlyError, false);
 
       const normalized = normalizeMemoryPath(opts.path);
       if ('error' in normalized) return failed(opts.path, normalized.error, false);
@@ -116,11 +115,26 @@ export function MemoryArtifactSink(options: MemoryArtifactSinkOptions = {}): Mem
 
       const { signal: raceSignal, dispose } = createDeadlineSignal(ctx);
       try {
+        if (raceSignal.aborted) {
+          return failed(opts.path, preDispatchError(ctx, raceSignal), false);
+        }
+
+        let snapshot: Uint8Array;
+        try {
+          snapshot = new Uint8Array(bytes);
+        } catch (error) {
+          return failed(opts.path, error, false);
+        }
+
+        // Synchronous preparation can exhaust the budget before the timer fires.
+        const dispatchError = preDispatchError(ctx, raceSignal);
+        if (dispatchError) return failed(opts.path, dispatchError, false);
+
         const writePromise = (async () => {
           if (options.delayMs !== undefined && options.delayMs > 0) {
             await ctx.clock.sleep(options.delayMs);
           }
-          const hash = await sha256Hex(bytes);
+          const hash = await sha256Hex(snapshot);
           // Re-check at publication time. The preflight `store.has()` above
           // is only an early, user-friendly failure for sequential writes;
           // concurrent puts must arbitrate at the commit point so both cannot
@@ -130,12 +144,11 @@ export function MemoryArtifactSink(options: MemoryArtifactSinkOptions = {}): Mem
           }
           const commitShapeConflict = checkPathShape(store, normalized);
           if (commitShapeConflict) throw new Error(commitShapeConflict.error);
-          const stored = bytes.slice();
-          store.set(normalized.key, { bytes: stored, type: opts.type, hash });
+          store.set(normalized.key, { bytes: snapshot, type: opts.type, hash });
           return {
             ref: `memory://${normalized.key}`,
             path: opts.path,
-            size: bytes.byteLength,
+            size: snapshot.byteLength,
             hash: `sha256:${hash}`,
             type: opts.type,
           };
@@ -166,8 +179,7 @@ export function MemoryArtifactSink(options: MemoryArtifactSinkOptions = {}): Mem
 
         return { status: 'written', ...raced.outcome };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return failed(opts.path, message, true);
+        return failed(opts.path, error, true);
       } finally {
         dispose();
       }

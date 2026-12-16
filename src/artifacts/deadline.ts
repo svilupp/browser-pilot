@@ -1,5 +1,21 @@
 import type { OperationContext } from './types.ts';
 
+export function preDispatchError(
+  ctx: OperationContext,
+  raceSignal?: AbortSignal
+): string | undefined {
+  const deadlineElapsed =
+    !ctx.signal.aborted &&
+    !raceSignal?.aborted &&
+    ctx.deadline !== undefined &&
+    ctx.clock.now() >= ctx.deadline;
+
+  // The injected clock can abort the caller's signal during the read.
+  if (ctx.signal.aborted) return 'aborted before start';
+  if (deadlineElapsed || raceSignal?.aborted) return 'deadline exceeded before start';
+  return undefined;
+}
+
 /**
  * Combine `ctx.signal` and `ctx.deadline` (measured via `ctx.clock`) into a
  * single `AbortSignal` that fires whichever comes first. Callers must invoke

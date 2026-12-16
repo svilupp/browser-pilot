@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Bind batch action receipts to their attempt, admit one background trace per
+  session, and preserve artifact input bytes after buffer reuse.
+
 ## [0.10.1] - 2026-12-16
 
 ### Changed
