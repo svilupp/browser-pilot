@@ -139,6 +139,27 @@ describe('daemon lifecycle', () => {
     expect(isDaemonAlive(process.pid)).toBe(true);
   });
 
+  test('a denied signal does not report a live daemon as stopped', async () => {
+    // Other unit files mock this module, so exercise the real implementation
+    // in a child process with an isolated module registry.
+    const script = `
+      import { isDaemonAlive, stopDaemon } from './src/daemon/lifecycle.ts';
+      const pid = 23456789;
+      const originalKill = process.kill;
+      process.kill = (target, signal) => {
+        if (target === pid) throw Object.assign(new Error('Permission denied'), { code: 'EPERM' });
+        return originalKill(target, signal);
+      };
+      if (!isDaemonAlive(pid) || await stopDaemon(pid, 1)) process.exit(1);
+    `;
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--eval', script], {
+      cwd: new URL('../..', import.meta.url).pathname,
+      stderr: 'pipe',
+    });
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(code, stderr).toBe(0);
+  });
+
   test('createIdleTimer calls onIdle after timeout', async () => {
     const { createIdleTimer } = await import('../../src/daemon/lifecycle.ts');
     let called = false;

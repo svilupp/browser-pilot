@@ -5,7 +5,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import * as esm from 'browser-pilot';
+import { addBatchToPage as esmAddBatchToPage } from 'browser-pilot/actions';
 import * as esmBrowser from 'browser-pilot/browser';
+import { createCDPClientFromTransport as esmCreateClient } from 'browser-pilot/cdp';
 import * as esmCore from 'browser-pilot/core';
 import * as esmJustBash from 'browser-pilot/just-bash';
 import * as esmProviders from 'browser-pilot/providers';
@@ -58,6 +60,66 @@ try {
   }
 } finally {
   globalThis.fetch = originalFetch;
+}
+
+for (const [label, Page, createClient, addBatchToPage] of [
+  [
+    'ESM Page with CJS actions',
+    esmBrowser.Page,
+    esmCreateClient,
+    require('browser-pilot/actions').addBatchToPage,
+  ],
+  [
+    'CJS Page with ESM actions',
+    require('browser-pilot/browser').Page,
+    require('browser-pilot/cdp').createCDPClientFromTransport,
+    esmAddBatchToPage,
+  ],
+]) {
+  const events = [];
+  let onMessage;
+  const client = createClient({
+    onMessage(handler) {
+      onMessage = handler;
+    },
+    onClose() {},
+    onError() {},
+    async close() {},
+    send(raw) {
+      const { id, method, params } = JSON.parse(raw);
+      assert.equal(method, 'Input.dispatchKeyEvent', label);
+      assert.equal(params.key, 'Enter', label);
+      events.push(params.type);
+      const reply =
+        events.length === 1
+          ? { id, error: { code: -32000, message: 'input fault' } }
+          : { id, result: {} };
+      queueMicrotask(() => onMessage(JSON.stringify(reply)));
+    },
+  });
+  try {
+    const page = addBatchToPage(new Page(client, 'fixture'));
+    const press = page.batch([{ action: 'press', key: 'Enter', retry: 1, retryDelay: 0 }]);
+    for (let tick = 0; tick < 80 && !page.getLastActionReceipt(); tick++) await Promise.resolve();
+    const diagnostic = page.getLastActionReceipt();
+    assert.equal(diagnostic?.dispatchState, 'uncertain', label);
+    diagnostic.dispatchState = 'not_dispatched';
+    diagnostic.retrySafe = true;
+    diagnostic.inputEventsSent.length = 0;
+
+    const optional = await page.batch([{ action: 'shortcut', combo: 'invalid', optional: true }]);
+    const [step] = (await press).steps;
+    assert.equal(optional.success, true, label);
+    assert.equal(optional.steps[0].dispatchState, 'not_dispatched', label);
+    assert.deepEqual(events, ['keyDown'], label);
+    assert.equal(step.success, false, label);
+    assert.equal(step.attempts, 1, label);
+    assert.equal(step.retryDecisionReason, 'retry_unsafe', label);
+    assert.equal(step.receipt?.dispatchState, 'uncertain', label);
+    assert.deepEqual(step.receipt?.inputEventsSent, ['keyDown'], label);
+  } finally {
+    await client.close();
+  }
 }
 
 /**
@@ -179,5 +241,5 @@ try {
 );
 
 console.log(
-  'package library smoke passed: ESM/CJS subpaths share identities, root Browser fallback survives bundling, and core stays portable'
+  'package library smoke passed: shared subpath identities, mixed-format batch receipts, bundled Browser fallback, and core portability'
 );

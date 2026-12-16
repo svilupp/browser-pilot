@@ -1,47 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { Buffer } from 'node:buffer';
 import * as crypto from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { FakeClock } from '../../src/adapters/memory/index.ts';
 import { checkDestination } from '../../src/artifacts/destination.ts';
 import { NodeArtifactSink } from '../../src/artifacts/node.ts';
 import type { OperationContext } from '../../src/artifacts/types.ts';
 import { waitUntil } from '../utils/retry.ts';
 
-/** Minimal fake clock: `now()` is a mutable counter, `sleep` resolves after
- * a queued microtask unless aborted, without relying on real timers. */
-function createFakeClock() {
-  let current = 0;
-  return {
-    now: () => current,
-    advance(ms: number) {
-      current += ms;
-    },
-    sleep(ms: number, signal?: AbortSignal): Promise<void> {
-      return new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new DOMException('Aborted', 'AbortError'));
-          return;
-        }
-        const timer = setTimeout(() => resolve(), ms);
-        signal?.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new DOMException('Aborted', 'AbortError'));
-          },
-          { once: true }
-        );
-      });
-    },
-  };
-}
-
 function makeCtx(overrides: Partial<OperationContext> = {}): OperationContext {
-  const clock = createFakeClock();
   return {
     signal: new AbortController().signal,
-    clock,
+    clock: new FakeClock(),
     ...overrides,
   };
 }
@@ -82,6 +54,42 @@ describe('NodeArtifactSink', () => {
 
     const onDisk = await readFile(join(root, 'a/b/file.txt'));
     expect(Array.from(onDisk)).toEqual(Array.from(bytes));
+  });
+
+  test('snapshots a Buffer view before returning the put promise', async () => {
+    const sink = NodeArtifactSink({ root });
+    const backing = Buffer.from([0, 1, 2, 3, 4]);
+    const original = Uint8Array.of(1, 2, 3);
+    const hash = crypto.createHash('sha256').update(original).digest('hex');
+
+    const put = sink.put(backing.subarray(1, 4), {
+      path: 'view.bin',
+      type: 'application/octet-stream',
+      ctx: makeCtx(),
+    });
+    backing.fill(9);
+
+    expect(await put).toMatchObject({
+      status: 'written',
+      size: original.byteLength,
+      hash: `sha256:${hash}`,
+    });
+    expect(new Uint8Array(await readFile(join(root, 'view.bin')))).toEqual(original);
+  });
+
+  test('fails before dispatch when the input view is detached', async () => {
+    const sink = NodeArtifactSink({ root });
+    const bytes = Uint8Array.of(1);
+    structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+
+    const result = await sink.put(bytes, {
+      path: 'new-dir/detached.bin',
+      type: 'application/octet-stream',
+      ctx: makeCtx(),
+    });
+
+    expect(result).toMatchObject({ status: 'failed', dispatched: false });
+    expect(await readdir(root)).toEqual([]);
   });
 
   test('rejects ../ traversal', async () => {
@@ -209,13 +217,7 @@ describe('NodeArtifactSink', () => {
 
   test('deadline already expired -> failed dispatched:false, nothing written', async () => {
     const sink = NodeArtifactSink({ root });
-    const clock = createFakeClock();
-    clock.advance(1000);
-    const ctx: OperationContext = {
-      signal: new AbortController().signal,
-      clock,
-      deadline: 500,
-    };
+    const ctx = makeCtx({ clock: new FakeClock(1000), deadline: 500 });
 
     const result = await sink.put(new Uint8Array([1]), {
       path: 'never.txt',
@@ -229,62 +231,81 @@ describe('NodeArtifactSink', () => {
     await expect(readFile(join(root, 'never.txt'))).rejects.toThrow();
   });
 
-  test('stalled write with short deadline -> deterministically write_pending_after_deadline, no delete, late completion does not change result', async () => {
-    // Deterministic via `beforeWriteFile`: block the write mid-flight until
-    // the deadline signal has definitely fired, so this never depends on
-    // real fs timing (unlike racing against an already-resolved deadline).
-    let releaseWrite: (() => void) | undefined;
-    const writeGate = new Promise<void>((resolve) => {
-      releaseWrite = resolve;
+  test('does not create a parent directory if the deadline expires during preparation', async () => {
+    const sink = NodeArtifactSink({ root });
+    const clock = new FakeClock();
+    const ctx = makeCtx({
+      deadline: 10,
+      clock: {
+        now: () => clock.now(),
+        sleep(ms, signal) {
+          // Consume the remaining budget synchronously while keeping the timer pending.
+          clock.advance(ms);
+          return clock.sleep(ms, signal);
+        },
+      },
     });
-    const sink = NodeArtifactSink({
-      root,
-      beforeWriteFile: () => writeGate,
-    });
-    const clock = createFakeClock();
-    const ctx: OperationContext = {
-      signal: new AbortController().signal,
-      clock,
-      deadline: clock.now() + 1,
-    };
 
-    const bytes = new Uint8Array(1024);
-    const putPromise = sink.put(bytes, {
-      path: 'pending.txt',
+    const result = await sink.put(Uint8Array.of(1), {
+      path: 'parent/new.bin',
       type: 'application/octet-stream',
       ctx,
     });
 
-    const result = await putPromise;
-    expect(result.status).toBe('write_pending_after_deadline');
-    if (result.status !== 'write_pending_after_deadline') throw new Error('expected pending');
-    expect(result.error).toContain('deadline');
-    expect(result.path).toBe('pending.txt');
+    expect(result).toMatchObject({
+      status: 'failed',
+      error: 'deadline exceeded before start',
+      dispatched: false,
+    });
+    expect(await readdir(root)).toEqual([]);
+    expect(clock.pendingSleeps).toBe(0);
+  });
 
-    // Nothing was written or deleted while pending.
-    await expect(readFile(join(root, 'pending.txt'))).rejects.toThrow();
-    expect((await readdir(root)).filter((name) => name.startsWith('.artifact-tmp-'))).toHaveLength(
-      1
-    );
+  test('publishes the original subarray after a pending result and caller reuse', async () => {
+    const writing = Promise.withResolvers<void>();
+    const write = Promise.withResolvers<void>();
+    const sink = NodeArtifactSink({
+      root,
+      beforeWriteFile: () => {
+        writing.resolve();
+        return write.promise;
+      },
+    });
+    const clock = new FakeClock();
+    const ctx = makeCtx({ clock, deadline: 10 });
+    const name = 'pending.bin';
+    const target = join(root, name);
+    const backing = Uint8Array.of(0, 1, 2, 3, 4);
+    const original = Uint8Array.of(1, 2, 3);
+    const put = sink.put(backing.subarray(1, 4), {
+      path: name,
+      type: 'application/octet-stream',
+      ctx,
+    });
 
-    // Late completion must not flip the already-returned result or delete
-    // anything; it just finishes the write on disk afterwards.
-    releaseWrite?.();
+    await writing.promise;
+    clock.advance(10);
+    const result = await put;
+    try {
+      expect(result).toMatchObject({ status: 'write_pending_after_deadline', path: name });
+      expect(result).toHaveProperty('error', expect.stringContaining('deadline'));
+      const files = await readdir(root);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^\.artifact-tmp-/);
+      backing.fill(9);
+    } finally {
+      write.resolve();
+    }
+
     await waitUntil(
       async () => {
         const files = await readdir(root);
-        return (
-          files.includes('pending.txt') && !files.some((name) => name.startsWith('.artifact-tmp-'))
-        );
+        return files.length === 1 && files[0] === name;
       },
       { timeout: 2000, interval: 10, message: 'Expected the late artifact to finish publishing' }
     );
-    const onDisk = await readFile(join(root, 'pending.txt'));
-    expect(new Uint8Array(onDisk)).toEqual(bytes);
+    expect(new Uint8Array(await readFile(target))).toEqual(original);
     expect(result.status).toBe('write_pending_after_deadline');
-    expect((await readdir(root)).filter((name) => name.startsWith('.artifact-tmp-'))).toHaveLength(
-      0
-    );
   });
 
   test('checkDestination: parent lstat->ENOENT->mkdir race re-lstats and rejects a raced-in symlink', async () => {

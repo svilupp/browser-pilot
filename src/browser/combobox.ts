@@ -2,6 +2,7 @@
  * Custom combobox interaction — handles searchable dropdowns, listboxes
  */
 
+import { getActionReceiptCapture, setActionReceiptCapture } from './action-dispatch.ts';
 import type { Page } from './page.ts';
 
 export interface ComboboxConfig {
@@ -72,7 +73,10 @@ export async function chooseOption(page: Page, config: ComboboxConfig): Promise<
 
   try {
     // Step 1: Open the combobox
-    await page.click(trigger, { timeout });
+    const clickOptions = { timeout };
+    const receiptCapture = getActionReceiptCapture(config);
+    if (receiptCapture) setActionReceiptCapture(clickOptions, receiptCapture);
+    await page.click(trigger, clickOptions);
 
     // Step 2: Wait for listbox to appear
     const listboxSelectors = listbox

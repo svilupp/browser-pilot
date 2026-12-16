@@ -26,7 +26,13 @@ export interface ArtifactPutOptions {
   overwrite?: boolean;
 }
 
-/** Sink port for writing artifact bytes to some destination. */
+/**
+ * Sink port for writing artifact bytes to some destination.
+ *
+ * `put` captures the supplied byte view synchronously. The caller can reuse
+ * its backing storage as soon as `put` returns its promise, including when
+ * publication continues after `write_pending_after_deadline`.
+ */
 export interface ArtifactSink {
   put(bytes: Uint8Array, opts: ArtifactPutOptions): Promise<ArtifactPutResult>;
 }

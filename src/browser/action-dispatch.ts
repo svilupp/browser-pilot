@@ -7,6 +7,45 @@ export interface ActionObserver {
 
 export const actionObservers = new WeakMap<object, ActionObserver>();
 
+export interface ActionReceiptCapture {
+  receipt?: ActionReceipt;
+}
+
+// Both package formats use this key on the action's own options.
+const actionReceiptKey = Symbol.for('browser-pilot.actionReceiptCapture');
+
+export function setActionReceiptCapture(options: object, capture: ActionReceiptCapture): void {
+  // Subclasses can forward options with spread or Object.assign.
+  Object.defineProperty(options, actionReceiptKey, { value: capture, enumerable: true });
+}
+
+export function getActionReceiptCapture(options: object): ActionReceiptCapture | undefined {
+  return Object.getOwnPropertyDescriptor(options, actionReceiptKey)?.value as
+    | ActionReceiptCapture
+    | undefined;
+}
+
+const dispatchOrder = { not_dispatched: 0, dispatched: 1, uncertain: 2 };
+
+export function mergeActionReceipts(
+  previous: ActionReceipt | undefined,
+  receipt: ActionReceipt
+): ActionReceipt {
+  if (!previous) return receipt;
+  const dispatchState =
+    dispatchOrder[previous.dispatchState] > dispatchOrder[receipt.dispatchState]
+      ? previous.dispatchState
+      : receipt.dispatchState;
+  return {
+    dispatchState,
+    retrySafe: previous.retrySafe && receipt.retrySafe,
+    inputEventsSent: [...previous.inputEventsSent, ...receipt.inputEventsSent],
+    ...(previous.navigationObserved || receipt.navigationObserved
+      ? { navigationObserved: true }
+      : {}),
+  };
+}
+
 /**
  * Tracks the side-effect boundary for one logical browser action.
  *

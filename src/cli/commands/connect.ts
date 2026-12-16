@@ -633,7 +633,7 @@ export async function connectCommand(
         // command just created; cookie writes are not transactional, so this
         // never claims a rollback of whatever `Storage.setCookies` already did.
         if (daemonSession) {
-          await deleteSession(sessionId).catch(() => {});
+          await deleteSession(sessionId, { expected: daemonSession }).catch(() => {});
         }
         await browser.disconnect().catch(() => {});
         throw error;

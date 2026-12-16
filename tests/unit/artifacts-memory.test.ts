@@ -1,40 +1,14 @@
 import { describe, expect, test } from 'bun:test';
+import { Buffer } from 'node:buffer';
 import * as crypto from 'node:crypto';
-import { MemoryArtifactSink } from '../../src/artifacts/memory.ts';
+import { FakeClock, MemoryArtifactSink } from '../../src/adapters/memory/index.ts';
 import type { OperationContext } from '../../src/artifacts/types.ts';
-
-/** Minimal fake clock matching the Clock port shape, local to this test file. */
-function createFakeClock() {
-  let current = 0;
-  return {
-    now: () => current,
-    advance(ms: number) {
-      current += ms;
-    },
-    sleep(ms: number, signal?: AbortSignal): Promise<void> {
-      return new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new DOMException('Aborted', 'AbortError'));
-          return;
-        }
-        const timer = setTimeout(() => resolve(), ms);
-        signal?.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new DOMException('Aborted', 'AbortError'));
-          },
-          { once: true }
-        );
-      });
-    },
-  };
-}
+import { waitUntil } from '../utils/retry.ts';
 
 function makeCtx(overrides: Partial<OperationContext> = {}): OperationContext {
   return {
     signal: new AbortController().signal,
-    clock: createFakeClock(),
+    clock: new FakeClock(),
     ...overrides,
   };
 }
@@ -58,6 +32,61 @@ describe('MemoryArtifactSink', () => {
     const stored = sink.store.get('a/b/file.txt');
     expect(stored).toBeDefined();
     expect(stored?.bytes).toEqual(bytes);
+  });
+
+  test('keeps stored bytes when a Buffer view is reused after a written result', async () => {
+    const sink = MemoryArtifactSink();
+    const backing = Buffer.from([0, 1, 2, 3, 4]);
+    const bytes = backing.subarray(1, 4);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+
+    const result = await sink.put(bytes, {
+      path: 'view.bin',
+      type: 'application/octet-stream',
+      ctx: makeCtx(),
+    });
+    expect(result).toMatchObject({ status: 'written', hash: `sha256:${hash}` });
+    backing.fill(9);
+
+    const stored = sink.store.get('view.bin');
+    expect(stored?.hash).toBe(hash);
+    expect(Array.from(stored?.bytes ?? [])).toEqual([1, 2, 3]);
+  });
+
+  test('snapshots a subarray before returning the put promise', async () => {
+    const sink = MemoryArtifactSink();
+    const backing = Uint8Array.of(0, 1, 2, 3, 4);
+    const original = Uint8Array.of(1, 2, 3);
+    const hash = crypto.createHash('sha256').update(original).digest('hex');
+
+    const put = sink.put(backing.subarray(1, 4), {
+      path: 'view.bin',
+      type: 'application/octet-stream',
+      ctx: makeCtx(),
+    });
+    backing.fill(9);
+
+    expect(await put).toMatchObject({
+      status: 'written',
+      size: original.byteLength,
+      hash: `sha256:${hash}`,
+    });
+    expect(sink.store.get('view.bin')).toMatchObject({ bytes: original, hash });
+  });
+
+  test('fails before dispatch when the input view is detached', async () => {
+    const sink = MemoryArtifactSink();
+    const bytes = Uint8Array.of(1);
+    structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+
+    const result = await sink.put(bytes, {
+      path: 'detached.bin',
+      type: 'application/octet-stream',
+      ctx: makeCtx(),
+    });
+
+    expect(result).toMatchObject({ status: 'failed', dispatched: false });
+    expect(sink.store.size).toBe(0);
   });
 
   test('rejects ../ traversal', async () => {
@@ -220,13 +249,7 @@ describe('MemoryArtifactSink', () => {
 
   test('deadline already expired -> failed dispatched:false, nothing stored', async () => {
     const sink = MemoryArtifactSink();
-    const clock = createFakeClock();
-    clock.advance(1000);
-    const ctx: OperationContext = {
-      signal: new AbortController().signal,
-      clock,
-      deadline: 500,
-    };
+    const ctx = makeCtx({ clock: new FakeClock(1000), deadline: 500 });
 
     const result = await sink.put(new Uint8Array([1]), {
       path: 'never.txt',
@@ -239,37 +262,87 @@ describe('MemoryArtifactSink', () => {
     expect(sink.store.has('never.txt')).toBe(false);
   });
 
-  test('slow write (delayMs) racing an expired deadline -> write_pending_after_deadline, entry lands late unchanged result', async () => {
-    const sink = MemoryArtifactSink({ delayMs: 1000 });
-    const clock = createFakeClock();
-    const ctx: OperationContext = {
-      signal: new AbortController().signal,
-      clock,
-      deadline: clock.now() + 10,
-    };
+  test.each([
+    ['deadline', 'deadline exceeded before start'],
+    ['cancellation', 'aborted before start'],
+    ['cancellation from the clock', 'aborted before start'],
+  ] as const)('%s during synchronous preparation fails before dispatch', async (mode, error) => {
+    const clock = new FakeClock();
+    const controller = new AbortController();
+    const deadline = 10;
+    const sink = MemoryArtifactSink({ delayMs: 20 });
+    let abortOnClockRead = false;
+    let writeStarted = false;
+    const ctx = makeCtx({
+      signal: controller.signal,
+      deadline,
+      clock: {
+        now() {
+          if (abortOnClockRead) controller.abort();
+          return clock.now();
+        },
+        sleep(ms, signal) {
+          const waiting = clock.sleep(ms, signal);
+          if (!signal) {
+            writeStarted = true;
+          } else if (mode === 'deadline') {
+            clock.setTime(deadline);
+          } else if (mode === 'cancellation') {
+            controller.abort();
+          } else {
+            abortOnClockRead = true;
+          }
+          return waiting;
+        },
+      },
+    });
 
-    const putPromise = sink.put(new Uint8Array([1, 2, 3]), {
-      path: 'slow.txt',
+    const result = await sink.put(Uint8Array.of(1), {
+      path: 'never.txt',
       type: 'text/plain',
       ctx,
     });
 
-    const result = await putPromise;
-    expect(result.status).toBe('write_pending_after_deadline');
-    if (result.status !== 'write_pending_after_deadline') throw new Error('expected pending');
-    expect(result.path).toBe('slow.txt');
-    expect(sink.store.has('slow.txt')).toBe(false);
+    expect(result).toEqual({ status: 'failed', path: 'never.txt', error, dispatched: false });
+    expect(writeStarted).toBe(false);
+    expect(clock.pendingSleeps).toBe(0);
+    expect(sink.store.has('never.txt')).toBe(false);
+  });
 
-    // Let the delayed write actually complete; the already-returned result
-    // must not change, but the store should eventually receive the entry.
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(sink.store.has('slow.txt')).toBe(true);
+  test('publishes the original Buffer view after a pending result and caller reuse', async () => {
+    const clock = new FakeClock();
+    const delayMs = 1000;
+    const ctx = makeCtx({ clock, deadline: 10 });
+    const sink = MemoryArtifactSink({ delayMs });
+    const backing = Buffer.from([0, 1, 2, 3, 4]);
+    const original = Uint8Array.of(1, 2, 3);
+    const hash = crypto.createHash('sha256').update(original).digest('hex');
+    const put = sink.put(backing.subarray(1, 4), {
+      path: 'slow.txt',
+      type: 'text/plain',
+      ctx,
+    });
+    clock.advance(10);
+
+    const result = await put;
+    try {
+      expect(result).toMatchObject({ status: 'write_pending_after_deadline', path: 'slow.txt' });
+      expect(sink.store.has('slow.txt')).toBe(false);
+      backing.fill(9);
+    } finally {
+      clock.setTime(delayMs);
+    }
+
+    await waitUntil(() => sink.store.has('slow.txt'), { interval: 10 });
+    expect(sink.store.get('slow.txt')).toMatchObject({ bytes: original, hash });
+    expect(result.status).toBe('write_pending_after_deadline');
   });
 
   test('abort via ctx.signal mid-write -> pending, no partial state visible before completion', async () => {
     const sink = MemoryArtifactSink({ delayMs: 50 });
     const controller = new AbortController();
-    const ctx = makeCtx({ signal: controller.signal });
+    const clock = new FakeClock();
+    const ctx = makeCtx({ signal: controller.signal, clock });
 
     const putPromise = sink.put(new Uint8Array([9]), {
       path: 'abort-mid.txt',
@@ -280,5 +353,8 @@ describe('MemoryArtifactSink', () => {
     const result = await putPromise;
 
     expect(result.status).toBe('write_pending_after_deadline');
+    expect(sink.store.has('abort-mid.txt')).toBe(false);
+    clock.advance(50);
+    await waitUntil(() => sink.store.has('abort-mid.txt'), { interval: 10 });
   });
 });

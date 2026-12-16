@@ -5,8 +5,9 @@ import { isRecord, parseJson } from '../utils/json.ts';
  */
 
 import { randomUUID } from 'node:crypto';
+import * as nodeFs from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   allocateSnapshotRefs,
   emptySnapshotRefState,
@@ -16,10 +17,18 @@ import {
   type SnapshotRefState,
   type SnapshotRefStore,
 } from '../browser/refs.ts';
+import { isDaemonAlive } from '../daemon/lifecycle.ts';
+import { listDaemonDescriptors } from '../daemon/registry.ts';
 import type { DaemonInfo } from '../daemon/types.ts';
 import type { ChromeChannel, ResolvedBrowserSource } from '../providers/local-discovery.ts';
 import { acquireFileLock } from '../runtime/file-lock.ts';
 import type { SetCookieOptions } from '../storage/types.ts';
+import {
+  isBackgroundTraceActive,
+  requestBackgroundTraceStop,
+  waitForBackgroundTraceState,
+  withBackgroundTraceState,
+} from '../trace/background.ts';
 
 export type ProviderType = import('../providers/types.ts').ProviderId;
 
@@ -280,6 +289,12 @@ export async function createSession(session: SessionData): Promise<SessionData> 
  * Load a session from disk
  */
 export async function loadSession(id: string): Promise<SessionData> {
+  const session = await readSavedSession(id);
+  if (!session) throw new Error(`Session not found: ${id}`);
+  return session;
+}
+
+async function readSavedSession(id: string): Promise<SessionData | null> {
   const fs = await import('node:fs/promises');
   const filePath = getSessionFilePath(id);
 
@@ -287,9 +302,7 @@ export async function loadSession(id: string): Promise<SessionData> {
     const content = await fs.readFile(filePath, 'utf-8');
     return parseSessionData(content);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`Session not found: ${id}`);
-    }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
 }
@@ -551,12 +564,18 @@ export async function updateSessionTargetBinding(
  */
 export async function deleteSession(
   id: string,
-  options: { preserveDaemonRuntime?: boolean } = {}
+  options: { preserveDaemonRuntime?: boolean; expected?: SessionData } = {}
 ): Promise<void> {
   const fs = await import('node:fs/promises');
   const filePath = getSessionFilePath(id);
   const release = await acquireFileLock(`${filePath}.lock`);
   try {
+    if (options.expected) checkSessionForCleanup(id, options.expected, await readSavedSession(id));
+
+    // Remove the heartbeat while the old session still occupies its name.
+    if (!options.preserveDaemonRuntime) {
+      await fs.unlink(`${filePath}.heartbeat`).catch(() => {});
+    }
     try {
       await fs.unlink(filePath);
     } catch (error) {
@@ -564,15 +583,109 @@ export async function deleteSession(
         throw error;
       }
     }
-
-    // Daemon liveness is kept in a sidecar so CLI session writes stay atomic.
-    // Remove it with the logical session when a daemon has already exited.
-    if (!options.preserveDaemonRuntime) {
-      await fs.unlink(`${filePath}.heartbeat`).catch(() => {});
-    }
   } finally {
     await release();
   }
+}
+
+export class SessionCleanupDeferredError extends Error {}
+
+function checkSessionForCleanup(
+  id: string,
+  selected: SessionData | null,
+  current: SessionData | null
+) {
+  if (
+    current?.id !== selected?.id ||
+    current?.incarnation !== selected?.incarnation ||
+    current?.createdAt !== selected?.createdAt
+  ) {
+    throw new SessionCleanupDeferredError(`Session "${id}" changed during cleanup`);
+  }
+}
+
+function sameCleanupRuntime(
+  expected: SessionData,
+  current: SessionData,
+  allowClearedDaemon: boolean
+): boolean {
+  const daemon = current.daemon;
+  const selected = expected.daemon;
+  return (
+    expected.wsUrl === current.wsUrl &&
+    expected.transport?.mode === current.transport?.mode &&
+    (expected.transport?.mode !== 'daemon' ||
+      (current.transport?.mode === 'daemon' &&
+        expected.transport.daemonId === current.transport.daemonId)) &&
+    // Stopping the selected daemon can clear its metadata in this session.
+    ((!daemon && allowClearedDaemon) ||
+      (selected?.pid === daemon?.pid &&
+        selected?.startedAt === daemon?.startedAt &&
+        selected?.socketPath === daemon?.socketPath &&
+        selected?.heartbeatPath === daemon?.heartbeatPath))
+  );
+}
+
+function sameExistingPath(left: string, right: string): boolean {
+  if (resolve(left) === resolve(right)) return true;
+  try {
+    const a = nodeFs.statSync(left);
+    const b = nodeFs.statSync(right);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+async function liveDaemonPaths(): Promise<Array<{ socketPath: string; heartbeatPath?: string }>> {
+  const sessions = (await listSessions())
+    .filter((session) => session.daemon && isDaemonAlive(session.daemon.pid))
+    .map((session) => session.daemon!);
+  const descriptors = (await listDaemonDescriptors()).filter((descriptor) =>
+    isDaemonAlive(descriptor.pid)
+  );
+  return [...sessions, ...descriptors];
+}
+
+/** Drain a capture before removing session data, and keep admission locked during removal. */
+export async function withStoppedSessionTrace<T>(
+  id: string,
+  remove: (checkSession: () => Promise<SessionData | null>) => Promise<T>,
+  expected?: SessionData
+): Promise<T> {
+  validateSessionId(id);
+  const selected = expected ?? (await readSavedSession(id));
+  const checkSession = async () => {
+    const current = await readSavedSession(id);
+    checkSessionForCleanup(id, selected, current);
+    return current;
+  };
+  const { captureId, requested } = await withBackgroundTraceState(id, async (state) => {
+    await checkSession();
+    if (state && isBackgroundTraceActive(state)) {
+      requestBackgroundTraceStop(state);
+      return { captureId: state.captureId, requested: true } as const;
+    }
+    return { captureId: state?.captureId, requested: false } as const;
+  });
+  if (requested) {
+    await waitForBackgroundTraceState(id, captureId, (state) => !isBackgroundTraceActive(state));
+  }
+  return withBackgroundTraceState(id, async (current) => {
+    if (current?.captureId !== captureId || isBackgroundTraceActive(current)) {
+      throw new SessionCleanupDeferredError(
+        `Background trace for session "${id}" is active or changed during cleanup`
+      );
+    }
+    if (requested && current?.status !== 'stopped') {
+      const detail = current?.error ?? current?.logPath ?? 'worker exited without confirming stop';
+      throw new SessionCleanupDeferredError(
+        `Background trace for session "${id}" failed to stop cleanly: ${detail}`
+      );
+    }
+    await checkSession();
+    return remove(checkSession);
+  });
 }
 
 /**
@@ -580,40 +693,69 @@ export async function deleteSession(
  */
 export async function deleteSessionFull(
   id: string,
-  options: { preserveDaemonRuntime?: boolean } = {}
+  options: {
+    preserveDaemonRuntime?: boolean;
+    expected?: SessionData;
+    /** After trace drain, run teardown and remove the files under the same runtime lock. */
+    withRuntime?: (
+      remove: (preserveDaemonRuntime: boolean, expectedRuntime: SessionData) => Promise<void>,
+      checkSession: () => Promise<SessionData | null>
+    ) => Promise<void>;
+  } = {}
 ): Promise<void> {
   const fs = await import('node:fs/promises');
-
-  // Delete session JSON
   const filePath = getSessionFilePath(id);
-  const release = await acquireFileLock(`${filePath}.lock`);
-  try {
-    try {
-      await fs.unlink(filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error;
-      }
-    }
+  await withStoppedSessionTrace(
+    id,
+    async (checkSession) => {
+      const remove = async (
+        preserveDaemonRuntime = options.preserveDaemonRuntime,
+        expectedRuntime?: SessionData
+      ) => {
+        // Daemon shutdown may need the session record lock before removal starts.
+        const release = await acquireFileLock(`${filePath}.lock`);
+        try {
+          const current = await checkSession();
+          if (
+            expectedRuntime &&
+            (!current || !sameCleanupRuntime(expectedRuntime, current, !preserveDaemonRuntime))
+          ) {
+            throw new SessionCleanupDeferredError(`Session "${id}" runtime changed during cleanup`);
+          }
+          if (!preserveDaemonRuntime) {
+            // Keep the old name occupied until its directory is gone. An alias
+            // can still own a daemon in this bootstrap directory.
+            const liveRuntime = await liveDaemonPaths();
+            const directory = resolve(SESSION_DIR, id);
+            const sharesDirectory = (runtime: { socketPath: string; heartbeatPath?: string }) =>
+              sameExistingPath(dirname(resolve(runtime.socketPath)), directory) ||
+              (runtime.heartbeatPath !== undefined &&
+                sameExistingPath(dirname(resolve(runtime.heartbeatPath)), directory));
+            if (!liveRuntime.some(sharesDirectory)) {
+              await fs.rm(join(SESSION_DIR, id), { recursive: true, force: true });
+            }
+            const heartbeat = `${filePath}.heartbeat`;
+            if (
+              !liveRuntime.some(
+                (runtime) =>
+                  runtime.heartbeatPath !== undefined &&
+                  sameExistingPath(runtime.heartbeatPath, heartbeat)
+              )
+            ) {
+              await fs.unlink(heartbeat).catch(() => {});
+            }
+          }
 
-    if (!options.preserveDaemonRuntime) {
-      await fs.unlink(`${filePath}.heartbeat`).catch(() => {});
-    }
-  } finally {
-    await release();
-  }
-
-  // Delete session log directory
-  if (options.preserveDaemonRuntime) return;
-
-  const dirPath = join(SESSION_DIR, id);
-  try {
-    await fs.rm(dirPath, { recursive: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error;
-    }
-  }
+          if (current) await fs.unlink(filePath);
+        } finally {
+          await release();
+        }
+      };
+      if (options.withRuntime) await options.withRuntime(remove, checkSession);
+      else await remove();
+    },
+    options.expected
+  );
 }
 
 /**

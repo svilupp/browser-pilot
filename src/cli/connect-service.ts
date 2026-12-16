@@ -273,7 +273,9 @@ export async function createLocalSession(
       const pid = spawnedDaemonPid;
       if (pid && isDaemonAlive(pid)) await stopDaemon(pid).catch(() => false);
     }
-    if (!options.cloudflareRequest) await deleteSession(sessionId).catch(() => {});
+    if (!options.cloudflareRequest) {
+      await deleteSession(sessionId, { expected: provisional }).catch(() => {});
+    }
     throw new Error(
       `Could not create local browser session: ${error instanceof Error ? error.message : String(error)}`
     );

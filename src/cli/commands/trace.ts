@@ -1,9 +1,12 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { endpointFingerprint } from '../../daemon/registry.ts';
 import { canonicalizeRecordingArtifact } from '../../recording/manifest.ts';
 import {
   type BackgroundTraceState,
+  backgroundTraceOwnerCheck,
   backgroundTraceStopRequested,
   clearBackgroundTraceStop,
   createCaptureId,
@@ -14,7 +17,8 @@ import {
   isProcessAlive,
   readBackgroundTraceState,
   requestBackgroundTraceStop,
-  updateBackgroundTraceState,
+  waitForBackgroundTraceState,
+  withBackgroundTraceState,
   writeBackgroundTraceState,
 } from '../../trace/background.ts';
 import { type ListenMode, LiveTraceCollector } from '../../trace/live.ts';
@@ -28,7 +32,7 @@ import { buildTraceSummaries, buildTraceSummary } from '../../trace/views.ts';
 import { parseJson } from '../../utils/json.ts';
 import { attachSession, resolveSession } from '../attach.ts';
 import { output } from '../output.ts';
-import { getDefaultSession, loadSession } from '../session.ts';
+import { getDefaultSession, loadSession, type SessionData } from '../session.ts';
 
 const TRACE_HELP = `
 bp trace - Inspect, summarize, and watch behavior over time
@@ -111,6 +115,8 @@ interface TraceOptions {
   mode?: ListenMode;
   useLatestSession?: boolean;
 }
+
+type TraceStopReason = NonNullable<BackgroundTraceState['stopReason']>;
 
 export function parseTraceArgs(args: string[]): TraceOptions {
   const options: TraceOptions = { sources: [], view: 'session' };
@@ -244,17 +250,25 @@ async function resolveTraceSource(
 }
 
 async function runLiveTrace(
-  sessionId: string | undefined,
+  session: SessionData,
   options: TraceOptions,
   debug: boolean,
   mode: 'start' | 'tail' | 'watch',
-  lifecycle: { onStarted?: () => void; onCleanupPending?: () => void } = {}
+  background?: {
+    state: BackgroundTraceState;
+    onStarted: (canPublish: () => boolean) => Promise<void>;
+    onCleanupPending: () => Promise<void>;
+  }
 ): Promise<{
   events: CanonicalTraceEvent[];
   bytesWritten: number;
-  stopReason: 'signal' | 'timeout' | 'requested' | 'size_limit';
+  stopReason: TraceStopReason;
 }> {
-  const session = await resolveSession(sessionId);
+  const tracePath = getSessionTracePath(session.id);
+  fs.mkdirSync(dirname(tracePath), { recursive: true });
+
+  const sinkPath = options.output ? resolve(options.output) : tracePath;
+  fs.mkdirSync(dirname(sinkPath), { recursive: true });
   const { browser, page, viaDaemon } = await attachSession(session, { trace: debug });
   const connection = await createPassiveTraceConnection({
     cdp: page.cdpClient,
@@ -265,30 +279,27 @@ async function runLiveTrace(
     await browser.disconnect();
     throw error;
   });
-  const tracePath = getSessionTracePath(session.id);
-  fs.mkdirSync(dirname(tracePath), { recursive: true });
-
-  const sinkPath = options.output ? resolve(options.output) : tracePath;
-  fs.mkdirSync(dirname(sinkPath), { recursive: true });
   const liveEvents: CanonicalTraceEvent[] = [];
   const outputIsTracePath = resolve(sinkPath) === resolve(tracePath);
   let bytesWritten = 0;
-  let stopReason: 'signal' | 'timeout' | 'requested' | 'size_limit' = 'signal';
-  let stopped = false;
+  const outcome: { stopReason: TraceStopReason; stopped: boolean; revoked: boolean } = {
+    stopReason: 'signal',
+    stopped: false,
+    revoked: false,
+  };
   let resolveStop!: () => void;
   const stopPromise = new Promise<void>((resolvePromise) => {
     resolveStop = resolvePromise;
   });
-  const stop = (reason: typeof stopReason) => {
-    if (stopped) return;
-    stopped = true;
-    stopReason = reason;
+  const stop = (reason: TraceStopReason) => {
+    if (outcome.stopped) return;
+    outcome.stopped = true;
+    outcome.stopReason = reason;
     resolveStop();
   };
-  let revoked = false;
   const removeRevocationListener = connection.onRevoked(() => {
-    if (!stopped) {
-      revoked = true;
+    if (!outcome.stopped) {
+      outcome.revoked = true;
       stop('signal');
     }
   });
@@ -299,15 +310,14 @@ async function runLiveTrace(
     options.timeout && options.timeout > 0
       ? setTimeout(() => stop('timeout'), options.timeout)
       : undefined;
-  const workerState = options.backgroundWorker ? readBackgroundTraceState(session.id) : null;
-  const stopPoll =
-    workerState && workerState.captureId === options.backgroundWorker
-      ? setInterval(() => {
-          if (backgroundTraceStopRequested(workerState.stopPath, workerState.captureId)) {
-            stop('requested');
-          }
-        }, 250)
-      : undefined;
+  const ownsCapture = background && backgroundTraceOwnerCheck(background.state);
+  const pollBackgroundStop = () => {
+    if (!background || outcome.stopped) return;
+    if (!ownsCapture?.()) stop('signal');
+    else if (backgroundTraceStopRequested(background.state.stopPath, background.state.captureId))
+      stop('requested');
+  };
+  const stopPoll = background ? setInterval(pollBackgroundStop, 250) : undefined;
 
   const collector = new LiveTraceCollector(connection.cdp, {
     sessionId: session.id,
@@ -316,7 +326,11 @@ async function runLiveTrace(
     match: options.match,
     maxPayload: options.maxPayload ?? 256,
     onEvent: (event) => {
-      if (stopped) return;
+      if (outcome.stopped) return;
+      if (ownsCapture && !ownsCapture()) {
+        stop('signal');
+        return;
+      }
       const line = `${JSON.stringify(event)}\n`;
       const lineBytes = Buffer.byteLength(line);
       const writeCopies =
@@ -341,13 +355,15 @@ async function runLiveTrace(
   });
 
   const cleanupCollector = async () => {
-    while (true) {
+    for (;;) {
       try {
         await connection.cleanup(() => collector.stop({ requireCleanup: true }));
         return;
       } catch (error) {
         if (!(error instanceof TraceCleanupPendingError)) throw error;
-        lifecycle.onCleanupPending?.();
+        await background?.onCleanupPending().catch(() => {
+          // Publishing progress must not interrupt instrumentation cleanup.
+        });
         await new Promise<void>((resolve) => setTimeout(resolve, 100));
       }
     }
@@ -360,14 +376,13 @@ async function runLiveTrace(
   }
 
   try {
-    await collector.start();
-    await connection.pauseControl();
-    lifecycle.onStarted?.();
+    pollBackgroundStop();
+    if (!outcome.stopped) await collector.start();
+    if (!outcome.stopped) await connection.pauseControl();
+    if (!outcome.stopped) await background?.onStarted(() => !outcome.stopped);
     await stopPromise;
-    await cleanupCollector();
-    if (revoked) throw new Error('Trace subscription was revoked; capture is incomplete');
-    return { events: liveEvents, bytesWritten, stopReason };
   } finally {
+    stop('signal');
     removeRevocationListener();
     process.off('SIGINT', signalStop);
     process.off('SIGTERM', signalStop);
@@ -379,6 +394,8 @@ async function runLiveTrace(
       await browser.disconnect();
     }
   }
+  if (outcome.revoked) throw new Error('Trace subscription was revoked; capture is incomplete');
+  return { events: liveEvents, bytesWritten, stopReason: outcome.stopReason };
 }
 
 function evaluateWatchAssertion(events: CanonicalTraceEvent[], assertion: string, view: TraceView) {
@@ -441,20 +458,81 @@ function formatBackgroundTraceState(state: BackgroundTraceState | null) {
   };
 }
 
-async function waitForBackgroundState(
-  sessionId: string,
-  captureId: string,
-  accept: (state: BackgroundTraceState) => boolean,
-  timeoutMs = 5000
-): Promise<BackgroundTraceState | null> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const state = readBackgroundTraceState(sessionId);
-    if (state?.captureId === captureId && accept(state)) return state;
-    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+async function spawnBackgroundTraceWorker(
+  capture: BackgroundTraceState,
+  options: TraceOptions,
+  debug: boolean | undefined
+): Promise<number> {
+  const cliEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
+  if (!cliEntry || !fs.existsSync(cliEntry)) {
+    throw new Error('Could not resolve the browser-pilot CLI entry point for background capture');
   }
-  const state = readBackgroundTraceState(sessionId);
-  return state?.captureId === captureId ? state : null;
+  const childArgs = [
+    cliEntry,
+    'trace',
+    'start',
+    '--background-worker',
+    capture.captureId,
+    '--timeout',
+    String(capture.timeoutMs),
+    '--max-mb',
+    String(capture.maxBytes / (1024 * 1024)),
+    '--quiet',
+    '-s',
+    capture.sessionId,
+  ];
+  if (capture.outputPath) childArgs.push('--output', capture.outputPath);
+  if (options.match) childArgs.push('--match', options.match);
+  if (options.maxPayload) childArgs.push('--max-payload', String(options.maxPayload));
+  if (options.mode) childArgs.push(options.mode);
+  if (debug) childArgs.push('--debug');
+
+  try {
+    fs.unlinkSync(capture.logPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const logFd = fs.openSync(capture.logPath, 'wx');
+  try {
+    const child = spawn(process.execPath, childArgs, {
+      detached: true,
+      env: process.env,
+      stdio: ['ignore', logFd, logFd],
+    });
+    await once(child, 'spawn');
+    child.unref();
+    if (!child.pid) throw new Error('Failed to spawn background trace process');
+    return child.pid;
+  } finally {
+    fs.closeSync(logFd);
+  }
+}
+
+function traceSessionBinding(
+  session: SessionData
+): NonNullable<BackgroundTraceState['sessionBinding']> {
+  return {
+    incarnation: session.incarnation,
+    createdAt: session.createdAt,
+    endpointFingerprint: endpointFingerprint(session.wsUrl),
+  };
+}
+
+async function loadBoundTraceSession(
+  sessionId: string,
+  binding: BackgroundTraceState['sessionBinding']
+): Promise<SessionData> {
+  const current = await loadSession(sessionId);
+  if (
+    !binding ||
+    current.id !== sessionId ||
+    current.incarnation !== binding.incarnation ||
+    current.createdAt !== binding.createdAt ||
+    endpointFingerprint(current.wsUrl) !== binding.endpointFingerprint
+  ) {
+    throw new Error(`Session "${sessionId}" changed before the background trace operation`);
+  }
+  return current;
 }
 
 async function startBackgroundTrace(
@@ -462,94 +540,75 @@ async function startBackgroundTrace(
   globalOptions: { session?: string; format?: 'json' | 'pretty'; trace?: boolean }
 ): Promise<void> {
   const session = await resolveSession(globalOptions.session);
-  const existing = readBackgroundTraceState(session.id);
-  if (isBackgroundTraceActive(existing)) {
-    throw new Error(
-      `A background trace is already ${existing!.status} for session ${session.id}. ` +
-        `Run "bp trace status -s ${session.id}" or "bp trace stop -s ${session.id}".`
-    );
-  }
-
   const timeoutMs = options.timeout ?? DEFAULT_BACKGROUND_TRACE_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? DEFAULT_BACKGROUND_TRACE_MAX_BYTES;
   const captureId = createCaptureId();
-  const startedAt = new Date();
   const { stopPath, logPath } = getBackgroundTracePaths(session.id);
-  clearBackgroundTraceStop(session.id);
-  fs.mkdirSync(dirname(logPath), { recursive: true });
+  const sessionBinding = traceSessionBinding(session);
 
-  const initialState: BackgroundTraceState = {
-    schemaVersion: 1,
-    captureId,
-    sessionId: session.id,
-    pid: 0,
-    status: 'starting',
-    startedAt: startedAt.toISOString(),
-    updatedAt: startedAt.toISOString(),
-    expiresAt: new Date(startedAt.getTime() + timeoutMs).toISOString(),
-    timeoutMs,
-    maxBytes,
-    tracePath: getSessionTracePath(session.id),
-    ...(options.output ? { outputPath: resolve(options.output) } : {}),
-    logPath,
-    stopPath,
-  };
-  writeBackgroundTraceState(initialState);
+  await withBackgroundTraceState(session.id, async (existing) => {
+    await loadBoundTraceSession(session.id, sessionBinding);
+    if (existing && isBackgroundTraceActive(existing)) {
+      throw new Error(
+        `A background trace is already ${existing.status} for session ${session.id}. ` +
+          `Run "bp trace status -s ${session.id}" or "bp trace stop -s ${session.id}".`
+      );
+    }
 
-  const cliEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
-  if (!cliEntry || !fs.existsSync(cliEntry)) {
-    updateBackgroundTraceState(session.id, captureId, {
-      status: 'failed',
-      error: 'Could not resolve the browser-pilot CLI entry point for background capture',
-    });
-    throw new Error('Could not resolve the browser-pilot CLI entry point for background capture');
-  }
+    fs.mkdirSync(dirname(logPath), { recursive: true });
+    clearBackgroundTraceStop(session.id);
+    const startedAt = new Date();
+    const initialState: BackgroundTraceState = {
+      schemaVersion: 1,
+      captureId,
+      sessionId: session.id,
+      sessionBinding,
+      pid: 0,
+      status: 'starting',
+      startedAt: startedAt.toISOString(),
+      updatedAt: startedAt.toISOString(),
+      expiresAt: new Date(startedAt.getTime() + timeoutMs).toISOString(),
+      timeoutMs,
+      maxBytes,
+      tracePath: getSessionTracePath(session.id),
+      ...(options.output ? { outputPath: resolve(options.output) } : {}),
+      logPath,
+      stopPath,
+    };
+    writeBackgroundTraceState(initialState);
 
-  const childArgs = [
-    cliEntry,
-    'trace',
-    'start',
-    '--background-worker',
-    captureId,
-    '--timeout',
-    String(timeoutMs),
-    '--max-mb',
-    String(maxBytes / (1024 * 1024)),
-    '--quiet',
-    '-s',
-    session.id,
-  ];
-  if (options.output) childArgs.push('--output', resolve(options.output));
-  if (options.match) childArgs.push('--match', options.match);
-  if (options.maxPayload) childArgs.push('--max-payload', String(options.maxPayload));
-  if (options.mode) childArgs.push(options.mode);
-  if (globalOptions.trace) childArgs.push('--debug');
-
-  const logFd = fs.openSync(logPath, 'w');
-  const child = spawn(process.execPath, childArgs, {
-    detached: true,
-    env: process.env,
-    stdio: ['ignore', logFd, logFd],
+    try {
+      const pid = await spawnBackgroundTraceWorker(initialState, options, globalOptions.trace);
+      if (readBackgroundTraceState(session.id)?.captureId !== captureId) {
+        throw new Error('Background trace reservation disappeared before worker registration');
+      }
+      writeBackgroundTraceState({ ...initialState, pid });
+    } catch (error) {
+      if (readBackgroundTraceState(session.id)?.captureId === captureId) {
+        writeBackgroundTraceState({
+          ...initialState,
+          status: 'failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
+    }
   });
-  fs.closeSync(logFd);
-  child.unref();
-  if (!child.pid) {
-    updateBackgroundTraceState(session.id, captureId, {
-      status: 'failed',
-      error: 'Failed to spawn background trace process',
-    });
-    throw new Error('Failed to spawn background trace process');
-  }
 
-  updateBackgroundTraceState(session.id, captureId, { pid: child.pid });
-  const state = await waitForBackgroundState(
+  const state = await waitForBackgroundTraceState(
     session.id,
     captureId,
-    (candidate) => candidate.status !== 'starting',
-    5000
+    (candidate) => candidate.status !== 'starting' || !isProcessAlive(candidate.pid)
   );
   if (state?.status === 'failed') {
     throw new Error(`Background trace failed to start: ${state.error ?? `see ${state.logPath}`}`);
+  }
+  if (state?.status === 'starting') {
+    await withBackgroundTraceState(session.id, (current) => {
+      if (current?.captureId === captureId && isBackgroundTraceActive(current)) {
+        requestBackgroundTraceStop(current);
+      }
+    });
   }
   if (!state || state.status !== 'running' || !isProcessAlive(state.pid)) {
     throw new Error(`Background trace did not become ready; see ${logPath}`);
@@ -562,46 +621,74 @@ async function runBackgroundTraceWorker(
   options: TraceOptions,
   globalOptions: { session?: string; trace?: boolean }
 ): Promise<void> {
-  const session = await resolveSession(globalOptions.session);
+  const sessionId = globalOptions.session;
+  if (!sessionId) throw new Error('Background trace worker requires a session ID');
   const captureId = options.backgroundWorker!;
-  const registered = await waitForBackgroundState(
-    session.id,
+  const registered = await waitForBackgroundTraceState(
+    sessionId,
     captureId,
-    (state) => state.pid === process.pid,
-    5000
+    (state) => state.pid !== 0 || state.status !== 'starting'
   );
-  if (!registered || registered.pid !== process.pid) {
+  if (
+    !registered ||
+    registered.sessionId !== sessionId ||
+    registered.pid !== process.pid ||
+    (registered.status !== 'starting' && registered.status !== 'stopping')
+  ) {
     throw new Error('Background trace worker was not registered by its parent process');
   }
 
-  try {
-    const result = await runLiveTrace(session.id, options, globalOptions.trace ?? false, 'start', {
-      onStarted: () => {
-        updateBackgroundTraceState(session.id, captureId, { status: 'running' });
-      },
-      onCleanupPending: () => {
-        updateBackgroundTraceState(session.id, captureId, {
-          status: 'stopping',
-          error: 'cleanup_pending: waiting for exclusive controller ownership',
-        });
-      },
+  const updateOwnedState = (update: (state: BackgroundTraceState) => void) =>
+    withBackgroundTraceState(sessionId, (state) => {
+      if (state?.captureId === captureId && state.pid === process.pid) update(state);
     });
-    updateBackgroundTraceState(session.id, captureId, {
+  let completion: Pick<
+    BackgroundTraceState,
+    'status' | 'stopReason' | 'events' | 'bytesWritten' | 'error'
+  > = { status: 'failed' };
+  try {
+    const session =
+      registered.status === 'starting'
+        ? await loadBoundTraceSession(sessionId, registered.sessionBinding)
+        : undefined;
+    const result = session
+      ? await runLiveTrace(session, options, globalOptions.trace ?? false, 'start', {
+          state: registered,
+          onStarted: (canPublish) =>
+            updateOwnedState((state) => {
+              if (
+                canPublish() &&
+                state.status === 'starting' &&
+                !backgroundTraceStopRequested(state.stopPath, state.captureId)
+              ) {
+                writeBackgroundTraceState({ ...state, status: 'running' });
+              }
+            }),
+          onCleanupPending: () =>
+            updateOwnedState((state) => {
+              writeBackgroundTraceState({
+                ...state,
+                status: 'stopping',
+                error: 'cleanup_pending: waiting for exclusive controller ownership',
+              });
+            }),
+        })
+      : { stopReason: 'requested' as const, events: [], bytesWritten: 0 };
+    completion = {
       status: 'stopped',
-      stoppedAt: new Date().toISOString(),
       stopReason: result.stopReason,
       events: result.events.length,
       bytesWritten: result.bytesWritten,
-    });
+      error: undefined,
+    };
   } catch (error) {
-    updateBackgroundTraceState(session.id, captureId, {
-      status: 'failed',
-      stoppedAt: new Date().toISOString(),
-      error: error instanceof Error ? error.message : String(error),
-    });
+    completion.error = error instanceof Error ? error.message : String(error);
     throw error;
   } finally {
-    clearBackgroundTraceStop(session.id);
+    await updateOwnedState((state) => {
+      clearBackgroundTraceStop(sessionId, captureId);
+      writeBackgroundTraceState({ ...state, ...completion, stoppedAt: new Date().toISOString() });
+    });
   }
 }
 
@@ -621,20 +708,44 @@ async function traceStop(globalOptions: {
   format?: 'json' | 'pretty';
 }): Promise<void> {
   const session = await resolveSession(globalOptions.session);
-  const state = readBackgroundTraceState(session.id);
-  if (!state || !isBackgroundTraceActive(state)) {
-    output(formatBackgroundTraceState(state), globalOptions.format ?? 'pretty');
+  const { requested, inactive } = await withBackgroundTraceState(session.id, async (state) => {
+    await loadBoundTraceSession(session.id, traceSessionBinding(session));
+    if (!state || !isBackgroundTraceActive(state)) return { inactive: state };
+    requestBackgroundTraceStop(state);
+    return { requested: state };
+  });
+  if (!requested) {
+    output(formatBackgroundTraceState(inactive), globalOptions.format ?? 'pretty');
     return;
   }
 
-  requestBackgroundTraceStop(state);
-  updateBackgroundTraceState(session.id, state.captureId, { status: 'stopping' });
-  const stopped = await waitForBackgroundState(
+  let stopped = await waitForBackgroundTraceState(
     session.id,
-    state.captureId,
-    (candidate) => candidate.status === 'stopped' || candidate.status === 'failed',
-    5000
+    requested.captureId,
+    (candidate) => !isBackgroundTraceActive(candidate)
   );
+  const exited =
+    stopped !== null &&
+    stopped.status !== 'stopped' &&
+    stopped.status !== 'failed' &&
+    !isProcessAlive(stopped.pid);
+  if (exited) {
+    // The worker can publish its final state and exit after the waiter's last read.
+    const latest = readBackgroundTraceState(session.id);
+    stopped = latest?.captureId === requested.captureId ? latest : null;
+  }
+  if (!stopped) throw new Error('Background trace changed before its stop could be confirmed');
+  if (stopped.status === 'failed') {
+    throw new Error(`Background trace failed to stop cleanly: ${stopped.error ?? stopped.logPath}`);
+  }
+  if (stopped.status !== 'stopped') {
+    if (exited) {
+      throw new Error(
+        `Background trace worker exited before confirming stop; see ${stopped.logPath}`
+      );
+    }
+    throw new Error(`Background trace stop is still pending: ${stopped.error ?? stopped.logPath}`);
+  }
   output(formatBackgroundTraceState(stopped), globalOptions.format ?? 'pretty');
 }
 
@@ -656,19 +767,15 @@ async function traceStart(
         'Use --background to return immediately.\n'
     );
   }
-  const result = await runLiveTrace(
-    globalOptions.session,
-    options,
-    globalOptions.trace ?? false,
-    'start'
-  );
+  const session = await resolveSession(globalOptions.session);
+  const result = await runLiveTrace(session, options, globalOptions.trace ?? false, 'start');
   output(
     {
       success: true,
       events: result.events.length,
       bytesWritten: result.bytesWritten,
       stopReason: result.stopReason,
-      output: getSessionTracePath((await resolveSession(globalOptions.session)).id),
+      output: getSessionTracePath(session.id),
     },
     globalOptions.format ?? 'pretty'
   );
@@ -678,7 +785,12 @@ async function traceTail(
   options: TraceOptions,
   globalOptions: { session?: string; trace?: boolean }
 ): Promise<void> {
-  await runLiveTrace(globalOptions.session, options, globalOptions.trace ?? false, 'tail');
+  await runLiveTrace(
+    await resolveSession(globalOptions.session),
+    options,
+    globalOptions.trace ?? false,
+    'tail'
+  );
 }
 
 async function traceSummary(
@@ -710,8 +822,14 @@ async function traceWatch(
   const view = options.view ?? 'session';
   const events = options.source
     ? (await resolveTraceSource(options.source, globalOptions.session)).events
-    : (await runLiveTrace(globalOptions.session, options, globalOptions.trace ?? false, 'watch'))
-        .events;
+    : (
+        await runLiveTrace(
+          await resolveSession(globalOptions.session),
+          options,
+          globalOptions.trace ?? false,
+          'watch'
+        )
+      ).events;
 
   const assertion = options.assert ?? (view === 'ws' ? 'profile:reconnect' : 'no-console-errors');
   const result = evaluateWatchAssertion(events, assertion, view);

@@ -5,6 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { BatchExecutor } from '../../src/actions/executor.ts';
 import { validateSteps } from '../../src/actions/validate.ts';
+import { getActionReceiptCapture } from '../../src/browser/action-dispatch.ts';
 import {
   computeModifierBitmask,
   MODIFIER_CODES,
@@ -219,11 +220,16 @@ describe('press with modifiers dispatches correct sequence', () => {
 
     expect(result.success).toBe(true);
     expect(page.calls).toHaveLength(1);
-    expect(page.calls[0]!.method).toBe('press');
-    expect(page.calls[0]!.args).toEqual([
-      'c',
-      { modifiers: ['Control'], timeout: expect.any(Number) },
-    ]);
+    const call = page.calls[0]!;
+    expect(call.method).toBe('press');
+    expect(call.args).toHaveLength(2);
+    const [key, options] = call.args as [string, object];
+    expect(key).toBe('c');
+    expect(Object.fromEntries(Object.entries(options))).toEqual({
+      modifiers: ['Control'],
+      timeout: expect.any(Number),
+    });
+    expect(getActionReceiptCapture(options)).toBeDefined();
   });
 
   test('shortcut batch action fails without combo', async () => {

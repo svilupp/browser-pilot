@@ -14,6 +14,7 @@ import {
   getDefaultSession,
   listSessions,
   loadSession,
+  SessionCleanupDeferredError,
   type SessionData,
 } from '../session.ts';
 import { getSessionLogger, type LogEntry } from '../session-logger.ts';
@@ -199,9 +200,14 @@ export async function listCommand(
   const stale = sessions.filter((s) => now - new Date(s.lastActivity).getTime() > TWO_DAYS_MS);
   const fresh = sessions.filter((s) => now - new Date(s.lastActivity).getTime() <= TWO_DAYS_MS);
 
-  if (stale.length > 0) {
-    for (const s of stale) {
-      await deleteSessionFull(s.id);
+  let cleaned = 0;
+  for (const s of stale) {
+    try {
+      await deleteSessionFull(s.id, { expected: s });
+      cleaned++;
+    } catch (error) {
+      if (!(error instanceof SessionCleanupDeferredError)) throw error;
+      fresh.push(s);
     }
   }
 
@@ -210,8 +216,8 @@ export async function listCommand(
     return;
   }
 
-  if (stale.length > 0) {
-    console.log(`Cleaned ${stale.length} stale session(s) (>2 days old).\n`);
+  if (cleaned > 0) {
+    console.log(`Cleaned ${cleaned} stale session(s) (>2 days old).\n`);
   }
 
   if (fresh.length === 0) {

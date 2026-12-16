@@ -4,12 +4,14 @@
 
 import * as fs from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { daemonControlMatches, stopDaemonForRecovery } from '../../daemon/control.ts';
 import { isDaemonAlive, stopDaemon } from '../../daemon/lifecycle.ts';
 import {
+  acquireDaemonLock,
   cleanStaleDaemonLocks,
   countSessionReferences,
+  type DaemonDescriptor,
   endpointFingerprint,
   listDaemonDescriptors,
   readDaemonDescriptor,
@@ -18,7 +20,13 @@ import {
 import type { ProviderReleaseResult } from '../../providers/types.ts';
 import { output } from '../output.ts';
 import { releaseBrowserbaseSession } from '../provider-release.ts';
-import { deleteSessionFull, listSessions, type SessionData } from '../session.ts';
+import {
+  deleteSessionFull,
+  listSessions,
+  SessionCleanupDeferredError,
+  type SessionData,
+  withStoppedSessionTrace,
+} from '../session.ts';
 
 const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
 
@@ -170,54 +178,69 @@ async function deleteSessionWithDaemonStop(
   session: SessionData,
   force: boolean
 ): Promise<ProviderReleaseResult | undefined> {
-  const shared =
-    session.transport?.mode === 'daemon' &&
-    !!session.transport.daemonId &&
-    (await countSessionReferences(session.transport.daemonId)) > 1;
-  const providerRelease = shared || force ? undefined : await releaseBrowserbaseSession(session);
-  if (providerRelease?.status === 'cleanup_pending') return providerRelease;
-  const descriptor =
-    session.transport?.mode === 'daemon' && session.transport.daemonId
-      ? await readDaemonDescriptor(session.transport.daemonId)
-      : null;
-  const ownedPid = descriptor?.pid ?? session.daemon?.pid;
-  const ownerAlive = !!ownedPid && isDaemonAlive(ownedPid);
-  const identityMatches =
-    !ownerAlive ||
-    (await daemonControlMatches({
-      socketPath: descriptor?.socketPath ?? session.daemon!.socketPath,
-      ...(session.transport?.mode === 'daemon' && session.transport.daemonId
-        ? { daemonId: session.transport.daemonId }
-        : {}),
-      endpointFingerprint: descriptor?.endpointFingerprint ?? endpointFingerprint(session.wsUrl),
-    }));
-  if (!shared && ownerAlive && identityMatches) {
-    if (force && session.provider === 'cloudflare') {
-      await stopDaemonForRecovery({
-        pid: ownedPid,
-        socketPath: descriptor?.socketPath ?? session.daemon!.socketPath,
-        ...(session.transport?.mode === 'daemon' && session.transport.daemonId
-          ? { daemonId: session.transport.daemonId }
-          : {}),
-        endpointFingerprint: descriptor?.endpointFingerprint ?? endpointFingerprint(session.wsUrl),
-      });
-    } else await stopDaemon(ownedPid).catch(() => {});
-  }
-  if (!shared && session.transport?.mode === 'daemon' && session.transport.daemonId) {
-    await removeDaemonDescriptor(session.transport.daemonId, descriptor?.pid);
-  }
-  // The daemon socket/log may live under the bootstrap session directory even
-  // when another logical session still references it. Never unlink that
-  // runtime while the shared browser owner is active.
+  const daemonId = session.transport?.mode === 'daemon' ? session.transport.daemonId : undefined;
+  let releasePending: ProviderReleaseResult | undefined;
   await deleteSessionFull(session.id, {
-    preserveDaemonRuntime: shared || (ownerAlive && !identityMatches),
+    expected: session,
+    withRuntime: async (remove, checkSession) => {
+      const releaseRegistry = daemonId ? await acquireDaemonLock(daemonId) : undefined;
+      try {
+        const current = await checkSession();
+        if (
+          !current ||
+          current.wsUrl !== session.wsUrl ||
+          (current.transport?.mode === 'daemon' ? current.transport.daemonId : undefined) !==
+            daemonId
+        ) {
+          throw new SessionCleanupDeferredError(`Session "${session.id}" changed during cleanup`);
+        }
+        // The bootstrap directory can still contain the runtime used by another alias.
+        if (daemonId && (await countSessionReferences(daemonId)) > 1) {
+          await remove(true, current);
+          return;
+        }
+        const providerRelease = force ? undefined : await releaseBrowserbaseSession(session);
+        if (providerRelease?.status === 'cleanup_pending') {
+          releasePending = providerRelease;
+          return;
+        }
+        const descriptor = daemonId ? await readDaemonDescriptor(daemonId) : null;
+        const runtime = descriptor ?? current.daemon;
+        let preserveRuntime = false;
+        if (runtime && isDaemonAlive(runtime.pid)) {
+          const owner = {
+            pid: runtime.pid,
+            socketPath: runtime.socketPath,
+            ...(daemonId ? { daemonId } : {}),
+            endpointFingerprint: endpointFingerprint(session.wsUrl),
+          };
+          preserveRuntime = !(await daemonControlMatches(owner));
+          if (!preserveRuntime) {
+            if (force && session.provider === 'cloudflare') await stopDaemonForRecovery(owner);
+            else if (!(await stopDaemon(runtime.pid).catch(() => false))) {
+              throw new SessionCleanupDeferredError(
+                `Daemon for session "${session.id}" did not stop; cleanup was retained`
+              );
+            }
+          }
+        }
+        if (runtime && !preserveRuntime && !isDaemonAlive(runtime.pid)) {
+          await cleanupDeadRuntimeFiles(runtime, daemonId);
+        }
+        if (daemonId) await removeDaemonDescriptor(daemonId, descriptor?.pid);
+        await remove(preserveRuntime, current);
+      } finally {
+        await releaseRegistry?.();
+      }
+    },
   });
-  return undefined;
+  return releasePending;
 }
 
 async function cleanSelectedSessions(
   sessions: SessionData[],
-  force = false
+  force: boolean,
+  deferred: ReadonlyMap<string, string>
 ): Promise<{
   cleaned: string[];
   retained: Array<{ sessionId: string; providerRelease?: ProviderReleaseResult; error?: string }>;
@@ -228,9 +251,10 @@ async function cleanSelectedSessions(
     sessionId: string;
     providerRelease?: ProviderReleaseResult;
     error?: string;
-  }> = [];
+  }> = Array.from(deferred, ([sessionId, error]) => ({ sessionId, error }));
   const warnings: string[] = [];
   for (const session of sessions) {
+    if (deferred.has(session.id)) continue;
     try {
       const providerRelease = await deleteSessionWithDaemonStop(session, force);
       if (providerRelease) {
@@ -254,64 +278,157 @@ async function cleanSelectedSessions(
   return { cleaned, retained, warnings };
 }
 
+async function unlinkIfPresent(filePath: string): Promise<void> {
+  try {
+    await fs.promises.unlink(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function cleanupDeadRuntimeFiles(
+  runtime: { pid: number; socketPath: string; heartbeatPath?: string },
+  ownerId?: string
+): Promise<void> {
+  // Current daemons use a random instance ID in both filenames. Older shared
+  // paths can be rebound by another runtime, so they are not safe to unlink.
+  const instance = /^bp-([A-Za-z0-9_-]{22})\.sock$/.exec(basename(runtime.socketPath))?.[1];
+  if (instance) {
+    const paths = [runtime.socketPath, runtime.heartbeatPath].filter(
+      (filePath): filePath is string => filePath !== undefined
+    );
+    const sameRuntimeFile = (left: string, right: string) => {
+      if (resolve(left) === resolve(right)) return true;
+      try {
+        const a = fs.statSync(left);
+        const b = fs.statSync(right);
+        return a.dev === b.dev && a.ino === b.ino;
+      } catch {
+        return false;
+      }
+    };
+    const sharesPath = (socketPath: string, heartbeatPath?: string) =>
+      paths.some(
+        (filePath) =>
+          sameRuntimeFile(filePath, socketPath) ||
+          (heartbeatPath !== undefined && sameRuntimeFile(filePath, heartbeatPath))
+      );
+    const replacementDescriptors = await listDaemonDescriptors();
+    const replacementSessions = await listSessions();
+    const pathInUse =
+      replacementDescriptors.some(
+        (other) =>
+          other.id !== ownerId &&
+          isDaemonAlive(other.pid) &&
+          sharesPath(other.socketPath, other.heartbeatPath)
+      ) ||
+      replacementSessions.some(
+        (session) =>
+          session.daemon &&
+          session.daemon.pid !== runtime.pid &&
+          isDaemonAlive(session.daemon.pid) &&
+          sharesPath(session.daemon.socketPath, session.daemon.heartbeatPath)
+      );
+    if (!pathInUse) {
+      // A hard kill skips shutdown hooks. Remove only files from this instance.
+      await unlinkIfPresent(runtime.socketPath);
+      if (basename(runtime.heartbeatPath ?? '') === `daemon-${instance}.heartbeat`) {
+        await unlinkIfPresent(runtime.heartbeatPath!);
+      }
+    }
+  }
+}
+
+async function cleanupRegisteredDaemon(descriptor: DaemonDescriptor): Promise<boolean> {
+  if (isDaemonAlive(descriptor.pid)) {
+    const identityMatches = await daemonControlMatches({
+      socketPath: descriptor.socketPath,
+      daemonId: descriptor.id,
+      endpointFingerprint: descriptor.endpointFingerprint,
+    });
+    if (!identityMatches) {
+      // The PID or socket belongs to a different runtime. Drop only the stale pointer.
+      await removeDaemonDescriptor(descriptor.id, descriptor.pid);
+      return true;
+    }
+    if (!(await stopDaemon(descriptor.pid).catch(() => false)) || isDaemonAlive(descriptor.pid)) {
+      return false;
+    }
+  }
+  await cleanupDeadRuntimeFiles(descriptor, descriptor.id);
+  await removeDaemonDescriptor(descriptor.id, descriptor.pid);
+  return true;
+}
+
+async function cleanupUnreferencedDaemon(
+  selected: DaemonDescriptor,
+  includeHealthy: boolean
+): Promise<boolean> {
+  const release = await acquireDaemonLock(selected.id);
+  try {
+    const current = await readDaemonDescriptor(selected.id);
+    if (
+      !current ||
+      current.pid !== selected.pid ||
+      current.socketPath !== selected.socketPath ||
+      current.startedAt !== selected.startedAt ||
+      current.connectionKey !== selected.connectionKey ||
+      current.endpointFingerprint !== selected.endpointFingerprint ||
+      current.heartbeatPath !== selected.heartbeatPath ||
+      (!includeHealthy && isDaemonAlive(current.pid)) ||
+      (await countSessionReferences(selected.id)) > 0
+    ) {
+      return false;
+    }
+    return await cleanupRegisteredDaemon(current);
+  } finally {
+    await release();
+  }
+}
+
 async function cleanupRegisteredDaemons(
   includeHealthy: boolean,
   dryRun: boolean
-): Promise<{ daemons: string[]; locks: string[] }> {
+): Promise<{ daemons: string[]; locks: string[]; deferred: Map<string, string> }> {
   const selected: string[] = [];
-  // These CLI records need confirmed provider release before their runtime
-  // can be removed. The per-session pass handles them, including --all.
-  const providerOwnedDaemons = new Set(
-    (await listSessions())
-      .filter(
-        (session) =>
-          (session.provider === 'browserbase' || session.provider === 'cloudflare') &&
-          session.transport?.mode === 'daemon'
-      )
-      .map((session) =>
-        session.transport?.mode === 'daemon' ? session.transport.daemonId : undefined
-      )
+  const deferred = new Map<string, string>();
+  // Sessions own their daemon runtime. Drain a live trace in the per-session
+  // pass before shutting down its daemon, regardless of provider or socket path.
+  const sessionDaemons = new Set(
+    (await listSessions()).flatMap((session) =>
+      session.transport?.mode === 'daemon' ? [session.transport.daemonId] : []
+    )
   );
   for (const descriptor of await listDaemonDescriptors()) {
-    if (providerOwnedDaemons.has(descriptor.id)) continue;
+    if (sessionDaemons.has(descriptor.id)) continue;
     // A missing socket plus a live PID is not enough proof to signal the PID;
     // it may have been reused by an unrelated process. `--all` is the explicit
     // operator override. Automatic cleanup handles only dead owners.
     const stale = !isDaemonAlive(descriptor.pid);
     if (!includeHealthy && !stale) continue;
-    selected.push(descriptor.id);
-    if (dryRun) continue;
-    const ownerAlive = isDaemonAlive(descriptor.pid);
-    const identityMatches =
-      !ownerAlive ||
-      (await daemonControlMatches({
-        socketPath: descriptor.socketPath,
-        daemonId: descriptor.id,
-        endpointFingerprint: descriptor.endpointFingerprint,
-      }));
-    if (ownerAlive && identityMatches) {
-      await stopDaemon(descriptor.pid).catch(() => false);
-    }
-    if (ownerAlive && !identityMatches) {
-      // Drop the stale registry pointer, but never unlink or signal runtime
-      // state that did not prove it belongs to this descriptor.
-      await removeDaemonDescriptor(descriptor.id, descriptor.pid);
+    if (dryRun) {
+      selected.push(descriptor.id);
       continue;
     }
-    const fsPromises = await import('node:fs/promises');
-    await fsPromises.unlink(descriptor.socketPath).catch(() => {});
-    if (descriptor.heartbeatPath) {
-      await fsPromises.unlink(descriptor.heartbeatPath).catch(() => {});
-    }
-    await removeDaemonDescriptor(descriptor.id, descriptor.pid);
     const runtimeDir = resolve(dirname(descriptor.socketPath));
     const sessionsRoot = `${resolve(SESSION_DIR)}${sep}`;
     if (includeHealthy && runtimeDir.startsWith(sessionsRoot)) {
-      await fsPromises.rm(runtimeDir, { recursive: true, force: true });
+      const sessionId = runtimeDir.slice(sessionsRoot.length).split(sep)[0]!;
+      try {
+        const cleaned = await withStoppedSessionTrace(sessionId, () =>
+          cleanupUnreferencedDaemon(descriptor, includeHealthy)
+        );
+        if (cleaned) selected.push(descriptor.id);
+      } catch (error) {
+        if (!(error instanceof SessionCleanupDeferredError)) throw error;
+        deferred.set(sessionId, error.message);
+      }
+    } else if (await cleanupUnreferencedDaemon(descriptor, includeHealthy)) {
+      selected.push(descriptor.id);
     }
   }
   const locks = dryRun ? [] : await cleanStaleDaemonLocks();
-  return { daemons: selected, locks };
+  return { daemons: selected, locks, deferred };
 }
 
 export async function cleanCommand(
@@ -331,9 +448,14 @@ export async function cleanCommand(
   );
   const cleanedDaemons = registryCleanup.daemons;
   const cleanedLocks = registryCleanup.locks;
+  const { deferred } = registryCleanup;
+  if (deferred.size > 0) process.exitCode = 1;
   const registryDetails = {
     ...(cleanedDaemons.length > 0 ? { daemons: cleanedDaemons } : {}),
     ...(cleanedLocks.length > 0 ? { locks: cleanedLocks } : {}),
+    ...(deferred.size > 0
+      ? { retained: Array.from(deferred, ([sessionId, error]) => ({ sessionId, error })) }
+      : {}),
   };
 
   // --max-size mode: remove oldest sessions until under limit
@@ -364,6 +486,7 @@ export async function cleanCommand(
             cleaned: 0,
             kept: sessionsWithSize[0]?.id,
             withinLimit: false,
+            ...registryDetails,
           },
           globalOptions.format
         );
@@ -393,7 +516,7 @@ export async function cleanCommand(
       return;
     }
 
-    const cleanup = await cleanSelectedSessions(toRemove, options.force === true);
+    const cleanup = await cleanSelectedSessions(toRemove, options.force === true, deferred);
     // The selection above projected successful deletions. Retained records
     // still count toward the size limit.
     totalSize += toRemove
@@ -414,9 +537,9 @@ export async function cleanCommand(
         ...(totalSize > options.maxSize
           ? { kept: sessionsWithSize[0]?.id, withinLimit: false }
           : {}),
+        ...registryDetails,
         ...(cleanup.retained.length > 0 ? { retained: cleanup.retained } : {}),
         ...(cleanup.warnings.length > 0 ? { warnings: cleanup.warnings } : {}),
-        ...registryDetails,
       },
       globalOptions.format
     );
@@ -462,7 +585,7 @@ export async function cleanCommand(
     return;
   }
 
-  const cleanup = await cleanSelectedSessions(stale, options.force === true);
+  const cleanup = await cleanSelectedSessions(stale, options.force === true, deferred);
 
   output(
     {
@@ -471,9 +594,9 @@ export async function cleanCommand(
         (cleanup.retained.length > 0 ? `; ${cleanup.retained.length} retained for retry` : ''),
       cleaned: cleanup.cleaned.length,
       sessions: cleanup.cleaned,
+      ...registryDetails,
       ...(cleanup.retained.length > 0 ? { retained: cleanup.retained } : {}),
       ...(cleanup.warnings.length > 0 ? { warnings: cleanup.warnings } : {}),
-      ...registryDetails,
     },
     globalOptions.format
   );

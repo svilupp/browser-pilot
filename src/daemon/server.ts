@@ -110,6 +110,8 @@ export interface DaemonServer {
 export interface DaemonIdentity {
   /** Connection-scoped leases are required for owner-held hosted sessions. */
   requireLease?: boolean;
+  /** Location of unfinished owner work across socket replacements. */
+  ownerJournalPath?: string;
   daemonId?: string;
   endpointFingerprint?: string;
   handback?: (
@@ -186,7 +188,7 @@ export async function startDaemonServer(
   );
   let shuttingDown = false;
   const journal = identity?.requireLease
-    ? new OwnerJournal(`${socketPath}.owner-pending`)
+    ? new OwnerJournal(identity.ownerJournalPath ?? `${socketPath}.owner-pending`)
     : undefined;
   const leasedSessions = new WeakMap<Socket, string>();
   const grants = new WeakMap<Socket, string>();
@@ -691,12 +693,9 @@ export async function startDaemonServer(
             client.destroy();
           }
           clients.clear();
-          return new Promise<void>((res) => {
-            server.close(() => {
-              unlink(socketPath).catch(() => {});
-              res();
-            });
-          });
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          // The CLI gives each daemon its own path, including while another instance shuts down.
+          await unlink(socketPath).catch(() => {});
         },
       });
     });

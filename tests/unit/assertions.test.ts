@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test';
 import { BatchExecutor } from '../../src/actions/executor.ts';
 import type { Step } from '../../src/actions/types.ts';
 import { validateSteps } from '../../src/actions/validate.ts';
+import { getActionReceiptCapture } from '../../src/browser/action-dispatch.ts';
 
 /**
  * Create a mock page with controllable behavior for assertion testing.
@@ -71,10 +72,19 @@ function createMockPage(
       calls.push({ method: 'goto', args: [url, options] });
     },
 
-    async click(selector: string | string[], options?: unknown) {
+    async click(selector: string | string[], options: object) {
       calls.push({ method: 'click', args: [selector, options] });
       callCount++;
-      if (callCount <= failUntilAttempt) throw new Error('Click failed');
+      const capture = getActionReceiptCapture(options)!;
+      if (callCount <= failUntilAttempt) {
+        capture.receipt = { dispatchState: 'not_dispatched', retrySafe: true, inputEventsSent: [] };
+        throw new Error('Click failed');
+      }
+      capture.receipt = {
+        dispatchState: 'dispatched',
+        retrySafe: false,
+        inputEventsSent: ['mousePressed', 'mouseReleased'],
+      };
       return true;
     },
 
@@ -176,14 +186,6 @@ function createMockPage(
 
     getLastActionTargetMetadata() {
       return lastActionTargetMetadata;
-    },
-
-    getLastActionReceipt() {
-      return {
-        dispatchState: 'not_dispatched' as const,
-        retrySafe: true,
-        inputEventsSent: [],
-      };
     },
 
     resetLastActionPosition() {

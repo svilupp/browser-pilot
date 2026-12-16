@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { deleteSessionFull } from '../../src/cli/session.ts';
 import { parseJsonRecord } from '../../src/utils/json.ts';
 
 const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
@@ -12,12 +13,16 @@ const OLDEST_SESSION_ID = `bp-clean-oldest-${SESSION_SUFFIX}`;
 
 const deleteCalls: string[] = [];
 const stopCalls: number[] = [];
+let stopResult = true;
 const actualSessionModule = await import(
   new URL('../../src/cli/session.ts?actual', import.meta.url).href
 );
 const actualDaemonLifecycle = await import(
   new URL('../../src/daemon/lifecycle.ts?actual', import.meta.url).href
 );
+const actualDaemonControl = (await import(
+  new URL('../../src/daemon/control.ts?actual', import.meta.url).href
+)) as typeof import('../../src/daemon/control.ts');
 
 let sessions: Array<{
   id: string;
@@ -30,9 +35,16 @@ let sessions: Array<{
 mock.module('../../src/cli/session.ts', () => ({
   ...actualSessionModule,
   listSessions: () => Promise.resolve(sessions),
-  deleteSessionFull: (id: string) => {
-    deleteCalls.push(id);
-    return Promise.resolve();
+  deleteSessionFull: async (...[id, options]: Parameters<typeof deleteSessionFull>) => {
+    const remove = () => {
+      deleteCalls.push(id);
+      return Promise.resolve();
+    };
+    if (options?.withRuntime) {
+      await options.withRuntime(remove, () => Promise.resolve(options.expected ?? null));
+    } else {
+      await remove();
+    }
   },
 }));
 
@@ -40,11 +52,12 @@ mock.module('../../src/daemon/lifecycle.ts', () => ({
   ...actualDaemonLifecycle,
   stopDaemon: (pid: number) => {
     stopCalls.push(pid);
-    return Promise.resolve(true);
+    return Promise.resolve(stopResult);
   },
 }));
 
 void mock.module('../../src/daemon/control.ts', () => ({
+  ...actualDaemonControl,
   daemonControlMatches: () => Promise.resolve(true),
 }));
 
@@ -87,6 +100,7 @@ describe('bp clean --force', () => {
   beforeEach(async () => {
     deleteCalls.length = 0;
     stopCalls.length = 0;
+    stopResult = true;
     originalApiKey = process.env['BROWSERBASE_API_KEY'];
     Reflect.deleteProperty(process.env, 'BROWSERBASE_API_KEY');
     sessions = [
@@ -131,6 +145,7 @@ describe('bp clean --max-size', () => {
   beforeEach(async () => {
     deleteCalls.length = 0;
     stopCalls.length = 0;
+    stopResult = true;
     sessions = [
       {
         id: NEWEST_SESSION_ID,
@@ -165,6 +180,26 @@ describe('bp clean --max-size', () => {
       cleaned: 1,
       sessions: [OLDEST_SESSION_ID],
     });
+  });
+
+  test('retains a session when its daemon does not stop', async () => {
+    stopResult = false;
+    const payload = await captureJsonOutput(() =>
+      cleanCommand(['--max-size', '1KB'], { format: 'json' })
+    );
+
+    expect(stopCalls).toEqual([process.pid]);
+    expect(deleteCalls).toEqual([]);
+    expect(payload).toMatchObject({
+      cleaned: 0,
+      retained: [
+        {
+          sessionId: OLDEST_SESSION_ID,
+          error: expect.stringContaining('did not stop'),
+        },
+      ],
+    });
+    process.exitCode = 0;
   });
 
   test('dry-run does not stop daemons or delete sessions', async () => {

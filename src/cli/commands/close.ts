@@ -16,7 +16,13 @@ import {
 } from '../../daemon/registry.ts';
 import { output } from '../output.ts';
 import { releaseBrowserbaseSession } from '../provider-release.ts';
-import { deleteSession, getDefaultSession, loadSession, type SessionData } from '../session.ts';
+import {
+  deleteSession,
+  getDefaultSession,
+  loadSession,
+  type SessionData,
+  withStoppedSessionTrace,
+} from '../session.ts';
 
 const CLOSE_HELP = `
 bp close - Close a browser session
@@ -106,7 +112,19 @@ export async function closeCommand(
       throw new Error('No session found. Specify a session ID or run "bp list" to see sessions.');
     }
   }
+  const selected = session;
+  await withStoppedSessionTrace(
+    selected.id,
+    () => closeSelectedSession(selected, force, globalOptions.format),
+    selected
+  );
+}
 
+async function closeSelectedSession(
+  session: SessionData,
+  force: boolean,
+  format: 'json' | 'pretty' | undefined
+): Promise<void> {
   // A browser-scoped local daemon is the connection owner, not the lifetime of
   // one logical session. Keep it alive after the last local session closes so
   // the next connect can reuse the same browser WebSocket and consent grant.
@@ -130,7 +148,7 @@ export async function closeCommand(
         providerRelease,
         message: 'Cleanup pending; retry bp close.',
       },
-      globalOptions.format
+      format
     );
     process.exitCode = 1;
     return;
@@ -179,7 +197,12 @@ export async function closeCommand(
               daemonDescriptor?.endpointFingerprint ?? endpointFingerprint(session.wsUrl),
           });
           daemonStopped = true;
-        } else daemonStopped = await stopDaemon(daemonOwner.pid);
+        } else {
+          daemonStopped = await stopDaemon(daemonOwner.pid);
+          if (!daemonStopped) {
+            throw new Error(`Daemon for session "${session.id}" did not stop; close was retained`);
+          }
+        }
       }
     } catch (error) {
       if (isDaemonAlive(daemonOwner.pid)) throw error;
@@ -204,7 +227,7 @@ export async function closeCommand(
   }
 
   // Delete session file
-  await deleteSession(session.id, { preserveDaemonRuntime: keepLocalDaemon });
+  await deleteSession(session.id, { expected: session, preserveDaemonRuntime: keepLocalDaemon });
 
   output(
     {
@@ -221,6 +244,6 @@ export async function closeCommand(
           }
         : {}),
     },
-    globalOptions.format
+    format
   );
 }

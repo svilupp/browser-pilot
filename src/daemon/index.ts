@@ -19,10 +19,10 @@ import { decodeObject, jsonString, optionalJson, parseJson } from '../utils/json
  * 6. Runs until idle timeout, Chrome disconnection, or SIGTERM
  */
 
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBunTransportFactory } from '../adapters/bun/index.ts';
 import { createCDPClient } from '../cdp/client.ts';
@@ -43,6 +43,24 @@ import { startDaemonServer } from './server.ts';
 import type { DaemonInfo } from './types.ts';
 
 const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
+const SOCKET_PATH_BYTES = 104; // macOS sockaddr_un capacity, including the null terminator.
+
+function daemonSocketPath(sessionDir: string, instanceId: string): string {
+  const name = `bp-${instanceId}.sock`;
+  return (
+    [sessionDir, tmpdir()]
+      .map((directory) => resolve(directory, name))
+      .find((path) => Buffer.byteLength(path) < SOCKET_PATH_BYTES) ?? join('/tmp', name)
+  );
+}
+
+function ownerJournalPath(sessionDir: string): string {
+  // Preserve unfinished work recorded beside the original session-scoped socket.
+  const legacySocket = join(sessionDir, 'daemon.sock');
+  if (Buffer.byteLength(legacySocket) < SOCKET_PATH_BYTES) return `${legacySocket}.owner-pending`;
+  const sessionHash = createHash('sha256').update(sessionDir).digest('hex').slice(0, 16);
+  return resolve(tmpdir(), `bp-${sessionHash}.sock.owner-pending`);
+}
 
 function parseSessionRecord(raw: string): Record<string, unknown> | null {
   const parsed: unknown = JSON.parse(raw);
@@ -201,17 +219,8 @@ async function main(): Promise<void> {
 
   const sessionDir = join(SESSION_DIR, sessionId);
   const sessionFilePath = join(SESSION_DIR, `${sessionId}.json`);
-  const sessionSocketPath = join(sessionDir, 'daemon.sock');
-  // macOS sockaddr_un paths are limited to 104 bytes. A host's HOME can
-  // exceed that already (isolated test homes and managed workspaces do).
-  // tmpdir is per-user on macOS; keep the session/registry as the authority.
-  const socketPath =
-    Buffer.byteLength(sessionSocketPath) < 104
-      ? sessionSocketPath
-      : join(
-          tmpdir(),
-          `bp-${createHash('sha256').update(sessionDir).digest('hex').slice(0, 16)}.sock`
-        );
+  const instanceId = randomBytes(16).toString('base64url');
+  const socketPath = daemonSocketPath(sessionDir, instanceId);
 
   // Initialize logging first so all subsequent ops are logged
   initDaemonLog(sessionDir);
@@ -233,7 +242,7 @@ async function main(): Promise<void> {
       `Session loaded: wsUrl=${redactWsUrl(sessionData.wsUrl)}, targetId=${sessionData.targetId ?? 'none'}`
     );
   } catch (err) {
-    daemonLog('error', `Failed to read session file: ${err}`);
+    daemonLog('error', `Failed to read session file: ${String(err)}`);
     closeDaemonLog();
     process.exit(1);
   }
@@ -365,6 +374,7 @@ async function main(): Promise<void> {
       ...(sessionData.daemonId ? { daemonId: sessionData.daemonId } : {}),
       endpointFingerprint: endpointFingerprint(sessionData.wsUrl),
       requireLease: true,
+      ownerJournalPath: ownerJournalPath(sessionDir),
       resolveBinding: async (sessionId) => {
         const { loadSession } = await import('../cli/session.ts');
         const current = await loadSession(sessionId);
@@ -409,12 +419,14 @@ async function main(): Promise<void> {
   daemonLog('info', `Unix socket server ready at ${socketPath}`);
 
   // Write daemon info to session file
+  const heartbeatBase = join(sessionDir, `daemon-${instanceId}`);
+  const heartbeatPath = `${heartbeatBase}.heartbeat`;
   const daemonInfo: DaemonInfo = {
     socketPath,
     pid: process.pid,
     cdpSessionId,
     startedAt: new Date().toISOString(),
-    heartbeatPath: `${sessionFilePath}.heartbeat`,
+    heartbeatPath,
   };
 
   try {
@@ -436,7 +448,7 @@ async function main(): Promise<void> {
   }
 
   // Start heartbeat
-  const heartbeat = startHeartbeat(sessionFilePath);
+  const heartbeat = startHeartbeat(heartbeatBase);
 
   // Handle Chrome WebSocket disconnection
   cdp.on('Inspector.detached', () => {
@@ -486,8 +498,7 @@ async function main(): Promise<void> {
       daemonLog('error', `Error closing CDP: ${String(err)}`);
     }
 
-    // A delayed shutdown from an old daemon must not erase metadata or the
-    // heartbeat written by a replacement daemon for the same logical session.
+    // A delayed shutdown may find a replacement daemon in the session record.
     const clearedOwnSession = await clearDaemonFromSession(sessionFilePath, {
       pid: process.pid,
       socketPath,
@@ -496,24 +507,17 @@ async function main(): Promise<void> {
       daemonLog('info', 'Daemon info removed from session file');
     }
 
-    let removedOwnDescriptor = false;
     if (sessionData.daemonId) {
       // Recovery may hold the registry lock while asking this daemon to stop.
       // Shutdown must not block on that lock; the recovery owner will replace
       // or remove the descriptor after this process exits.
-      removedOwnDescriptor = await removeOwnedDaemonDescriptor(
-        sessionData.daemonId,
-        process.pid,
-        50
-      ).catch(() => false);
+      await removeOwnedDaemonDescriptor(sessionData.daemonId, process.pid, 50).catch(() => false);
     }
 
-    if (clearedOwnSession || removedOwnDescriptor) {
-      try {
-        fs.unlinkSync(`${sessionFilePath}.heartbeat`);
-      } catch {
-        // Sidecar may already be gone.
-      }
+    try {
+      fs.unlinkSync(heartbeatPath);
+    } catch {
+      // Sidecar may already be gone.
     }
 
     daemonLog('info', 'Daemon shutdown complete');
