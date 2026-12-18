@@ -13,6 +13,11 @@ import * as esmJustBash from 'browser-pilot/just-bash';
 import * as esmProviders from 'browser-pilot/providers';
 
 const require = createRequire(import.meta.url);
+assert.equal(
+  typeof require('browser-pilot/adapters/node').InProcessSessionOwner,
+  'function',
+  'cjs: the adapters/node subpath must load via require()'
+);
 const originalFetch = globalThis.fetch;
 try {
   for (const [format, root, providers, browser, core, justBash] of [
