@@ -2,21 +2,21 @@
 
 ## Unreleased
 
-### Fixed
+## [0.11.0] - 2026-12-25
 
-- Bind batch action receipts to their attempt, admit one background trace per
-  session, and preserve artifact input bytes after buffer reuse.
+### Added
 
-## [0.10.1] - 2026-12-16
+- `BROWSER_PILOT_DAEMON_TIMEOUT_MS` lets commands wait longer for the daemon on busy machines. `bp --help` lists the environment variables.
 
 ### Changed
 
-- `bp connect` and `bp list` no longer suggest a viewer link or include
-  `liveViewCommand` in JSON. The viewer remains available on request.
+- `bp connect` and `bp list` no longer suggest a live viewer or return `liveViewCommand` in JSON.
 
 ### Fixed
 
-- `bp live --json` reports the shorter admission window when a Cloudflare endpoint confirms one.
+- A timed-out command no longer leaves its session stuck on `session_busy`.
+- Batch receipts, background traces and artifact writes stay tied to their own operation.
+- `bp live --json` reports the shorter admission window when Cloudflare confirms one.
 
 ## [0.10.0] - 2026-12-15
 

@@ -10,6 +10,7 @@ import { isRecord, jsonString, parseJsonRecord } from '../utils/json.ts';
 import { connect as netConnect, type Socket } from 'node:net';
 import type { Transport } from '../cdp/transport.ts';
 import type { OwnerGrant } from '../owner/lease-controller.ts';
+import { getDaemonTimeoutMs } from '../runtime/env.ts';
 import { DAEMON_CONNECT_TIMEOUT_MS } from './types.ts';
 
 /**
@@ -23,7 +24,7 @@ export function createDaemonTransport(
   socketPath: string,
   options?: { timeout?: number }
 ): Promise<Transport> {
-  const { timeout = DAEMON_CONNECT_TIMEOUT_MS } = options ?? {};
+  const { timeout = getDaemonTimeoutMs(DAEMON_CONNECT_TIMEOUT_MS) } = options ?? {};
 
   return new Promise<Transport>((resolve, reject) => {
     const handleInitialError = (err: Error) => {

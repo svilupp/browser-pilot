@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   clearEnvOverrides,
+  getDaemonTimeoutMs,
   getEnv,
   requireEnv,
   setEnvOverrides,
@@ -109,5 +110,24 @@ describe('runtime env overrides', () => {
         globalThis.process = realProcess;
       }
     });
+  });
+});
+
+describe('getDaemonTimeoutMs', () => {
+  const read = (value: string | undefined) =>
+    withEnv({ BROWSER_PILOT_DAEMON_TIMEOUT_MS: value }, () => getDaemonTimeoutMs(1000));
+
+  test('uses the caller default when unset or blank', async () => {
+    expect(await read(undefined)).toBe(1000);
+    expect(await read(' ')).toBe(1000);
+  });
+
+  test('uses the configured value', async () => {
+    expect(await read('15000')).toBe(15000);
+  });
+
+  test('rejects values that are not usable millisecond timeouts', async () => {
+    for (const value of ['15s', '0', '-1', '1.5', 'Infinity', '2147483648'])
+      await expect(read(value)).rejects.toThrow('BROWSER_PILOT_DAEMON_TIMEOUT_MS');
   });
 });

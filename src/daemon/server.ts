@@ -398,6 +398,8 @@ export async function startDaemonServer(
         } else if (request.method === 'daemon.acquireLease') {
           cleanup.drainObservers(!owner.active);
           await cleanup.ready();
+          // Cleanup can outlast the client's timeout. A lease for a closed socket is never released.
+          if (disconnected) throw new OwnerLeaseError('session_busy: client disconnected');
           if (shuttingDown) throw new OwnerLeaseError('session_busy: owner is shutting down');
           if (journal?.unfinished)
             throw new OwnerLeaseError(
