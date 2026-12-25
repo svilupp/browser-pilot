@@ -59,6 +59,31 @@ describe('CLI Help Completeness', () => {
     expect(result.stdout).toContain('actions     Complete action reference');
   });
 
+  test('bp --help and the CLI guide list every BROWSER_PILOT_ variable', async () => {
+    const names = new Set<string>();
+    for await (const file of new Bun.Glob('src/**/*.ts').scan('.')) {
+      if (file === 'src/cli/index.ts') continue;
+      const source = await Bun.file(file).text();
+      for (const [name] of source.matchAll(/BROWSER_PILOT_[A-Z_]+/g)) names.add(name);
+    }
+    names.add('BROWSER_PILOT_NO_DOTENV');
+    expect(names).toContain('BROWSER_PILOT_DAEMON_TIMEOUT_MS');
+
+    const { stdout } = await runCLI(['--help']);
+    const guide = await Bun.file('docs/cli.md').text();
+    for (const name of names) {
+      expect(stdout).toContain(name);
+      expect(guide).toContain(`| \`${name}\` |`);
+    }
+  });
+
+  test('bp rejects an invalid daemon timeout before running a command', async () => {
+    const result = await runCLI(['list'], { env: { BROWSER_PILOT_DAEMON_TIMEOUT_MS: '15s' } });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('BROWSER_PILOT_DAEMON_TIMEOUT_MS must be a positive integer');
+  });
+
   test('bp --version prints only version and exits 0', async () => {
     const expected = (await Bun.file(new URL('../../package.json', import.meta.url)).json()) as {
       version: string;

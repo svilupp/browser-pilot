@@ -76,9 +76,28 @@ export function requireEnv(name: string): string {
   return value;
 }
 
+/** Whether a boolean setting is on (`1` or `true`). */
+export function isEnvEnabled(name: string): boolean {
+  return ['1', 'true'].includes((getEnv(name) ?? '').trim().toLowerCase());
+}
+
 /** Whether CI/hermetic execution explicitly disables detached daemons. */
 export function isDaemonDisabledByEnv(): boolean {
-  return ['1', 'true'].includes((getEnv('BROWSER_PILOT_NO_DAEMON') ?? '').trim().toLowerCase());
+  return isEnvEnabled('BROWSER_PILOT_NO_DAEMON');
+}
+
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Time allowed for the daemon to accept a connection or grant a lease. */
+export function getDaemonTimeoutMs(defaultMs: number): number {
+  const raw = (getEnv('BROWSER_PILOT_DAEMON_TIMEOUT_MS') ?? '').trim();
+  if (!raw) return defaultMs;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0 || value > MAX_TIMER_MS)
+    throw new Error(
+      `BROWSER_PILOT_DAEMON_TIMEOUT_MS must be a positive integer in milliseconds, got "${raw}"`
+    );
+  return value;
 }
 
 /** Snapshot the active environment including explicit overrides. */

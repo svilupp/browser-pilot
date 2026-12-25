@@ -5,6 +5,8 @@
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { DAEMON_CONNECT_TIMEOUT_MS } from '../daemon/types.ts';
+import { getDaemonTimeoutMs, isEnvEnabled } from '../runtime/env.ts';
 import { CLI_ROUTE_GROUPS, ROOT_HELP_COMMANDS } from './command-registry.ts';
 import { actionsCommand } from './commands/actions.ts';
 import { audioCommand } from './commands/audio.ts';
@@ -110,9 +112,18 @@ Options:
   -h, --help            Show help
   --version             Print CLI version
 
-  BROWSER_PILOT_NO_DOTENV=1
-                        Skip automatic .env loading (Bun already auto-loads .env;
-                        this affects the built dist/cli.mjs running under Node)
+Environment (flags win; switches accept 1 or true; *_MS is milliseconds):
+  Variable                         Default   Purpose
+  BROWSER_PILOT_AUTH               unset     Saved login for connect, like --auth
+  BROWSER_PILOT_DAEMON_TIMEOUT_MS  500/1000  Wait for daemon connection/lease; set 15000 on
+                                             loaded machines if either times out
+  BROWSER_PILOT_NO_DAEMON          off       Connect directly, like --no-daemon (CI)
+  BROWSER_PILOT_NO_DOTENV          off       Skip .env loading (Node only; Bun loads its own)
+
+  Credentials keep their provider's names:
+  BROWSERBASE_API_KEY, BROWSERBASE_PROJECT_ID, BROWSER_USE_API_KEY,
+  CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, CF_ACCESS_CLIENT_ID,
+  CF_ACCESS_CLIENT_SECRET, OPENAI_API_KEY (audio transcription)
 
 Notes:
   Start with "record summary" or "trace summary" before opening raw artifacts.
@@ -237,10 +248,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const dotenvDisabled = ['1', 'true'].includes(
-    (process.env['BROWSER_PILOT_NO_DOTENV'] ?? '').trim().toLowerCase()
-  );
-  if (!dotenvDisabled) {
+  if (!isEnvEnabled('BROWSER_PILOT_NO_DOTENV')) {
     loadDotenv(envFile, { warnOnMissing: envFileExplicit });
   }
 
@@ -280,6 +288,9 @@ async function main(): Promise<void> {
   }
 
   try {
+    // Reject a bad value here; daemon health checks would report it as a dead daemon.
+    if (!options.help) getDaemonTimeoutMs(DAEMON_CONNECT_TIMEOUT_MS);
+
     switch (command) {
       case 'quickstart':
         await quickstartCommand();

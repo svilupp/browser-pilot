@@ -66,6 +66,9 @@ export interface DaemonInfo {
 /** Timeout for CLI to connect to daemon socket (ms) */
 export const DAEMON_CONNECT_TIMEOUT_MS = 500;
 
+/** Default time a CLI command waits for its lease (ms) */
+export const DAEMON_LEASE_TIMEOUT_MS = 1000;
+
 /** Opt-in idle timeout before daemon self-exits (ms) — 60 minutes */
 export const DAEMON_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 

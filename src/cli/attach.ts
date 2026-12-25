@@ -26,8 +26,9 @@ import {
   removeDaemonDescriptor,
   writeDaemonDescriptor,
 } from '../daemon/registry.ts';
+import { DAEMON_LEASE_TIMEOUT_MS } from '../daemon/types.ts';
 import { addBatchToPage, connect } from '../index.ts';
-import { getEnv, isDaemonDisabledByEnv } from '../runtime/env.ts';
+import { getDaemonTimeoutMs, getEnv, isDaemonDisabledByEnv } from '../runtime/env.ts';
 import { resolveCLIEndpoint } from './browser-endpoint.ts';
 import { spawnDaemon, waitForDaemonReady } from './daemon-spawn.ts';
 import {
@@ -546,7 +547,9 @@ export async function attachSession(
           ownerEpoch: string;
           grantId: string;
           rawCompatibility?: boolean;
-        }>('daemon.acquireLease', { session: session.id }, null, { timeout: 1000 });
+        }>('daemon.acquireLease', { session: session.id }, null, {
+          timeout: getDaemonTimeoutMs(DAEMON_LEASE_TIMEOUT_MS),
+        });
         if (ownerGrant.protocolVersion !== 2 || !ownerGrant.ownerEpoch || !ownerGrant.grantId)
           throw new Error(
             'Daemon owner protocol version 2 is required; upgrade the owner outside an active workflow'

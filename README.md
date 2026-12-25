@@ -271,7 +271,7 @@ file privacy, expiry/rotation, and the GitHub Actions pattern.
 
 ## Shared named sessions
 
-The prepared 0.8.0 build lets Flightplan and BP borrow one named daemon session in turn. One controller holds the browser at a time; handback drains admitted actions and invalidates cached refs. Contention returns `session_busy`, and uncertain work requires reconciliation.
+Flightplan and BP can borrow one named daemon session in turn. One controller holds the browser at a time; handback drains admitted actions and invalidates cached refs. Contention returns `session_busy`, and uncertain work requires reconciliation.
 
 Use `borrowNamedSession` for trusted raw-compatible access or `borrowOwnerActions` with a trusted host policy for typed native actions. Strict owners refuse raw CDP. Native prechecks do not make renderer execution atomic. See [shared owner setup and compatibility](./docs/guides/shared-owner.md).
 

@@ -66,6 +66,23 @@ Session transport:
   explicitly). Use `bp daemon list`, then `bp daemon stop --daemon-id <id>`
   when no logical session remains.
 
+## Environment variables
+
+`bp --help` lists the same settings. Browser Pilot's own variables start with
+`BROWSER_PILOT_`. Switches accept `1` or `true`, durations end in `_MS`, and a
+command-line flag wins over its variable.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BROWSER_PILOT_AUTH` | unset | Saved login for `bp connect`, like `--auth` |
+| `BROWSER_PILOT_DAEMON_TIMEOUT_MS` | 500 to connect, 1000 for a lease | How long a command waits for the daemon. One value replaces both limits. Try `15000` on heavily loaded machines. |
+| `BROWSER_PILOT_NO_DAEMON` | off | Connect directly, like `--no-daemon` |
+| `BROWSER_PILOT_NO_DOTENV` | off | Skip the Node CLI's `.env` loader |
+
+Credentials keep their provider's names: `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID`,
+`BROWSER_USE_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CF_ACCESS_CLIENT_ID`,
+`CF_ACCESS_CLIENT_SECRET` and `OPENAI_API_KEY`.
+
 ## First-party Cloudflare sessions
 
 ```sh

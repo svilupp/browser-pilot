@@ -601,3 +601,28 @@ test('rapid acknowledged disconnect permits next acquisition and runs end/close 
   await final.send('daemon.acquireLease');
   expect(revokes).toBe(10);
 });
+
+test('a client that leaves during cleanup never receives the lease', async () => {
+  const f = fixture((async () => ({})) as CDPClient['send']);
+  const cleanup = Promise.withResolvers<void>();
+  const server = await open(f.path, f.cdp, {
+    ownerActions: {
+      rawAllowed: true,
+      revoke: () => cleanup.promise,
+    } as unknown as DaemonIdentity['ownerActions'],
+  });
+  const a = await client(f.path);
+  await a.send('daemon.acquireLease');
+  await a.close();
+
+  const b = await client(f.path);
+  await expect(b.send('daemon.acquireLease', undefined, null, { timeout: 50 })).rejects.toThrow(
+    'timed out'
+  );
+  await b.close();
+  while (server.clientCount > 0) await Bun.sleep(5);
+  cleanup.resolve();
+
+  const c = await client(f.path);
+  await c.send('daemon.acquireLease');
+});

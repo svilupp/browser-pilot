@@ -93,6 +93,7 @@ bp trace summary -s vt --view voice
 ## Stable expectations
 
 - Local CLI sessions use one browser-scoped daemon by default; CI sets `BROWSER_PILOT_NO_DAEMON=1`
+- If the daemon times out on a busy machine, set `BROWSER_PILOT_DAEMON_TIMEOUT_MS=15000`; `bp --help` lists the environment variables
 - Closing the final local logical session leaves the daemon reusable; inspect it with `bp daemon list`
 - WebMCP tools are page-scoped and must be listed again after navigation
 
