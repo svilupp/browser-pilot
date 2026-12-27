@@ -150,6 +150,8 @@ import {
 const DEFAULT_TIMEOUT = 30000;
 
 interface ActionElement extends ElementInfo {
+  /** Role and name when the ref was resolved. */
+  refSemantics?: Pick<RefBinding, 'role' | 'name'>;
   objectId: string;
   proofId?: string;
   refSelectors?: string[];
@@ -1567,6 +1569,7 @@ export class Page {
             throw e;
           }
 
+          await this.confirmRef(element);
           const fillPos = await this.getElementPosition({ objectId });
           if (fillPos) this.setLastActionPosition(fillPos.center, fillPos.bbox);
 
@@ -1726,6 +1729,7 @@ export class Page {
             throw e;
           }
 
+          await this.confirmRef(element);
           const typePos = await this.getElementPosition({ objectId });
           if (typePos) this.setLastActionPosition(typePos.center, typePos.bbox);
           this._lastActionTargetMetadata = await this.getActionTargetMetadata({ objectId });
@@ -1836,6 +1840,7 @@ export class Page {
             throw e;
           }
 
+          await this.confirmRef(element);
           const selectPos = await this.getElementPosition({ objectId });
           if (selectPos) this.setLastActionPosition(selectPos.center, selectPos.bbox);
           this._lastActionTargetMetadata = await this.getActionTargetMetadata({ objectId });
@@ -6132,8 +6137,12 @@ export class Page {
           const match = await this.resolveRefSelector(selector);
           if (match) {
             this._lastMatchedSelector = selector;
+            const ref = selector.slice(4);
+            const refSemantics =
+              this.snapshotRefs.entries[ref] ?? this.legacyRefs.get(ref)?.semantics;
             return {
               ...match,
+              refSemantics,
               objectId: await this.resolveObjectId(match.nodeId, this.actionTargetGroup),
             };
           }
@@ -6243,6 +6252,39 @@ export class Page {
       refSelectors,
       isLabel: selected.className === 'HTMLLabelElement',
     };
+  }
+
+  /** The page can relabel a ref's element while an action waits for it to become ready. */
+  private async confirmRef(element: ActionElement): Promise<void> {
+    const { selector, backendNodeId, refSemantics } = element;
+    // Resolving the ref again would invalidate the node IDs this action holds.
+    if (refSemantics && !(await this.matchesRefSemantics(backendNodeId, refSemantics)))
+      throw new CapabilityError(
+        'STALE_REF',
+        `Ref ${selector.slice(4)} is stale. Take a fresh snapshot.`
+      );
+  }
+
+  private async matchesRefSemantics(
+    backendNodeId: number,
+    expected: Pick<RefBinding, 'role' | 'name'>
+  ): Promise<boolean> {
+    const { nodes } = await this.cdp.send<{
+      nodes?: Array<{
+        backendDOMNodeId?: number;
+        ignored?: boolean;
+        role?: { value?: string };
+        name?: { value?: string };
+      }>;
+    }>('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: false });
+    if (!Array.isArray(nodes))
+      throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Ref identity returned no AX nodes');
+    const actual = nodes.find((node) => node.backendDOMNodeId === backendNodeId && !node.ignored);
+    return (
+      actual !== undefined &&
+      (actual.role?.value ?? 'generic').toLowerCase() === expected.role &&
+      (actual.name?.value ?? '') === expected.name
+    );
   }
 
   private async verifyActionTarget(
@@ -6413,22 +6455,7 @@ export class Page {
     }
     const expected = binding ?? legacy?.semantics;
     if (expected) {
-      const { nodes } = await this.cdp.send<{
-        nodes?: Array<{
-          backendDOMNodeId?: number;
-          ignored?: boolean;
-          role?: { value?: string };
-          name?: { value?: string };
-        }>;
-      }>('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: false });
-      if (!Array.isArray(nodes))
-        throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Ref identity returned no AX nodes');
-      const actual = nodes.find((node) => node.backendDOMNodeId === backendNodeId && !node.ignored);
-      if (
-        !actual ||
-        (actual.role?.value ?? 'generic').toLowerCase() !== expected.role ||
-        (actual.name?.value ?? '') !== expected.name
-      ) {
+      if (!(await this.matchesRefSemantics(backendNodeId, expected))) {
         if (generation === this.refGeneration && state === this.snapshotRefs) {
           if (binding) {
             this.retiredRefs.add(ref);
@@ -6839,6 +6866,7 @@ export class Page {
     if (result.value === 'hidden' && !options.strictTarget) {
       await dispatch.captureBeforeInput();
       await this.verifyActionTarget(control ?? element);
+      await this.confirmRef(control ?? element);
       await dispatch.send(
         () =>
           this.cdp.send('Runtime.callFunctionOn', {
@@ -6887,6 +6915,7 @@ export class Page {
       );
     let pressed = false;
     try {
+      await this.confirmRef(control ?? element);
       await check(point, capture);
       await sendMouse('mousePressed');
       pressed = true;
