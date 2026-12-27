@@ -355,6 +355,29 @@ describe('RequestInterceptor', () => {
       // btoa('Hello World') = 'SGVsbG8gV29ybGQ='
       expect(call?.params?.['body']).toBe('SGVsbG8gV29ybGQ=');
     });
+
+    test('should send non-Latin-1 response and POST bodies as UTF-8', async () => {
+      const text = 'Žluťoučký 你好 🎧';
+      const utf8 = Buffer.from(text, 'utf8').toString('base64');
+      await interceptor.enable();
+      interceptor.addHandler({ urlPattern: '*' }, async (request, actions) => {
+        if (request.method === 'POST') await actions.continue({ postData: text });
+        else await actions.fulfill({ status: 200, body: text });
+      });
+
+      for (const method of ['GET', 'POST']) {
+        await mockCdp.emitAsync('Fetch.requestPaused', {
+          requestId: method,
+          request: { url: 'https://example.com', method, headers: {} },
+          resourceType: 'XHR',
+          frameId: 'frame1',
+          isNavigationRequest: false,
+        });
+      }
+
+      expect(mockCdp.findCall('Fetch.fulfillRequest')?.params?.['body']).toBe(utf8);
+      expect(mockCdp.findCall('Fetch.continueRequest')?.params?.['postData']).toBe(utf8);
+    });
   });
 
   describe('actions.fail()', () => {

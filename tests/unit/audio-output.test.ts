@@ -41,12 +41,17 @@ function createMockCDPClient() {
   };
 }
 
-function createFakeAudioPayload(samples: number, amplitude: number, sampleRate = 48000): string {
+function createFakeAudioPayload(
+  samples: number,
+  amplitude: number,
+  sampleRate = 48000,
+  rightAmplitude = amplitude
+): string {
   const left = new Float32Array(samples);
   const right = new Float32Array(samples);
   for (let i = 0; i < samples; i++) {
     left[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
-    right[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
+    right[i] = rightAmplitude * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
   }
 
   const leftB64 = bufferToBase64(new Uint8Array(left.buffer));
@@ -301,6 +306,23 @@ describe('AudioOutput', () => {
     expect(result.left.length).toBe(1600);
     expect(result.right.length).toBe(1600);
     expect(calculateRMS(result.left)).toBeGreaterThan(0.3);
+  });
+
+  test.each([
+    ['right-only', 0, 0.5],
+    ['quiet', 0.005, 0.005],
+  ])('prefers %s sound to silence at another rate', async (_case, left, right) => {
+    const cdp = createMockCDPClient();
+    const output = new AudioOutput(cdp as unknown as CDPClient);
+    await output.start();
+    for (const payload of [
+      createFakeAudioPayload(4800, 0),
+      createFakeAudioPayload(1600, left, 16000, right),
+    ]) {
+      cdp.emit('Runtime.bindingCalled', { name: '__bpAudioOutputData', payload });
+    }
+
+    expect(await output.stop()).toMatchObject({ sampleRate: 16000, durationMs: 100 });
   });
 
   test('diagnostics include AudioContext and tap counts', async () => {

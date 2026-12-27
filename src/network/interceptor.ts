@@ -3,6 +3,7 @@ import { reportDiagnostic } from '../trace/tracer.ts';
  * Request interception implementation
  */
 
+import { bufferToBase64 } from '../audio/encoding.ts';
 import type { CDPClient } from '../cdp/client.ts';
 import type {
   ContinueRequestOptions,
@@ -223,7 +224,7 @@ export class RequestInterceptor {
       headers: options?.headers
         ? Object.entries(options.headers).map(([name, value]) => ({ name, value }))
         : undefined,
-      postData: options?.postData ? btoa(options.postData) : undefined,
+      postData: options?.postData ? utf8ToBase64(options.postData) : undefined,
     });
   }
 
@@ -240,7 +241,11 @@ export class RequestInterceptor {
       requestId,
       responseCode: options.status,
       responseHeaders: headers,
-      body: options.isBase64Encoded ? options.body : options.body ? btoa(options.body) : undefined,
+      body: options.isBase64Encoded
+        ? options.body
+        : options.body
+          ? utf8ToBase64(options.body)
+          : undefined,
     });
   }
 
@@ -253,4 +258,8 @@ export class RequestInterceptor {
       errorReason: options?.reason ?? 'BlockedByClient',
     });
   }
+}
+
+function utf8ToBase64(text: string): string {
+  return bufferToBase64(new TextEncoder().encode(text));
 }
