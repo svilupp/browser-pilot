@@ -333,6 +333,10 @@ export class Recorder {
     return this.stopping;
   }
   private async cleanup(): Promise<void> {
+    // Dispose first: Chrome delivers events the page already sent before it answers
+    // the page-side cleanup, so detaching earlier would lose the last actions.
+    for (const script of this.scripts) this.capture.cleanupErrors.push(...(await script.dispose()));
+    this.scripts = [];
     if (this.bindingHandler) {
       this.cdp.off('Runtime.bindingCalled', this.bindingHandler);
       this.bindingHandler = null;
@@ -341,8 +345,6 @@ export class Recorder {
       this.cdp.off(event, handler);
     this.networkHandlers = [];
     this.traceHandlers = [];
-    for (const script of this.scripts) this.capture.cleanupErrors.push(...(await script.dispose()));
-    this.scripts = [];
     // Never disable domains shared with an unrelated consumer on this CDP session.
   }
   async dispose(): Promise<void> {
@@ -388,8 +390,8 @@ export class Recorder {
   private async finalize(): Promise<FullRecordingOutput> {
     this.recording = false;
     this.state = 'stopping';
-    const duration = clockNow() - this.startTime;
     await this.cleanup();
+    const duration = clockNow() - this.startTime;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = this.options.drainTimeoutMs ?? 5000;
     await Promise.race([
@@ -454,7 +456,7 @@ export class Recorder {
    * Handle incoming binding call from the browser.
    */
   private handleBindingCall(payload: string): void {
-    if (!this.recording || this.limited) return;
+    if (!this.accepting) return;
 
     try {
       if (payload.length > 65536) return;
@@ -523,7 +525,7 @@ export class Recorder {
   }
 
   private handleTraceBindingCall(payload: string): void {
-    if (!this.recording || this.limited) return;
+    if (!this.accepting) return;
 
     try {
       const data = decodeObject(parseJson(payload), {
@@ -563,7 +565,7 @@ export class Recorder {
     handler: (params: Record<string, unknown>) => void
   ): void {
     const guarded = (params: Record<string, unknown>) => {
-      if (!this.limited && this.recording && this.reserve(params)) handler(params);
+      if (this.accepting && this.reserve(params)) handler(params);
     };
     this.cdp.on(event, guarded);
     this.networkHandlers.push({ event, handler: guarded });
@@ -571,7 +573,7 @@ export class Recorder {
 
   private subscribeTrace(event: string, handler: (params: Record<string, unknown>) => void): void {
     const guarded = (params: Record<string, unknown>) => {
-      if (!this.limited && this.recording && this.reserve(params)) handler(params);
+      if (this.accepting && this.reserve(params)) handler(params);
     };
     this.cdp.on(event, guarded);
     this.traceHandlers.push({ event, handler: guarded });
@@ -580,6 +582,10 @@ export class Recorder {
   /** Check if a URL matches the configured filter. */
   get byteCount(): number {
     return this.retainedBytes;
+  }
+  /** Events still in flight count until stop() has cleaned up the page. */
+  private get accepting(): boolean {
+    return !this.limited && (this.recording || this.state === 'stopping');
   }
   get limitReached(): boolean {
     return this.limited;

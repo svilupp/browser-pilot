@@ -399,6 +399,7 @@ function buildCDPClient(
   let messageId = 0;
   let currentSessionId: string | undefined;
   let connected = true;
+  let failure: Error | undefined;
 
   const pending = new Map<number, PendingRequest>();
   // Legacy, default-session-scoped handlers keyed by event method.
@@ -436,12 +437,31 @@ function buildCDPClient(
     if (debug) reportDiagnostic('error', 'cdp', `[CDP] ${problem} (${raw.length} characters)`);
   };
 
+  const failConnection = (error: Error) => {
+    failure = error;
+    connected = false;
+    rejectPending(error, () => true);
+    void transport.close().catch(() => {});
+    if (debug)
+      reportDiagnostic('error', 'cdp', '[CDP] Transport error:', redactUrlSecrets(error.message));
+  };
+
   // Handle incoming messages
   transport.onMessage((raw: string) => {
+    if (failure) return;
     let msg: CDPResponse | CDPEvent;
+    let parsed: unknown;
 
     try {
-      const parsed: unknown = JSON.parse(raw);
+      parsed = JSON.parse(raw);
+    } catch {
+      // The stream is corrupt, so any reply may be lost. Never include the
+      // message or the parser error: both can quote secrets.
+      failConnection(new Error('CDP connection failed: received a message that is not valid JSON'));
+      return;
+    }
+
+    try {
       if (!isRecord(parsed)) {
         reportUnreadable('Ignoring non-object message', raw);
         return;
@@ -636,13 +656,7 @@ function buildCDPClient(
     rejectPending(new Error('WebSocket connection closed'), () => true);
   });
 
-  transport.onError((error: Error) => {
-    if (debug)
-      reportDiagnostic('error', 'cdp', '[CDP] Transport error:', redactUrlSecrets(error.message));
-    connected = false;
-    rejectPending(error, () => true);
-    void transport.close().catch(() => {});
-  });
+  transport.onError(failConnection);
 
   const client: CDPClient = {
     async send<T = unknown>(
@@ -652,7 +666,7 @@ function buildCDPClient(
       options?: CDPSendOptions
     ): Promise<T> {
       if (!connected) {
-        throw new Error('CDP client is not connected');
+        throw new Error(`CDP client is not connected${failure ? `: ${failure.message}` : ''}`);
       }
 
       const effectiveTimeout = options?.timeout ?? timeout;

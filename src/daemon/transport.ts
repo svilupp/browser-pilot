@@ -61,14 +61,21 @@ export function createDaemonTransport(
       const closeHandlers: Array<() => void> = [];
       const errorHandlers: Array<(error: Error) => void> = [];
 
-      socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('utf-8');
+      // Keeps a character that is split across chunks intact.
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => {
+        buffer += chunk;
         let newlineIdx = buffer.indexOf('\n');
         while (newlineIdx !== -1) {
           const line = buffer.slice(0, newlineIdx).trim();
           buffer = buffer.slice(newlineIdx + 1);
           if (line.length > 0) {
-            const response = parseJsonRecord(line);
+            let response: Record<string, unknown> = {};
+            try {
+              response = parseJsonRecord(line);
+            } catch {
+              // The CDP client below reports unreadable messages.
+            }
             const responseId = typeof response['id'] === 'number' ? response['id'] : undefined;
             const result = isRecord(response['result']) ? response['result'] : undefined;
             if (responseId !== undefined && beginning.delete(responseId)) {

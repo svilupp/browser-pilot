@@ -332,12 +332,13 @@ export class LiveTraceCollector {
   }
 
   async stop(options: { requireCleanup?: boolean } = {}): Promise<CanonicalTraceEvent[]> {
+    // Dispose first: events the page already sent arrive before cleanup is answered.
+    const cleanupErrors = await this.script?.dispose();
+    this.script = undefined;
     for (const { event, handler } of this.handlers) {
       this.cdp.off(event, handler);
     }
     this.handlers.length = 0;
-    const cleanupErrors = await this.script?.dispose();
-    this.script = undefined;
     if (options.requireCleanup && cleanupErrors?.length)
       throw new Error('Trace instrumentation cleanup is incomplete');
     return [...this.events];

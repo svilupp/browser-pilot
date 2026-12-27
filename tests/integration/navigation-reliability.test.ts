@@ -304,10 +304,11 @@ test('a crash rejects an outstanding read and navigation wait while a sibling st
   await page.goto(url('/disposable'));
   await sibling.goto(url('/sibling').replace('127.0.0.1', 'localhost'));
   const sessionId = page.cdpClient.sessionId!;
-  const startedAt = performance.now();
   const command = page.evaluate('new Promise(() => {})');
-  const navigation = page.waitForNavigation({ timeout: 5000 });
-  const crash = page.cdpClient.send('Page.crash', undefined, undefined, { timeout: 5000 });
+  // Chrome writes a crash report before it announces the crash, which can take seconds
+  // under load. The errors below tell a crash from a timeout, so allow it the time.
+  const navigation = page.waitForNavigation({ timeout: 20000 });
+  const crash = page.cdpClient.send('Page.crash', undefined, undefined, { timeout: 20000 });
   const results = await Promise.allSettled([command, navigation, crash]);
   expect(results).toEqual([
     {
@@ -323,7 +324,6 @@ test('a crash rejects an outstanding read and navigation wait while a sibling st
       reason: expect.objectContaining({ message: expect.stringContaining('CDP session crashed') }),
     },
   ]);
-  expect(performance.now() - startedAt).toBeLessThan(2000);
   expect(page.cdpClient.hasSession(sessionId)).toBe(false);
   expect(await sibling.title()).toBe('/sibling');
-});
+}, 30000);

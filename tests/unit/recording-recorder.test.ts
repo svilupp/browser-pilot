@@ -10,6 +10,7 @@
 import { describe, expect, jest, test } from 'bun:test';
 import { Recorder } from '../../src/recording/recorder.ts';
 import { recorderCleanupScript } from '../../src/recording/script.ts';
+import { traceCleanupScript } from '../../src/trace/script.ts';
 
 /**
  * Create a mock CDP client that tracks sent commands and can emit events.
@@ -280,6 +281,70 @@ describe('Recorder CDP Integration', () => {
 });
 
 describe('recording lifecycle regressions', () => {
+  test('events are ignored while a failed start cleans up', async () => {
+    const cdp = createMockCDPClient();
+    const captured: string[] = [];
+    const recorder = new Recorder(cdp as never, {
+      onEvent: (event) => {
+        captured.push(event.kind);
+      },
+    });
+    cdp.send = async <T>(method: string): Promise<T> => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') throw new Error('page is gone');
+      if (method === 'Runtime.removeBinding')
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName,
+          payload: JSON.stringify({
+            kind: 'click',
+            timestamp: Date.now(),
+            url: 'https://example.com/start',
+            selectors: [{ selector: '#late', quality: 'id' }],
+          }),
+        });
+      return {} as T;
+    };
+    await expect(recorder.start()).rejects.toThrow('page is gone');
+    expect(captured).toEqual([]);
+    expect(recorder.getEvents()).toEqual([]);
+  });
+
+  test('stop keeps a click and trace event the page sent before its listeners were removed', async () => {
+    const cdp = createMockCDPClient();
+    const captured: string[] = [];
+    const recorder = new Recorder(cdp as never, {
+      onEvent: (event) => {
+        captured.push(event.kind);
+      },
+    });
+    await recorder.start();
+    // Chrome can answer the mouse command before it reports the click it caused.
+    // Page events only precede the reply to a later command run in the same page.
+    const send = cdp.send;
+    cdp.send = async <T>(method: string, params?: unknown): Promise<T> => {
+      const expression = (params as { expression?: string } | undefined)?.expression;
+      await Promise.resolve();
+      if (expression === recorderCleanupScript(recorder.id))
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName,
+          payload: JSON.stringify({
+            kind: 'click',
+            timestamp: Date.now(),
+            url: 'https://example.com/start',
+            selectors: [{ selector: '#last', quality: 'id' }],
+          }),
+        });
+      if (expression === traceCleanupScript(recorder.id))
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName.replace('__recorder_', '__bpTrace_'),
+          payload: JSON.stringify({ event: 'ws.frame.sent' }),
+        });
+      return send.call(cdp, method, params) as Promise<T>;
+    };
+    const output = await recorder.stop();
+    expect(output.steps).toMatchObject([{ action: 'click', selector: '#last' }]);
+    expect(output.traceEvents?.map((event) => event.event)).toEqual(['ws.frame.sent']);
+    expect(captured).toEqual(['click']);
+  });
   test('drains ordered asynchronous captures and retains failed actions', async () => {
     const cdp = createMockCDPClient();
     cdp.mockResponse('Page.addScriptToEvaluateOnNewDocument', { identifier: 'owned-script' });

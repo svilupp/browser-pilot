@@ -1,259 +1,82 @@
 /**
- * Recording integration tests
- *
- * Tests the full recording flow with a real browser:
- * - Script injection and event capture
- * - Click action recording with selectors
- * - Input recording with values
- * - Password field redaction
- * - Multi-selector array ordering
+ * Recording with a real browser: clicks, field values, redaction and navigation.
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { Recorder } from '../../src/recording/recorder.ts';
-import { waitUntil, withRetry } from '../utils/retry.ts';
 import { TestContext } from './setup.ts';
 
 const ctx = new TestContext();
+beforeAll(() => ctx.setup());
+afterAll(() => ctx.teardown());
 
-describe('Recording Integration', () => {
-  beforeAll(() => ctx.setup());
-  afterAll(() => ctx.teardown());
-  afterEach(() => ctx.resetPage());
+async function startRecording(path: string) {
+  const { page, baseUrl } = ctx.get();
+  await page.goto(`${baseUrl}/${path}`);
+  const recorder = new Recorder(page.cdpClient);
+  await recorder.start();
+  return { page, baseUrl, recorder };
+}
 
-  test('should record click action with selectors', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
-
-      // Start recording
-      const recorder = new Recorder(page.cdpClient);
-      await recorder.start();
-
-      // Simulate a click via CDP
-      await simulateClick(page, '#show-dynamic');
-
-      // Stop and get output
-      const output = await recorder.stop();
-
-      // Verify we got a click step
-      expect(output.steps.length).toBeGreaterThanOrEqual(1);
-
-      const clickStep = output.steps.find((s) => s.action === 'click');
-      expect(clickStep).toBeDefined();
-
-      // Should have selector (either string or array)
-      expect(clickStep?.selector).toBeDefined();
+test('records click and submit with selectors ordered by quality', async () => {
+  const { page, recorder } = await startRecording('login.html');
+  const point = (await page.evaluate(() => {
+    const box = document.querySelector('[data-testid="submit"]')!.getBoundingClientRect();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  })) as { x: number; y: number };
+  // Raw input, then stop at once: Chrome may report the click after this reply.
+  for (const type of ['mousePressed', 'mouseReleased'])
+    await page.cdpClient.send('Input.dispatchMouseEvent', {
+      type,
+      ...point,
+      button: 'left',
+      clickCount: 1,
     });
-  });
-
-  test('should record input with value', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/form.html`);
-
-      // Start recording
-      const recorder = new Recorder(page.cdpClient);
-      await recorder.start();
-
-      // Type into name field
-      await page.fill('#name', 'Test User');
-
-      // Small delay to ensure events are captured
-      await sleep(100);
-
-      // Stop and get output
-      const output = await recorder.stop();
-
-      // Verify we got a fill step
-      const fillStep = output.steps.find((s) => s.action === 'fill');
-      expect(fillStep).toBeDefined();
-      expect(fillStep?.value).toBe('Test User');
-    });
-  });
-
-  test('should redact password field values', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/login.html`);
-
-      // Start recording
-      const recorder = new Recorder(page.cdpClient);
-      await recorder.start();
-
-      // Type into password field
-      await page.fill('#password', 'supersecret123');
-
-      // Small delay to ensure events are captured
-      await sleep(100);
-
-      // Stop and get output
-      const output = await recorder.stop();
-
-      // Find fill step for password
-      const passwordStep = output.steps.find(
-        (s) => s.action === 'fill' && s.value === '[REDACTED]'
-      );
-      expect(passwordStep).toBeDefined();
-
-      // Verify the actual password is NOT in the output
-      const hasPlainPassword = output.steps.some((s) => s.value === 'supersecret123');
-      expect(hasPlainPassword).toBe(false);
-    });
-  });
-
-  test('should generate multi-selector arrays ordered by quality', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/login.html`);
-
-      // Start recording
-      const recorder = new Recorder(page.cdpClient);
-      await recorder.start();
-
-      // Click on element with data-testid (stable attr)
-      await simulateClick(page, '[data-testid="submit"]');
-
-      // Stop and get output
-      const output = await recorder.stop();
-
-      // Find the click step
-      const clickStep = output.steps.find((s) => s.action === 'click');
-      expect(clickStep).toBeDefined();
-
-      // Selector should be an array (multiple candidates) or string
-      const selector = clickStep?.selector;
-      if (Array.isArray(selector)) {
-        // First selector should be role-name (highest priority)
-        // Order: role-name > text > aria-label > testid > stable-attr > id > css-path
-        const firstSelector = selector[0];
-        expect(firstSelector).toContain('role=button');
-        // data-testid should also be present in the array
-        const hasTestId = selector.some((s) => s.includes('data-testid'));
-        expect(hasTestId).toBe(true);
-      } else if (typeof selector === 'string') {
-        // Single selector - could be role-name or stable-attr
-        expect(selector).toBeTruthy();
-      }
-    });
-  });
-
-  test.skipIf(!!process.env['CI'])('should record navigation via goto steps', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
-
-      // Start recording
-      const recorder = new Recorder(page.cdpClient);
-      await recorder.start();
-
-      // Navigate to form page
-      await page.goto(`${baseUrl}/form.html`);
-
-      // Wait for recorder script to be injected on new page instead of
-      // relying on a fixed sleep that races with faster navigation.
-      await waitUntil(
-        async () =>
-          Boolean(await page.evaluate(() => (window as { __bpRecorders?: unknown }).__bpRecorders)),
-        {
-          timeout: 2000,
-          interval: 50,
-          message: 'Recorder script was not injected after navigation',
-        }
-      );
-
-      // Click something on the new page
-      await simulateClick(page, '#name');
-
-      // Wait until the post-navigation interaction is actually captured.
-      // The goto step is synthesized from the first event on the new URL.
-      await waitUntil(
-        async () => recorder.getEvents().some((event) => event.url.includes('/form.html')),
-        {
-          timeout: 2000,
-          interval: 50,
-          message: 'Recorder did not capture an event on the navigated page',
-        }
-      );
-
-      // Stop and get output
-      const output = await recorder.stop();
-
-      // Should have a goto step for the navigation
-      const gotoStep = output.steps.find((s) => s.action === 'goto');
-      expect(gotoStep).toBeDefined();
-      expect(gotoStep?.url).toContain('form.html');
-    });
-  });
-
-  test('should handle empty recording', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
-
-      // Start recording
-      const recorder = new Recorder(page.cdpClient);
-      await recorder.start();
-
-      // Don't do anything, just stop immediately
-      const output = await recorder.stop();
-
-      // Output should be valid with empty steps
-      expect(output.recordedAt).toBeDefined();
-      expect(output.startUrl).toContain('basic.html');
-      expect(output.duration).toBeGreaterThanOrEqual(0);
-      expect(output.steps).toEqual([]);
-    });
-  });
+  const { steps } = await recorder.stop();
+  expect(steps).toMatchObject([
+    {
+      action: 'click',
+      selector: ["role=button[name='Login']", 'text=Login', '[data-testid="submit"]', '#login-btn'],
+    },
+    { action: 'submit', selector: '#login-form' },
+  ]);
 });
 
-/**
- * Simulate a real click via CDP Input events
- */
-async function simulateClick(
-  page: { cdpClient: { send: (m: string, p?: Record<string, unknown>) => Promise<unknown> } },
-  selector: string
-): Promise<void> {
-  // Get element position via evaluate
-  const cdp = page.cdpClient;
+test('records a filled value', async () => {
+  const { page, recorder } = await startRecording('form.html');
+  await page.fill('#name', 'Test User');
+  const { steps } = await recorder.stop();
+  expect(steps).toMatchObject([
+    {
+      action: 'fill',
+      selector: ["role=textbox[name='Name *']", '[name="name"]', '#name'],
+      value: 'Test User',
+    },
+  ]);
+});
 
-  const result = (await cdp.send('Runtime.evaluate', {
-    expression: `(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return null;
-      const rect = el.getBoundingClientRect();
-      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-    })()`,
-    returnByValue: true,
-  })) as { result: { value: { x: number; y: number } | null } };
+test('redacts password values everywhere in the output', async () => {
+  const { page, recorder } = await startRecording('login.html');
+  await page.fill('#password', 'supersecret123');
+  const output = await recorder.stop();
+  expect(output.steps).toMatchObject([{ action: 'fill', value: '[REDACTED]' }]);
+  expect(JSON.stringify(output)).not.toContain('supersecret123');
+});
 
-  const pos = result.result.value;
-  if (!pos) throw new Error(`Element not found: ${selector}`);
+test('records a navigation as a goto step and keeps recording on the new page', async () => {
+  const { page, baseUrl, recorder } = await startRecording('basic.html');
+  await page.goto(`${baseUrl}/form.html`);
+  await page.click('#name');
+  const { steps } = await recorder.stop();
+  expect(steps).toMatchObject([
+    { action: 'goto', url: `${baseUrl}/form.html` },
+    { action: 'click', selector: ["role=textbox[name='Name *']", '[name="name"]', '#name'] },
+  ]);
+});
 
-  // Dispatch mouse events
-  await cdp.send('Input.dispatchMouseEvent', {
-    type: 'mousePressed',
-    x: pos.x,
-    y: pos.y,
-    button: 'left',
-    clickCount: 1,
-  });
-
-  await cdp.send('Input.dispatchMouseEvent', {
-    type: 'mouseReleased',
-    x: pos.x,
-    y: pos.y,
-    button: 'left',
-    clickCount: 1,
-  });
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+test('an empty recording has a start URL and no steps', async () => {
+  const { baseUrl, recorder } = await startRecording('basic.html');
+  const output = await recorder.stop();
+  expect(output.startUrl).toBe(`${baseUrl}/basic.html`);
+  expect(output.steps).toEqual([]);
+});

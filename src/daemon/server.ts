@@ -31,8 +31,10 @@ import type { DaemonEvent, DaemonRequest, DaemonResponse } from './types.ts';
  */
 function createLineReader(socket: Socket, onLine: (line: string) => void): void {
   let buffer = '';
-  socket.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf-8');
+  // Keeps a character that is split across chunks intact.
+  socket.setEncoding('utf8');
+  socket.on('data', (chunk: string) => {
+    buffer += chunk;
     let newlineIdx = buffer.indexOf('\n');
     while (newlineIdx !== -1) {
       const line = buffer.slice(0, newlineIdx).trim();
