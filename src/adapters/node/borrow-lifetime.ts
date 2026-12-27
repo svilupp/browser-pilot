@@ -11,6 +11,7 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
     throw new Error('Named session borrowing cancelled before acquisition');
 
   const acquisition = new AbortController();
+  const observations = new AbortController();
   let markReady!: () => void;
   const ready = new Promise<void>((resolve) => {
     markReady = resolve;
@@ -46,7 +47,8 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
   }
 
   function detach(): Promise<void> {
-    cleanup ??= (async () => {
+    if (cleanup) return cleanup;
+    cleanup = (async () => {
       let forced = false;
       let stopCleanupTimer: (() => void) | undefined;
       cleanupDeadline ??= now() + DEFAULT_CDP_COMMAND_TIMEOUT_MS;
@@ -85,11 +87,13 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
         else await cdp?.close();
       }
     })();
+    observations.abort(new Error('Named session borrowing has ended'));
     return cleanup;
   }
 
   return {
     acquisitionSignal: acquisition.signal,
+    observationSignal: observations.signal,
     graceMs: grace,
     acquired(client: CDPClient) {
       cdp = client;

@@ -61,6 +61,7 @@ export interface AttachOptions {
   persistBinding?: boolean;
   borrow?: {
     signal: AbortSignal;
+    observationSignal: AbortSignal;
     run: RunOwnerOperation;
     onGrant(client: CDPClient, grant: OwnerGrant): void;
   };
@@ -529,15 +530,16 @@ export async function attachSession(
 
         const { withOwnerOperations } = await import('../owner/page-operations.ts');
         const originalPage = browser.page.bind(browser);
-        const run = options.borrow?.run;
+        const { run, observationSignal } = options.borrow ?? {};
         browser.page = (...args: Parameters<typeof browser.page>) => {
-          const open = async () => withOwnerOperations(await originalPage(...args), cdp, run);
+          const open = async () =>
+            withOwnerOperations(await originalPage(...args), cdp, run, observationSignal);
           return run ? run(open) : open();
         };
         return {
           session: attachedSession,
           browser,
-          page: withOwnerOperations(page, cdp, run),
+          page: withOwnerOperations(page, cdp, run, observationSignal),
           viaDaemon: true,
         };
       } catch (err) {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CDPClient } from '../../src/cdp/client.ts';
@@ -14,7 +14,7 @@ afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(pause?: 'grant' | 'handback' | 'release') {
+async function fixture(pause?: 'grant' | 'handback' | 'release' | 'navigation' | 'selector') {
   const dir = mkdtempSync(join(tmpdir(), 'bp-borrow-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const dirSessions = join(dir, '.browser-pilot', 'sessions');
@@ -44,7 +44,15 @@ async function fixture(pause?: 'grant' | 'handback' | 'release') {
   };
   const send = (async (method, params) => {
     if (method === 'Target.getTargets') return { targetInfos: [target] };
+    if (method === 'Page.getFrameTree') {
+      if (existsSync(join(dir, 'navigation-wait'))) await checkpoint('navigation');
+      return { frameTree: { frame: { id: 'main', loaderId: 'loaded' } } };
+    }
     if (method === 'Runtime.evaluate') {
+      if (String(params?.['expression']).includes('borrow-wait-fixture')) {
+        await checkpoint('selector');
+        return { result: { type: 'boolean', value: false } };
+      }
       if (params?.['expression'] === 'held') {
         entered.resolve();
         await finish.promise;
@@ -131,6 +139,96 @@ async function fixture(pause?: 'grant' | 'handback' | 'release') {
 }
 
 const raw = "import { borrowNamedSession } from './src/adapters/node/named-session.ts';";
+
+for (const [kind, checkpoint, wait, end] of [
+  ['navigation', 'navigation', 'loan.page.waitForNavigation(options)', 'cancel.abort()'],
+  [
+    'selector',
+    'selector',
+    'loan.page.waitFor("#borrow-wait-fixture", { ...options, signal: new AbortController().signal })',
+    'loan.detach().catch(() => {})',
+  ],
+  [
+    'readiness',
+    'selector',
+    'loan.page.waitForReady({ ...options, any: [{ selector: "#borrow-wait-fixture" }] })',
+    'cancel.abort()',
+  ],
+] as const) {
+  test(`ending a borrow stops a ${kind} wait while its admitted read drains`, async () => {
+    const f = await fixture(checkpoint);
+    const child = f.run(`
+      ${raw}
+      import { writeFileSync } from 'node:fs';
+      const cancel = new AbortController();
+      const loan = await borrowNamedSession({ session: 'test', targetPolicy: 'selected', signal: cancel.signal });
+      process.once('SIGINT', () => { ${end}; });
+      writeFileSync(process.env.HOME + '/navigation-wait', '');
+      const options = { optional: true, timeout: 4000, pollInterval: 2000 };
+      const waited = await ${wait}.then(result => result, () => false);
+      const cleaned = await loan.detach().then(() => true, () => false);
+      console.log(JSON.stringify({ waited, cleaned }));
+    `);
+    await f.entered;
+    child.proc.kill('SIGINT');
+    await Bun.sleep(60);
+    f.finish();
+    expect(await Promise.race([child.result, Bun.sleep(1800).then(() => 'unsettled')])).toEqual({
+      waited: false,
+      cleaned: true,
+    });
+    await expect(f.nextBorrow()).resolves.toMatchObject({ ok: true });
+  }, 10000);
+}
+
+test('abort keeps a click with a nested navigation wait fenced', async () => {
+  const f = await fixture('navigation');
+  const child = f.run(`
+    ${raw}
+    import { writeFileSync } from 'node:fs';
+    import { Page } from './src/browser/page.ts';
+    Page.prototype.click = async function () {
+      await this.cdpClient.send('Input.dispatchMouseEvent', { type: 'mousePressed' });
+      writeFileSync(process.env.HOME + '/navigation-wait', '');
+      return this.waitForNavigation({ optional: true, timeout: 900 });
+    };
+    const cancel = new AbortController();
+    const loan = await borrowNamedSession({
+      session: 'test', targetPolicy: 'selected', signal: cancel.signal, cleanupGraceMs: 150,
+    });
+    process.once('SIGINT', () => cancel.abort());
+    const clicked = await loan.page.click('button').then(result => result, () => false);
+    await loan.detach();
+    console.log(JSON.stringify({ clicked, disconnected: !loan.browser.isConnected }));
+  `);
+  await f.entered;
+  child.proc.kill('SIGINT');
+  f.finish();
+  expect(await child.result).toEqual({ clicked: false, disconnected: true });
+  await expect(f.nextBorrow()).rejects.toThrow('session_busy');
+}, 10000);
+
+test('abort keeps readiness with a JavaScript predicate fenced between polls', async () => {
+  const f = await fixture();
+  const child = f.run(`
+    ${raw}
+    const cancel = new AbortController();
+    const loan = await borrowNamedSession({
+      session: 'test', targetPolicy: 'selected', signal: cancel.signal, cleanupGraceMs: 150,
+    });
+    process.once('SIGINT', () => cancel.abort());
+    const ready = await loan.page.waitForReady({
+      any: [{ predicate: 'held' }], optional: true, timeout: 900,
+    }).catch(() => false);
+    await loan.detach();
+    console.log(JSON.stringify({ ready, disconnected: !loan.browser.isConnected }));
+  `);
+  await f.entered;
+  child.proc.kill('SIGINT');
+  f.finish();
+  expect(await child.result).toEqual({ ready: false, disconnected: true });
+  await expect(f.nextBorrow()).rejects.toThrow('session_busy');
+}, 10000);
 
 test('signal, handback and detach share cleanup and drain the admitted page operation', async () => {
   const f = await fixture();

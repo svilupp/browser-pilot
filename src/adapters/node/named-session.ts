@@ -62,6 +62,7 @@ export async function borrowNamedSession(
         persistBinding: false,
         borrow: {
           signal: lifetime.acquisitionSignal,
+          observationSignal: lifetime.observationSignal,
           run: lifetime.run,
           onGrant(client, acquired) {
             grant = acquired;

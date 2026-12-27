@@ -1,3 +1,4 @@
+import type { WaitForReadyOptions } from '../browser/types.ts';
 import type { CDPClient } from '../cdp/client.ts';
 
 const OPERATIONS = new Set([
@@ -29,6 +30,43 @@ const OPERATIONS = new Set([
   'callTool',
 ]);
 
+const OBSERVING_WAITS = new Map([
+  ['waitFor', 1],
+  ['waitForNavigation', 0],
+  ['waitForNetworkIdle', 0],
+  ['waitForReady', 0],
+]);
+
+function hasReadinessPredicate(options: WaitForReadyOptions | undefined): boolean {
+  return (
+    options?.predicate !== undefined ||
+    [...(options?.any ?? []), ...(options?.all ?? [])].some(
+      (condition) => typeof condition === 'object' && condition.predicate !== undefined
+    )
+  );
+}
+
+async function withObservationSignal(
+  signal: AbortSignal | undefined,
+  observationSignal: AbortSignal,
+  wait: (signal: AbortSignal) => unknown
+): Promise<unknown> {
+  if (!signal || observationSignal.aborted) return wait(observationSignal);
+  if (signal.aborted) return wait(signal);
+
+  const combined = new AbortController();
+  const endObservation = () => combined.abort(observationSignal.reason);
+  const cancelWait = () => combined.abort(signal.reason);
+  observationSignal.addEventListener('abort', endObservation, { once: true });
+  signal.addEventListener('abort', cancelWait, { once: true });
+  try {
+    return await wait(combined.signal);
+  } finally {
+    observationSignal.removeEventListener('abort', endObservation);
+    signal.removeEventListener('abort', cancelWait);
+  }
+}
+
 function uncertainReceipt(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const state = (value as { dispatchState?: string }).dispatchState;
@@ -41,7 +79,8 @@ export type RunOwnerOperation = <T>(operation: () => Promise<T>) => Promise<T>;
 export function withOwnerOperations<T extends object>(
   page: T,
   cdp: CDPClient,
-  run: RunOwnerOperation = (operation) => operation()
+  run: RunOwnerOperation = (operation) => operation(),
+  observationSignal?: AbortSignal
 ): T {
   return new Proxy(page, {
     get(target, key, receiver) {
@@ -54,6 +93,18 @@ export function withOwnerOperations<T extends object>(
         return value.bind(target);
       return (...args: unknown[]) =>
         run(async () => {
+          const optionIndex = OBSERVING_WAITS.get(key);
+          if (observationSignal && optionIndex !== undefined) {
+            const options = args[optionIndex] as WaitForReadyOptions | undefined;
+            if (key !== 'waitForReady' || !hasReadinessPredicate(options)) {
+              // Standalone waits stop locally. The daemon still drains each admitted CDP read.
+              // Calls within an action use the original Page and keep the action's fence.
+              return withObservationSignal(options?.signal, observationSignal, (signal) => {
+                args[optionIndex] = { ...options, signal };
+                return Reflect.apply(value, target, args);
+              });
+            }
+          }
           const readReceipt: unknown = Reflect.get(target, 'getLastActionReceipt');
           const previous: unknown =
             typeof readReceipt === 'function' ? Reflect.apply(readReceipt, target, []) : undefined;
