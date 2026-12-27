@@ -414,9 +414,10 @@ test('CDP client debug output is redacted in both directions', async () => {
     await cdp.send('Runtime.evaluate', { expression: 'document.title' });
     // A reply that arrives after its request timed out.
     receive(JSON.stringify({ id: 999, result: { result: { type: 'string', value: SECRET } } }));
-    receive(`{"method":"broken","params":"${SECRET}`);
     receive(`["${SECRET}"]`);
     receive(`{"params":"${SECRET}"}`);
+    // An unreadable line ends the connection, so it comes last.
+    receive(`{"method":"broken","params":"${SECRET}`);
     fail(new Error(`cannot reach wss://connect.example/?apiKey=${SECRET}`));
 
     expect(result).toEqual({ cookies: [{ name: 'sid', value: SECRET }] });
@@ -425,7 +426,8 @@ test('CDP client debug output is redacted in both directions', async () => {
     expect(output).toContain('X-Any');
     expect(output).toContain('sid');
     expect(output).toContain('Page title');
-    expect(output).toContain('Failed to parse message');
+    expect(output).toContain('Ignoring invalid message shape');
+    expect(output).toContain('received a message that is not valid JSON');
     expect(output).toContain('cannot reach wss://connect.example/');
     expect(output).not.toContain(SECRET);
   } finally {
