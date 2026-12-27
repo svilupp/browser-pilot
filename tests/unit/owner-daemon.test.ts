@@ -71,6 +71,8 @@ test('failed observations and domain enables leave the owner able to release', a
     'Browser.getVersion',
     'Target.getTargets',
     'DOM.enable',
+    'Runtime.runIfWaitingForDebugger',
+    'Target.setDiscoverTargets',
   ])
     await expect(owner.send(method)).rejects.toThrow('remote outcome unknown');
   await owner.send('daemon.releaseLease');

@@ -126,10 +126,12 @@ const READ_ONLY_CDP_METHODS = new Set([
   'Runtime.enable',
   'Runtime.getProperties',
   'Runtime.queryObjects',
+  'Runtime.runIfWaitingForDebugger',
   'Storage.getCookies',
   'Target.getBrowserContexts',
   'Target.getTargetInfo',
   'Target.getTargets',
+  'Target.setDiscoverTargets',
 ]);
 
 export interface DaemonServer {
