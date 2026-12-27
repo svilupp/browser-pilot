@@ -33,7 +33,7 @@ export function createRecorderScript(bindingName: string, ownerId: string, maxId
   let active=true;const listeners=[];
   let leaseTimer;window.__bpRecorderLeases=window.__bpRecorderLeases || {};
   window.__bpRecorderLeases[owner]=Date.now();
-  if(${JSON.stringify(maxIdleMs)}>0)leaseTimer=setInterval(()=>{if(Date.now()-window.__bpRecorderLeases?.[owner]>${JSON.stringify(maxIdleMs)}){window.__bpTraceHub?.release(owner);window.__bpRecorders?.[owner]?.();}},500);
+  if(${JSON.stringify(maxIdleMs)}>0)leaseTimer=setInterval(()=>{if(Date.now()-window.__bpRecorderLeases?.[owner]>${JSON.stringify(maxIdleMs)}){window.__bpTraceHub?.release(owner);window.__bpRecorders?.[owner]?.();}},500000);
 
   const listen=(event,handler,capture)=>{window.addEventListener(event,handler,capture);listeners.push([event,handler,capture]);};
   window.__bpRecorders[owner]=()=>{active=false;clearInterval(leaseTimer);delete window.__bpRecorderLeases[owner];if(!Object.keys(window.__bpRecorderLeases).length)delete window.__bpRecorderLeases;for(const [event,handler,capture] of listeners)window.removeEventListener(event,handler,capture);delete window.__bpRecorders[owner];if(!Object.keys(window.__bpRecorders).length)delete window.__bpRecorders;};
