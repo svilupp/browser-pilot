@@ -3,7 +3,6 @@
  */
 
 import type { CDPClient } from '../cdp/client.ts';
-import { DEEP_QUERY_SCRIPT } from '../wait/strategies.ts';
 
 /**
  * Detailed visibility state for an element
@@ -42,114 +41,6 @@ export interface CoveringElement {
   /** Computed z-index */
   zIndex?: number;
 }
-
-/**
- * Script to get detailed visibility state of an element by selector
- */
-const VISIBILITY_STATE_SCRIPT = `
-function getVisibilityState(selector) {
-  ${DEEP_QUERY_SCRIPT}
-  const el = deepQuery(selector);
-  if (!el) {
-    return null;
-  }
-
-  const style = getComputedStyle(el);
-  const rect = el.getBoundingClientRect();
-
-  const display = style.display;
-  const visibility = style.visibility;
-  const opacity = parseFloat(style.opacity);
-  const width = rect.width;
-  const height = rect.height;
-
-  // Check if in viewport
-  const inViewport = (
-    rect.top < window.innerHeight &&
-    rect.bottom > 0 &&
-    rect.left < window.innerWidth &&
-    rect.right > 0
-  );
-
-  // Collect reasons for invisibility
-  const reasons = [];
-  if (display === 'none') {
-    reasons.push('display: none');
-  }
-  if (visibility === 'hidden') {
-    reasons.push('visibility: hidden');
-  }
-  if (opacity === 0) {
-    reasons.push('opacity: 0');
-  }
-  if (width === 0 && height === 0) {
-    reasons.push('zero dimensions');
-  } else if (width === 0) {
-    reasons.push('zero width');
-  } else if (height === 0) {
-    reasons.push('zero height');
-  }
-  if (!inViewport && width > 0 && height > 0) {
-    reasons.push('outside viewport');
-  }
-
-  const visible = reasons.length === 0;
-
-  return {
-    visible,
-    display,
-    visibility,
-    opacity,
-    width,
-    height,
-    inViewport,
-    reasons
-  };
-}
-`;
-
-/**
- * Script to detect if an element is covered by another element
- */
-const COVERING_ELEMENT_SCRIPT = `
-function detectCoveringElement(selector) {
-  ${DEEP_QUERY_SCRIPT}
-  const el = deepQuery(selector);
-  if (!el) {
-    return { error: 'Element not found' };
-  }
-
-  const rect = el.getBoundingClientRect();
-
-  // Check center point
-  const centerX = rect.left + rect.width / 2;
-  const centerY = rect.top + rect.height / 2;
-
-  // Get element at center point
-  const topEl = document.elementFromPoint(centerX, centerY);
-
-  if (!topEl) {
-    return { covered: false };
-  }
-
-  // Check if the target element is the top element or contains it
-  if (topEl === el || el.contains(topEl)) {
-    return { covered: false };
-  }
-
-  // Element is covered - get info about covering element
-  const style = getComputedStyle(topEl);
-  return {
-    covered: true,
-    coveringElement: {
-      tagName: topEl.tagName.toLowerCase(),
-      id: topEl.id || undefined,
-      className: topEl.className || undefined,
-      zIndex: style.zIndex === 'auto' ? undefined : parseInt(style.zIndex, 10)
-    }
-  };
-}
-`;
 
 /**
  * Script to get visibility state by nodeId
@@ -239,31 +130,6 @@ function detectCoveringByNode() {
 `;
 
 /**
- * Get detailed visibility state for an element by selector
- */
-export async function getVisibilityStateBySelector(
-  cdp: CDPClient,
-  selector: string,
-  contextId?: number
-): Promise<VisibilityState | null> {
-  const params: Record<string, unknown> = {
-    expression: `(${VISIBILITY_STATE_SCRIPT})(); getVisibilityState(${JSON.stringify(selector)})`,
-    returnByValue: true,
-  };
-
-  if (contextId !== undefined) {
-    params['contextId'] = contextId;
-  }
-
-  const result = await cdp.send<{ result: { value: VisibilityState | null } }>(
-    'Runtime.evaluate',
-    params
-  );
-
-  return result.result.value;
-}
-
-/**
  * Get detailed visibility state for an element by nodeId
  */
 export async function getVisibilityState(
@@ -292,35 +158,6 @@ export async function getVisibilityState(
   );
 
   return result.result.value;
-}
-
-/**
- * Detect if an element is covered by another element (by selector)
- */
-export async function detectCoveringElementBySelector(
-  cdp: CDPClient,
-  selector: string,
-  contextId?: number
-): Promise<CoveringElement | null> {
-  const params: Record<string, unknown> = {
-    expression: `(${COVERING_ELEMENT_SCRIPT})(); detectCoveringElement(${JSON.stringify(selector)})`,
-    returnByValue: true,
-  };
-
-  if (contextId !== undefined) {
-    params['contextId'] = contextId;
-  }
-
-  const result = await cdp.send<{
-    result: { value: { covered: boolean; coveringElement?: CoveringElement; error?: string } };
-  }>('Runtime.evaluate', params);
-
-  const value = result.result.value;
-  if (value.error || !value.covered) {
-    return null;
-  }
-
-  return value.coveringElement ?? null;
 }
 
 /**

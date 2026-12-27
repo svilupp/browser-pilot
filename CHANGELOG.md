@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- `--debug` output masks header values, cookies, request bodies, HTTP auth and secrets in URLs.
+- The dialog auto-dismiss timer no longer dismisses a later dialog.
+- `bp diagnose` suggests the test attribute the element has, such as `data-test`.
+- `bp list` keeps old sessions whose browser or daemon is still running.
+- `bp actions` lists every action.
+
 ## [0.11.0] - 2026-12-25
 
 ### Added

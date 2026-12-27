@@ -1,3 +1,4 @@
+import { REDACTED_VALUE } from '../recording/redaction.ts';
 import { reportDiagnostic } from '../trace/tracer.ts';
 /**
  * CDP Client implementation
@@ -177,120 +178,127 @@ type AnyEventHandler = (
 ) => void;
 type TargetAttachedHandler = (info: TargetAttachedInfo) => void;
 
-/**
- * Cookie-bearing CDP method names: outgoing commands and incoming responses/
- * events that may carry raw cookie values and must be redacted before being
- * written to debug logs or trace files.
- */
-const COOKIE_METHODS = new Set([
-  'Storage.getCookies',
-  'Storage.setCookies',
-  'Network.getCookies',
-  'Network.getAllCookies',
-  'Network.setCookie',
-  'Network.setCookies',
-  'Network.deleteCookies',
-  'Storage.deleteCookies',
+/** Fields whose whole value is, or can contain, a credential. */
+const SECRET_FIELDS = new Set([
+  'binaryResponseHeaders',
+  'cookieLine',
+  'headersText',
+  'password',
+  'postData',
+  'postDataEntries',
+  'requestHeadersText',
+  'username',
 ]);
 
-function redactCookieArray(value: unknown): unknown {
-  if (!Array.isArray(value)) return value;
-  return value.map((entry) => {
-    if (isRecord(entry) && 'value' in entry) {
-      return { ...entry, value: '[REDACTED]' };
-    }
-    return entry;
-  });
+const HEADER_FIELDS = new Set(['headers', 'requestHeaders', 'responseHeaders']);
+
+/**
+ * Headers logged with their value. All others are masked: a caller can put a
+ * secret in any custom header, and Chrome echoes it back in network events.
+ */
+const LOGGED_HEADERS = new Set(
+  `:authority :method :path :scheme :status accept accept-charset accept-encoding accept-language
+  accept-ranges access-control-allow-credentials access-control-allow-headers
+  access-control-allow-methods access-control-allow-origin access-control-expose-headers
+  access-control-max-age access-control-request-headers access-control-request-method age allow
+  alt-svc cache-control connection content-disposition content-encoding content-language
+  content-length content-location content-range content-security-policy content-type
+  cross-origin-embedder-policy cross-origin-opener-policy cross-origin-resource-policy date etag
+  expires host if-match if-modified-since if-none-match if-range if-unmodified-since last-modified
+  location origin pragma priority range referer referrer-policy retry-after sec-ch-ua
+  sec-ch-ua-mobile sec-ch-ua-platform sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user
+  sec-websocket-extensions sec-websocket-version server server-timing strict-transport-security
+  transfer-encoding upgrade upgrade-insecure-requests user-agent vary via www-authenticate
+  x-content-type-options x-frame-options`.split(/\s+/)
+);
+
+const URL_USERINFO = /(\/\/|%2f%2f)[^\s/?#@"'`<>]{1,512}?(@|%40)/gi;
+/** A query or fragment parameter name, also inside a URL-encoded URL. */
+const URL_PARAM_NAME = /(?:[?&#]|%3f|%26|%23)([^=&#?\s"'`<>\\]{1,200}?)(?:=|%3d)/gi;
+const URL_PARAM_VALUE = /[^&#\s"'`<>\\]*/y;
+const SECRET_PARAM =
+  /token|secret|passw(or)?d|pwd|credential|signature|jwt|assertion|authorization|auth(?!or)|key|^(sig|code|sid|session([-_]?id)?|ticket)$/i;
+
+function isSecretParam(name: string): boolean {
+  try {
+    // The match can start before an encoded "?" or "&" inside the name.
+    return SECRET_PARAM.test(decodeURIComponent(name).split(/[?&#]/).pop()!);
+  } catch {
+    return SECRET_PARAM.test(name);
+  }
 }
 
-function redactHeaders(headers: unknown): unknown {
-  if (!isRecord(headers)) return headers;
-  let changed = false;
-  const out: Record<string, unknown> = { ...headers };
-  for (const key of Object.keys(out)) {
-    if (key.toLowerCase() === 'set-cookie') {
-      out[key] = '[REDACTED]';
-      changed = true;
-    }
+function redactUrlSecrets(text: string): string {
+  let out = '';
+  let copied = 0;
+  for (const match of text.matchAll(URL_PARAM_NAME)) {
+    const valueStart = match.index + match[0].length;
+    if (match.index < copied || !isSecretParam(match[1]!)) continue;
+    URL_PARAM_VALUE.lastIndex = valueStart;
+    URL_PARAM_VALUE.exec(text);
+    out += text.slice(copied, valueStart) + REDACTED_VALUE;
+    copied = URL_PARAM_VALUE.lastIndex;
   }
-  return changed ? out : headers;
+  return (out + text.slice(copied)).replace(URL_USERINFO, `$1${REDACTED_VALUE}$2`);
 }
 
-function redactCookieBearingRecord(
-  record: Record<string, unknown>,
-  isCookieMethod: boolean
-): Record<string, unknown> {
-  let changed = false;
-  const out: Record<string, unknown> = { ...record };
+function redactHeader(name: unknown, value: unknown, maskAll: boolean): unknown {
+  return !maskAll && typeof name === 'string' && LOGGED_HEADERS.has(name.toLowerCase())
+    ? redactValue(value)
+    : REDACTED_VALUE;
+}
 
-  if ('cookies' in out) {
-    const redacted = redactCookieArray(out['cookies']);
-    if (redacted !== out['cookies']) {
-      out['cookies'] = redacted;
-      changed = true;
-    }
+/** CDP sends headers as a name-to-value record or as `{ name, value }` entries. */
+function redactHeaders(headers: unknown, maskAll: boolean): unknown {
+  if (Array.isArray(headers)) {
+    return headers.map((entry: unknown) =>
+      isRecord(entry) && 'value' in entry
+        ? { ...entry, value: redactHeader(entry['name'], entry['value'], maskAll) }
+        : redactValue(entry)
+    );
   }
+  if (!isRecord(headers)) return redactValue(headers);
+  return Object.fromEntries(
+    Object.entries(headers).map(([name, value]) => [name, redactHeader(name, value, maskAll)])
+  );
+}
 
-  if (isCookieMethod && 'name' in out && 'value' in out && typeof out['value'] === 'string') {
-    out['value'] = '[REDACTED]';
-    changed = true;
-  }
+function redactCookie(cookie: unknown): unknown {
+  const out = redactValue(cookie);
+  return isRecord(out) && 'value' in out ? { ...out, value: REDACTED_VALUE } : out;
+}
 
-  if ('headers' in out) {
-    const redacted = redactHeaders(out['headers']);
-    if (redacted !== out['headers']) {
-      out['headers'] = redacted;
-      changed = true;
-    }
-  }
-
-  return changed ? out : record;
+function redactValue(value: unknown): unknown {
+  if (typeof value === 'string') return redactUrlSecrets(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, field]) => {
+      if (SECRET_FIELDS.has(key)) return [key, REDACTED_VALUE];
+      if (HEADER_FIELDS.has(key)) return [key, redactHeaders(field, false)];
+      if (key === 'cookie') return [key, redactCookie(field)];
+      if (key === 'cookies' && Array.isArray(field)) return [key, field.map(redactCookie)];
+      return [key, redactValue(field)];
+    })
+  );
 }
 
 /**
- * Redact raw cookie values from a parsed CDP message before it is written to
- * a debug log or trace file. Returns a shallow-cloned message when any
- * redaction applies; returns the original object unchanged otherwise. Never
- * mutates the input.
- *
- * `resolveMethod` lets callers correlate a bare `{id, result}` response (no
- * `method` field) back to the originating command via a pending-request map,
- * so responses to cookie-reading commands (e.g. `Storage.getCookies`) are
- * redacted even though the response itself carries no method name.
+ * Copy a parsed CDP message for a debug log or trace file with credentials
+ * masked: cookies, header values, request bodies, HTTP auth and secrets in URLs.
+ * Page content, script source and WebSocket frames are only checked for URL secrets.
  */
-export function redactCdpMessage(
-  message: Record<string, unknown>,
-  resolveMethod?: (id: number) => string | undefined
-): Record<string, unknown> {
-  const method =
-    typeof message['method'] === 'string'
-      ? message['method']
-      : typeof message['id'] === 'number' && resolveMethod
-        ? resolveMethod(message['id'])
-        : undefined;
-
-  const isCookieMethod = method !== undefined && COOKIE_METHODS.has(method);
-
-  let changed = false;
-  const out: Record<string, unknown> = { ...message };
-
-  if (isRecord(out['result'])) {
-    const redacted = redactCookieBearingRecord(out['result'], isCookieMethod);
-    if (redacted !== out['result']) {
-      out['result'] = redacted;
-      changed = true;
+export function redactCdpMessage(message: Record<string, unknown>): Record<string, unknown> {
+  const out = redactValue(message) as Record<string, unknown>;
+  const params = message['params'];
+  if (isRecord(params)) {
+    if (message['method'] === 'Network.setExtraHTTPHeaders') {
+      out['params'] = { ...params, headers: redactHeaders(params['headers'], true) };
+    } else if (message['method'] === 'Network.setCookie') {
+      out['params'] = redactCookie(params);
     }
   }
-
-  if (isRecord(out['params'])) {
-    const redacted = redactCookieBearingRecord(out['params'], isCookieMethod);
-    if (redacted !== out['params']) {
-      out['params'] = redacted;
-      changed = true;
-    }
-  }
-
-  return changed ? out : message;
+  return out;
 }
 
 /**
@@ -366,6 +374,11 @@ function buildCDPClient(
     rejectPending(error, (request) => request.sessionId === sessionId);
   };
 
+  // A message that cannot be parsed cannot be redacted, so log only its size.
+  const reportUnreadable = (problem: string, raw: string) => {
+    if (debug) reportDiagnostic('error', 'cdp', `[CDP] ${problem} (${raw.length} characters)`);
+  };
+
   // Handle incoming messages
   transport.onMessage((raw: string) => {
     let msg: CDPResponse | CDPEvent;
@@ -373,7 +386,7 @@ function buildCDPClient(
     try {
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) {
-        if (debug) reportDiagnostic('error', 'cdp', '[CDP] Ignoring non-object message:', raw);
+        reportUnreadable('Ignoring non-object message', raw);
         return;
       }
       if ('id' in parsed && typeof parsed['id'] === 'number') {
@@ -402,16 +415,16 @@ function buildCDPClient(
           }),
         };
       } else {
-        if (debug) reportDiagnostic('error', 'cdp', '[CDP] Ignoring invalid message shape:', raw);
+        reportUnreadable('Ignoring invalid message shape', raw);
         return;
       }
     } catch {
-      if (debug) reportDiagnostic('error', 'cdp', '[CDP] Failed to parse message:', raw);
+      reportUnreadable('Failed to parse message', raw);
       return;
     }
 
     if (debug) {
-      const redacted = redactCdpMessage({ ...msg }, (id) => pending.get(id)?.method);
+      const redacted = redactCdpMessage({ ...msg });
       reportDiagnostic(
         'debug',
         'cdp',
@@ -564,7 +577,8 @@ function buildCDPClient(
   });
 
   transport.onError((error: Error) => {
-    if (debug) reportDiagnostic('error', 'cdp', '[CDP] Transport error:', error);
+    if (debug)
+      reportDiagnostic('error', 'cdp', '[CDP] Transport error:', redactUrlSecrets(error.message));
     connected = false;
     rejectPending(error, () => true);
     void transport.close().catch(() => {});

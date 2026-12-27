@@ -89,6 +89,8 @@ by default; a cross-origin iframe must delegate access with `allow="tools"`.
 {"action":"wait","waitFor":"networkIdle"}
 {"action":"waitForReady","any":["main"],"loadingHidden":".spinner","stableForMs":250}
 {"action":"snapshot"}
+{"action":"forms"}
+{"action":"text"}
 {"action":"screenshot"}
 {"action":"evaluate","value":"document.title"}
 ```
@@ -96,6 +98,16 @@ by default; a cross-origin iframe must delegate access with `allow="tools"`.
 `waitFor: "networkIdle"` only means transport quiet. On hydrated apps, follow navigation with `bp snapshot -i`, `bp text`, `bp review`, or explicit assertions before trusting the page state.
 
 Prefer `bp eval 'document.title'` only as an escape hatch for ad hoc inspection instead of wrapping raw JS in action JSON. Save longer probes to a file and use `bp eval -f /tmp/bp-probe.js`; add `--script` for an async multi-statement body containing top-level `await` or `return`.
+
+### Tabs, frames and WebSocket messages
+
+```json
+{"action":"newTab","url":"https://example.com"}
+{"action":"closeTab"}
+{"action":"switchFrame","selector":"iframe#checkout"}
+{"action":"switchToMain"}
+{"action":"emit","payload":{"type":"ping"},"match":"*realtime*"}
+```
 
 ### Assertions
 
