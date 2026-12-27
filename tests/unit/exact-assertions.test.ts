@@ -5,7 +5,6 @@ import {
   matchText,
   matchUrl,
 } from '../../src/actions/conditions.ts';
-import type { Condition } from '../../src/actions/types.ts';
 import type { Page } from '../../src/browser/page.ts';
 
 function pageFor(options: { url?: string; text?: string; field?: unknown }) {
@@ -41,17 +40,6 @@ describe('exact assertion semantics', () => {
     expect(matchUrl('https://example.test/orders/1', '/orders/1', 'contains')).toBe(true);
   });
 
-  test('scopes text conditions to the requested selector', async () => {
-    const condition: Condition = {
-      kind: 'textAppears',
-      selector: '#status-badge',
-      text: 'Paid',
-      mode: 'exact',
-    };
-    const result = await evaluateCondition(condition, pageFor({ text: 'Paid' }));
-    expect(result.matched).toBe(true);
-  });
-
   test('keeps the target selector when a landmark scope is also supplied', async () => {
     let expression = '';
     const page = pageFor({ text: 'Paid' });
@@ -80,6 +68,7 @@ describe('exact assertion semantics', () => {
       { kind: 'fieldChanged', selector: '#bonus' },
     ]);
     expect(before.url).toContain('/orders/1');
+    expect(before.fields).toEqual({ '#bonus': '10' });
     expect(before.targetIds).toEqual([]);
   });
 });

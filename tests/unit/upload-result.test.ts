@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { describe, expect, it, jest, mock } from 'bun:test';
 import type { Page } from '../../src/browser/page.ts';
 import { uploadFiles } from '../../src/browser/upload.ts';
 
@@ -89,18 +89,34 @@ describe('uploadFiles', () => {
     expect(result.error).toContain('No file input element found');
   });
 
-  it('returns error when element is not a file input', async () => {
-    const page = createMockPage({
-      evaluateResults: ['not-file-input'],
-    });
+  it.each([
+    ['input', 'file', true],
+    ['input', 'text', false],
+    ['button', 'file', false],
+  ])('recognizes <%s type=%s> as a file input: %p', async (tag, type, accepted) => {
+    const page = createMockPage();
+    page.evaluate = (async (script: string) =>
+      new Function('document', `return ${script}`)({
+        querySelector: (selector: string) =>
+          selector === '#upload' ? { tagName: tag.toUpperCase(), type } : null,
+        body: { innerText: '' },
+      })) as Page['evaluate'];
 
-    const result = await uploadFiles(page, {
-      selector: '#text-input',
-      files: ['/tmp/test.txt'],
-    });
+    jest.useFakeTimers();
+    try {
+      const pending = uploadFiles(page, { selector: '#upload', files: ['/tmp/test.txt'] });
+      // An accepted upload waits for the page to react before it reads the result.
+      for (let tick = 0; tick < 80 && jest.getTimerCount() === 0; tick++) await Promise.resolve();
+      jest.runAllTimers();
+      const result = await pending;
 
-    expect(result.accepted).toBe(false);
-    expect(result.error).toContain('No file input element found');
+      expect(result.accepted).toBe(accepted);
+      const sent = (page.cdpClient.send as ReturnType<typeof mock>).mock.calls;
+      expect(sent.some(([method]) => method === 'DOM.setFileInputFiles')).toBe(accepted);
+      if (!accepted) expect(result.error).toContain('No file input element found');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('detects validation errors after upload', async () => {

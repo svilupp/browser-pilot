@@ -14,7 +14,6 @@ import {
   type FlatDomNode,
   isStableClassName,
 } from '../../src/browser/page.ts';
-import type { InteractiveElement } from '../../src/browser/types.ts';
 
 // Mirrors Page.ENRICHED_ATTRIBUTE_NAMES (private static) so the extraction test
 // exercises the same wanted-set the production pass uses.
@@ -170,43 +169,5 @@ describe('extractAttributesByBackendId', () => {
     // odd-length attribute array: trailing name with no value is skipped.
     const odd: FlatDomNode = { backendNodeId: 5, attributes: ['id', 'ok', 'name'] };
     expect(extractAttributesByBackendId(odd, WANTED).get(5)).toEqual({ id: 'ok' });
-  });
-});
-
-describe('attribute mapping onto interactive elements', () => {
-  // Replicates the ref -> backendNodeId -> el.attributes assignment that
-  // enrichSnapshotAttributes performs after the batched extraction, so the
-  // mapping logic is verified without a browser.
-  test('assigns extracted attributes to elements by backendNodeId', () => {
-    const tree: FlatDomNode = {
-      backendNodeId: 1,
-      children: [
-        { backendNodeId: 100, attributes: ['data-testid', 'login'] },
-        { backendNodeId: 200, attributes: ['id', 'email', 'name', 'email'] },
-      ],
-    };
-    const byBackendId = extractAttributesByBackendId(tree, WANTED);
-
-    const refToBackendId = new Map<string, number>([
-      ['e1', 100],
-      ['e2', 200],
-      ['e3', 999], // no matching DOM node -> stays unenriched
-    ]);
-    const elements: InteractiveElement[] = [
-      { ref: 'e1', role: 'button', name: 'Login', selector: 'ref:e1' },
-      { ref: 'e2', role: 'textbox', name: 'Email', selector: 'ref:e2' },
-      { ref: 'e3', role: 'link', name: 'Missing', selector: 'ref:e3' },
-    ];
-
-    for (const el of elements) {
-      const backendId = refToBackendId.get(el.ref);
-      if (backendId === undefined) continue;
-      const attrs = byBackendId.get(backendId);
-      if (attrs && Object.keys(attrs).length > 0) el.attributes = attrs;
-    }
-
-    expect(elements[0]?.attributes).toEqual({ 'data-testid': 'login' });
-    expect(elements[1]?.attributes).toEqual({ id: 'email', name: 'email' });
-    expect(elements[2]?.attributes).toBeUndefined();
   });
 });

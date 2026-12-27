@@ -80,10 +80,10 @@ describe('fuzzyMatchElements', () => {
     { ref: 'e7', role: 'button', name: 'Cancel', selector: '#cancel', disabled: true },
   ];
 
-  it('ranks exact name match highest for query "Submit"', () => {
-    const results = fuzzyMatchElements('submit', testElements);
-    expect(results.length).toBeGreaterThan(0);
-    expect(results[0]?.element.name).toBe('Submit');
+  it('ranks an exact name first and sorts by score, whatever the input order', () => {
+    const results = fuzzyMatchElements('submit', [...testElements].reverse());
+    expect(results.map((r) => r.element.name)).toEqual(['Submit', 'Submit Form']);
+    expect(results[0]!.score).toBeGreaterThan(results[1]!.score);
   });
 
   it('finds both Login button and Login Form link', () => {
@@ -91,17 +91,6 @@ describe('fuzzyMatchElements', () => {
     const names = results.map((r) => r.element.name);
     expect(names).toContain('Login');
     expect(names).toContain('Login Form');
-  });
-
-  it('returns results sorted by score descending', () => {
-    const results = fuzzyMatchElements('submit', testElements);
-    for (let i = 1; i < results.length; i++) {
-      const prev = results[i - 1];
-      const curr = results[i];
-      if (prev && curr) {
-        expect(prev.score).toBeGreaterThanOrEqual(curr.score);
-      }
-    }
   });
 
   it('includes matchReason explaining the match', () => {
@@ -112,8 +101,8 @@ describe('fuzzyMatchElements', () => {
   });
 
   it('respects maxResults parameter', () => {
-    const results = fuzzyMatchElements('button', testElements, 2);
-    expect(results.length).toBeLessThanOrEqual(2);
+    const results = fuzzyMatchElements('submit', testElements, 1);
+    expect(results.map((r) => r.element.name)).toEqual(['Submit']);
   });
 
   it('returns empty array for empty query', () => {
@@ -135,23 +124,15 @@ describe('fuzzyMatchElements', () => {
     expect(topNames).toContain('Submit Form');
   });
 
-  it('considers role in matching', () => {
-    // Create elements where one has 'button' in the name
-    const elements: InteractiveElement[] = [
-      { ref: 'e1', role: 'button', name: 'Click Button', selector: '#btn', disabled: false },
-      { ref: 'e2', role: 'link', name: 'Home', selector: 'a.home', disabled: false },
-    ];
-    const results = fuzzyMatchElements('button', elements);
-    expect(results.length).toBeGreaterThan(0);
-    // Should find the button element
-    expect(results.some((r) => r.element.role === 'button')).toBe(true);
-  });
-
-  it('considers selector in matching', () => {
-    const results = fuzzyMatchElements('email', testElements);
-    expect(results.length).toBeGreaterThan(0);
-    // Should find the email textbox via selector
-    expect(results.some((r) => r.element.ref === 'e5')).toBe(true);
+  it.each([
+    ['role', { role: 'button', selector: '#a' }, { role: 'link', selector: '#a' }],
+    ['selector', { role: 'button', selector: '#a' }, { role: 'button', selector: '#link' }],
+  ])('breaks a tie between equal names by %s', (_name, other, wanted) => {
+    const results = fuzzyMatchElements('link', [
+      { ref: 'other', name: 'Link', ...other },
+      { ref: 'wanted', name: 'Link', ...wanted },
+    ]);
+    expect(results.map((r) => r.element.ref)).toEqual(['wanted', 'other']);
   });
 
   it('handles elements without names gracefully', () => {

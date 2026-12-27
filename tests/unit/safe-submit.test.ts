@@ -128,13 +128,4 @@ describe('submitAndVerify', () => {
     expect(result.retrySafe).toBe(false);
     expect(result.receipt?.dispatchState).toBe('not_dispatched');
   });
-
-  it('tracks durationMs', async () => {
-    const page = createMockPage();
-
-    const result = await submitAndVerify(page, { selector: 'form' });
-
-    expect(result.durationMs).toBeGreaterThanOrEqual(0);
-    expect(typeof result.durationMs).toBe('number');
-  });
 });

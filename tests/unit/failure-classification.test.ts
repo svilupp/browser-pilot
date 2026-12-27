@@ -28,6 +28,8 @@ describe('classifyFailure', () => {
 
   it('ActionabilityError enabled -> disabled', () => {
     const error = new ActionabilityError('Element disabled', 'enabled');
+    expect(error.name).toBe('ActionabilityError');
+    expect(error.coveringElement).toBeUndefined();
     expect(classifyFailure(error).reason).toBe('disabled');
   });
 

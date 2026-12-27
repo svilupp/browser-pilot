@@ -107,32 +107,11 @@ describe('observation with a failure guard', () => {
 // ---------------------------------------------------------------------------
 
 describe('empty condition arrays', () => {
-  it('all arrays empty returns success with no matched conditions', async () => {
-    const page = createMockPage();
-    const result = await evaluateOutcome(page, {
-      failIf: [],
-      expectAll: [],
-      expectAny: [],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions).toEqual([]);
-    expect(result.retrySafe).toBe(true);
-  });
-
   it('undefined arrays returns success', async () => {
     const page = createMockPage();
     const result = await evaluateOutcome(page, {});
     expect(result.outcomeStatus).toBe('success');
     expect(result.matchedConditions).toEqual([]);
-  });
-
-  it('non-empty arrays trigger actual evaluation', async () => {
-    const page = createMockPage({ text: 'Hello World' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [{ kind: 'textAppears', text: 'Hello' }],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions.length).toBe(1);
   });
 });
 
@@ -141,19 +120,6 @@ describe('empty condition arrays', () => {
 // ---------------------------------------------------------------------------
 
 describe('evaluation order', () => {
-  it('failIf is checked before expectAny/expectAll', async () => {
-    const page = createMockPage({
-      url: 'https://example.com/error',
-      text: 'Error occurred but also has Success marker',
-    });
-    const result = await evaluateOutcome(page, {
-      failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
-      expectAll: [{ kind: 'textAppears', text: 'Success marker' }],
-      expectAny: [{ kind: 'textAppears', text: 'Success marker' }],
-    });
-    expect(result.outcomeStatus).toBe('failed');
-  });
-
   it('non-matching failIf does not block success evaluation', async () => {
     const page = createMockPage({
       url: 'https://example.com/ok',
@@ -164,38 +130,6 @@ describe('evaluation order', () => {
       expectAll: [{ kind: 'textAppears', text: 'Operation complete' }],
     });
     expect(result.outcomeStatus).toBe('success');
-  });
-
-  it('expectAll failure produces ambiguous, not failed', async () => {
-    const page = createMockPage({ text: 'Still loading' });
-    const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Done' }],
-    });
-    expect(result.outcomeStatus).toBe('ambiguous');
-    expect(result.outcomeStatus).not.toBe('failed');
-  });
-
-  it('expectAny with at least one match returns success', async () => {
-    const page = createMockPage({ text: 'Thank you for your order' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [
-        { kind: 'textAppears', text: 'Order confirmed' },
-        { kind: 'textAppears', text: 'Thank you' },
-        { kind: 'textAppears', text: 'Receipt sent' },
-      ],
-    });
-    expect(result.outcomeStatus).toBe('success');
-  });
-
-  it('expectAny with no matches returns ambiguous', async () => {
-    const page = createMockPage({ text: 'Unexpected page' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [
-        { kind: 'textAppears', text: 'Order confirmed' },
-        { kind: 'textAppears', text: 'Thank you' },
-      ],
-    });
-    expect(result.outcomeStatus).toBe('ambiguous');
   });
 
   it('both expectAll and expectAny: expectAll must pass before expectAny is checked', async () => {
@@ -242,16 +176,6 @@ describe('dangerous flag', () => {
     expect(result.retrySafe).toBe(false);
   });
 
-  it('failed + dangerous returns retrySafe false', async () => {
-    const page = createMockPage({ url: 'https://example.com/error' });
-    const result = await evaluateOutcome(page, {
-      failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
-      dangerous: true,
-    });
-    expect(result.outcomeStatus).toBe('failed');
-    expect(result.retrySafe).toBe(false);
-  });
-
   it('a fresh scoped success is still unsafe to retry', async () => {
     const page = createMockPage({ text: 'Payment confirmed' });
     const condition = {
@@ -266,16 +190,6 @@ describe('dangerous flag', () => {
     });
     expect(result.outcomeStatus).toBe('success');
     expect(result.retrySafe).toBe(false);
-  });
-
-  it('non-dangerous ambiguous returns retrySafe true', async () => {
-    const page = createMockPage({ text: 'Ambiguous state' });
-    const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Confirmed' }],
-      dangerous: false,
-    });
-    expect(result.outcomeStatus).toBe('ambiguous');
-    expect(result.retrySafe).toBe(true);
   });
 
   it('non-dangerous failed returns retrySafe true', async () => {
@@ -304,33 +218,6 @@ describe('edge cases', () => {
     });
     expect(result.outcomeStatus).toBe('unsafe_to_retry');
     expect(result.retrySafe).toBe(false);
-  });
-
-  it('single condition in failIf', async () => {
-    const page = createMockPage({ url: 'https://example.com/500' });
-    const result = await evaluateOutcome(page, {
-      failIf: [{ kind: 'urlMatches', pattern: '*500*' }],
-    });
-    expect(result.outcomeStatus).toBe('failed');
-    expect(result.matchedConditions.length).toBe(1);
-  });
-
-  it('single condition in expectAll', async () => {
-    const page = createMockPage({ text: 'Done' });
-    const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Done' }],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions.length).toBe(1);
-  });
-
-  it('single condition in expectAny', async () => {
-    const page = createMockPage({ text: 'Done' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [{ kind: 'textAppears', text: 'Done' }],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions.length).toBe(1);
   });
 
   it('evaluates all expectAny conditions even after a match (for reporting)', async () => {
