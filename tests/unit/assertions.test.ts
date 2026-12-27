@@ -401,7 +401,7 @@ describe('Assertion steps', () => {
 
   describe('assertValue', () => {
     test('passes on exact value match', async () => {
-      const page = createMockPage({ waitForResult: true, evaluateResult: 'test@example.com' });
+      const page = createMockPage({ waitForResult: true, evaluateResult: { value: 'test@example.com' } });
       const executor = createExecutor(page);
 
       const result = await executor.execute([
@@ -413,7 +413,7 @@ describe('Assertion steps', () => {
     });
 
     test('fails on value mismatch', async () => {
-      const page = createMockPage({ waitForResult: true, evaluateResult: 'wrong@email.com' });
+      const page = createMockPage({ waitForResult: true, evaluateResult: { value: 'wrong@email.com' } });
       const executor = createExecutor(page);
 
       const result = await executor.execute([
@@ -439,7 +439,7 @@ describe('Assertion steps', () => {
     });
 
     test('accepts value field as alternative to expect', async () => {
-      const page = createMockPage({ waitForResult: true, evaluateResult: 'hello' });
+      const page = createMockPage({ waitForResult: true, evaluateResult: { value: 'hello' } });
       const executor = createExecutor(page);
 
       const result = await executor.execute([

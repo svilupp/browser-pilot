@@ -168,7 +168,7 @@ hydrated application has finished rendering.
 
 ```typescript
 { action: 'review' }   // Structured business state
-{ action: 'delta' }    // Page change detection
+{ action: 'delta' }    // Same page state as review
 ```
 
 ### JavaScript Evaluation
