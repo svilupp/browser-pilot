@@ -18,6 +18,7 @@ export interface ParsedTextSelector {
 export interface ParsedRoleSelector {
   role: string;
   name?: string;
+  exact?: true;
   /**
    * 1-based positional index into the DOM-ordered list of matches, when the
    * selector carried a `[N]` suffix (e.g. `role:button[2]`). `undefined` means
@@ -144,13 +145,13 @@ export function parseRoleSelector(selector: string): ParsedRoleSelector | null {
   const role = (separator === -1 ? withoutBracket : withoutBracket.slice(0, separator))
     .trim()
     .toLowerCase();
-  const colonName =
-    separator === -1 ? undefined : stripQuotes(withoutBracket.slice(separator + 1).trim());
-  const name = bracketName !== undefined ? bracketName : colonName;
+  const colonName = separator === -1 ? '' : withoutBracket.slice(separator + 1).trim();
+  const exact = bracketName === undefined && colonName.startsWith('=');
+  const name = bracketName ?? stripQuotes(exact ? colonName.slice(1).trim() : colonName);
 
-  if (!role) return null;
+  if (!role || (exact && !name.trim())) return null;
 
-  return { role, name: name || undefined, index, scope };
+  return { role, name: name || undefined, ...(exact ? { exact: true } : {}), index, scope };
 }
 
 export const SPECIAL_SELECTOR_SCRIPT = `
@@ -426,14 +427,35 @@ function bpContains(parent, node) {
   return false;
 }
 
+function bpNameMatches(elements, query, exact, preferFullName, preferControls) {
+  const needle = bpNormalizeSpace(query).toLowerCase();
+  if (!needle && !exact) return elements;
+  const matches = [];
+  let best = -1;
+  for (const element of elements) {
+    const name = bpNormalizeSpace(bpAccessibleName(element)).toLowerCase();
+    const fullName = name === needle;
+    if (!fullName && (exact || !name.includes(needle))) continue;
+    const control = preferControls && bpIsInteractive(bpInferRole(element), element);
+    const score = (control ? 2 : 0) + (preferFullName && fullName ? 1 : 0);
+    if (score < best) continue;
+    if (score > best) {
+      best = score;
+      matches.length = 0;
+    }
+    matches.push(element);
+  }
+  return matches;
+}
+
 function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacityZero) {
-  const needle = bpNormalizeSpace(locator.name || locator.query).toLowerCase();
-  const candidates = bpCollectDescendants(root).filter(element => {
-    if (!includeHidden && !bpIsVisible(element, allowOpacityZero)) return false;
-    if (locator.role && bpInferRole(element) !== locator.role) return false;
-    const name = bpAccessibleName(element).toLowerCase();
-    return locator.exact ? name === needle : name.includes(needle);
-  });
+  const elements = bpCollectDescendants(root).filter(element =>
+    (!locator.role || bpInferRole(element) === locator.role) &&
+    (includeHidden || bpIsVisible(element, allowOpacityZero))
+  );
+  const preferFullName = locator.index === undefined;
+  const preferControls = !includeHidden && controlsOnly && !!locator.query && !locator.exact && preferFullName;
+  const candidates = bpNameMatches(elements, locator.name || locator.query, locator.exact, preferFullName, preferControls);
   if (!locator.query || !controlsOnly || locator.index !== undefined) return candidates;
   const controls = candidates.filter(element => bpIsInteractive(bpInferRole(element), element));
   if (controls.length) return controls;
@@ -446,47 +468,21 @@ function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacity
 }
 
 function bpFindByText(query, exact, includeHidden, index, scopeSelector) {
-  var needle = bpNormalizeSpace(query).toLowerCase();
-  if (!needle) return null;
-
   var elements = bpCandidateElements(scopeSelector);
-  if (!elements) return null;
+  if (!elements || !bpNormalizeSpace(query)) return null;
+  const eligible = elements.filter(element => includeHidden || bpIsVisible(element));
+  const matches = bpNameMatches(eligible, query, exact, !index);
 
   // Positional query (1-based): return the Nth match in DOM order, no scoring.
-  if (index) {
-    var seen = 0;
-    for (var k = 0; k < elements.length; k++) {
-      var candidate = elements[k];
-      if (!includeHidden && !bpIsVisible(candidate)) continue;
-      var candidateText = bpAccessibleName(candidate);
-      if (!candidateText) continue;
-      var candidateHay = candidateText.toLowerCase();
-      var candidateMatched = exact ? candidateHay === needle : candidateHay.includes(needle);
-      if (!candidateMatched) continue;
-      seen++;
-      if (seen === index) return candidate;
-    }
-    return null;
-  }
+  if (index) return matches[index - 1] || null;
 
   var best = null;
   var bestScore = -1;
 
-  for (var i = 0; i < elements.length; i++) {
-    var el = elements[i];
-    if (!includeHidden && !bpIsVisible(el)) continue;
-
-    var text = bpAccessibleName(el);
-    if (!text) continue;
-
-    var haystack = text.toLowerCase();
-    var matched = exact ? haystack === needle : haystack.includes(needle);
-    if (!matched) continue;
-
+  for (const el of matches) {
     var role = bpInferRole(el);
     var score = 0;
     if (bpIsInteractive(role, el)) score += 100;
-    if (haystack === needle) score += 50;
     if (role === 'button' || role === 'link') score += 10;
 
     if (score > bestScore) {
@@ -498,59 +494,18 @@ function bpFindByText(query, exact, includeHidden, index, scopeSelector) {
   return best;
 }
 
-function bpFindByRole(role, name, includeHidden, index, scopeSelector) {
+function bpFindByRole(role, name, includeHidden, index, scopeSelector, exact) {
   var targetRole = bpNormalizeSpace(role).toLowerCase();
   if (!targetRole) return null;
-
-  var nameNeedle = bpNormalizeSpace(name).toLowerCase();
-
   var elements = bpCandidateElements(scopeSelector);
   if (!elements) return null;
 
-  // Positional query (1-based): return the Nth match in DOM order, no scoring.
-  if (index) {
-    var seen = 0;
-    for (var k = 0; k < elements.length; k++) {
-      var candidate = elements[k];
-      if (!includeHidden && !bpIsVisible(candidate)) continue;
-      if (bpInferRole(candidate) !== targetRole) continue;
-      if (nameNeedle) {
-        var candidateName = bpAccessibleName(candidate).toLowerCase();
-        if (!candidateName.includes(nameNeedle)) continue;
-      }
-      seen++;
-      if (seen === index) return candidate;
-    }
-    return null;
-  }
-
-  var best = null;
-  var bestScore = -1;
-
-  for (var i = 0; i < elements.length; i++) {
-    var el = elements[i];
-    if (!includeHidden && !bpIsVisible(el)) continue;
-
-    var actualRole = bpInferRole(el);
-    if (actualRole !== targetRole) continue;
-
-    var accessibleName = bpAccessibleName(el);
-    if (nameNeedle) {
-      var loweredName = accessibleName.toLowerCase();
-      if (!loweredName.includes(nameNeedle)) continue;
-    }
-
-    var score = 0;
-    if (accessibleName) score += 10;
-    if (nameNeedle && accessibleName.toLowerCase() === nameNeedle) score += 20;
-
-    if (score > bestScore) {
-      best = el;
-      bestScore = score;
-    }
-  }
-
-  return best;
+  const eligible = elements.filter(el =>
+    bpInferRole(el) === targetRole && (includeHidden || bpIsVisible(el))
+  );
+  const matches = bpNameMatches(eligible, name, exact, !index);
+  if (index) return matches[index - 1] || null;
+  return matches.find(el => bpAccessibleName(el)) || matches[0] || null;
 }
 `;
 
@@ -571,7 +526,7 @@ export function buildSpecialSelectorLookupExpression(
   if (role) {
     return `(() => {
       ${SPECIAL_SELECTOR_SCRIPT}
-      return bpFindByRole(${JSON.stringify(role.role)}, ${JSON.stringify(role.name ?? '')}, ${includeHidden}, ${role.index ?? 0}, ${JSON.stringify(role.scope ?? null)});
+      return bpFindByRole(${JSON.stringify(role.role)}, ${JSON.stringify(role.name ?? '')}, ${includeHidden}, ${role.index ?? 0}, ${JSON.stringify(role.scope ?? null)}, ${role.exact === true});
     })()`;
   }
 

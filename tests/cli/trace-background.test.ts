@@ -13,7 +13,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { CookieState } from '../../src/auth/types.ts';
 import type { SessionData } from '../../src/cli/session.ts';
 import { resolveChromeUserDataDirs } from '../../src/providers/local-discovery.ts';
@@ -185,7 +185,7 @@ async function withFixture(
   run: (fixture: ReturnType<typeof traceFixture>) => Promise<void>,
   homeRoot = tmpdir()
 ) {
-  const fixture = traceFixture(mkdtempSync(join(homeRoot, 'bp-trace-admission-')));
+  const fixture = traceFixture(mkdtempSync(join(homeRoot, 'bt-')));
   try {
     await run(fixture);
   } finally {
@@ -362,7 +362,7 @@ async function checkCleanupDuringRebind(pauseShutdown: boolean): Promise<void> {
           captureId: trace['captureId'],
         });
         json(await fixture.run('teardown', ['clean', '--all', '--force', '--json']).result);
-      }, '/tmp');
+      });
     } finally {
       await destroyHarness(replacement);
     }
@@ -501,7 +501,7 @@ test('clean preserves a live alias runtime in a reused session directory', async
     writeFileSync(socketPath, 'live alias socket');
     writeFileSync(heartbeatPath, 'live alias heartbeat');
     const aliasDir = join(fixture.home, 'runtime-alias');
-    symlinkSync(dirname(socketPath), aliasDir, 'dir');
+    symlinkSync(relative(dirname(aliasDir), dirname(socketPath)), aliasDir, 'dir');
     fixture.saveSession('alias', {
       transport: { mode: 'daemon', daemonId: 'live-alias' },
       daemon: {
@@ -698,7 +698,12 @@ test('failed cookie restore rollback preserves a replacement session and its tra
       await fixture.waitForMarker('failed', 'cookie-rollback');
       const oldIncarnation = fixture.sessionRecord()['incarnation'];
 
-      json(await fixture.run('close', ['close', 'work', '--json']).result);
+      const blocked = await fixture.run('close', ['close', 'work', '--json']).result;
+      expect(blocked.code).not.toBe(0);
+      expect(blocked.stderr).toContain('session_busy');
+      expect(fixture.sessionRecord()['incarnation']).toBe(oldIncarnation);
+      // Insert a replacement record to exercise the rollback's incarnation check.
+      rmSync(fixture.sessionPath());
       json(await fixture.run('new', [...args, '--no-daemon']).result);
       const newIncarnation = fixture.sessionRecord()['incarnation'];
       expect(newIncarnation).not.toBe(oldIncarnation);

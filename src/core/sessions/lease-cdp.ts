@@ -1,5 +1,5 @@
 import type { CDPClient, CDPSendOptions } from '../../cdp/client.ts';
-import { CDPError } from '../../cdp/protocol.ts';
+import { isMissingCDPSession } from '../../cdp/protocol.ts';
 import { CapabilityError, type ExecutionContext } from '../ports.ts';
 
 /** Local CDP view whose listener and cancellation scope ends with one borrow. */
@@ -109,14 +109,7 @@ export function createLeaseCDP(client: CDPClient, ctx: ExecutionContext): CDPCli
               .catch((error: unknown) => {
                 // Closing a tab already detached its sessions. Preserve actual
                 // cleanup failures while allowing that normal lifecycle race.
-                if (
-                  error instanceof CDPError &&
-                  /^(No session with given id|Session with given id not found)$/.test(
-                    error.message
-                  ) &&
-                  !client.hasSession(sessionId)
-                )
-                  return;
+                if (isMissingCDPSession(error) && !client.hasSession(sessionId)) return;
                 throw error;
               })
           )

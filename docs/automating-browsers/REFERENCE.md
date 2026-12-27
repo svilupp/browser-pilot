@@ -36,8 +36,8 @@ Local CLI sessions use one browser-scoped daemon by default. Reuse the named
 session across commands. Use `BROWSER_PILOT_NO_DAEMON=1` in CI, where detached
 processes are unavailable. `bp daemon list` includes daemons whose final
 logical session has closed; stop one with `bp daemon stop --daemon-id <id>`.
-The stop command refuses an unverified live PID; use `--force` only after
-checking that the registered PID is the intended daemon.
+Stop asks an identified daemon to shut down while idle. Close and clean
+preserve the session while a borrower holds its lease.
 
 ## Exact tab selection
 

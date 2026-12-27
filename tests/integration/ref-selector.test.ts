@@ -283,6 +283,30 @@ describe('Ref-Based Selectors', () => {
     });
   }, 30000);
 
+  for (const renamed of ['Place order', 'Next']) {
+    test(`should ${renamed === 'Next' ? 'click' : 'refuse'} a ref enabled as "${renamed}"`, async () => {
+      const { page, baseUrl } = ctx.get();
+      await page.goto(`${baseUrl}/basic.html`);
+      await page.evaluate(`document.body.innerHTML =
+        '<button disabled onclick="document.title = this.textContent">Next</button>'`);
+      const { interactiveElements } = await page.snapshot();
+      const ref = findRef(interactiveElements, 'button', 'Next');
+      await page.evaluate(`document.title = 'untouched'; setTimeout(() => {
+        const button = document.querySelector('button');
+        button.textContent = '${renamed}';
+        button.disabled = false;
+      }, 1000)`);
+      const error = await page.click(`ref:${ref}`, { timeout: 10000 }).then(
+        () => undefined,
+        (cause) => cause
+      );
+      expect(error?.capability).toBe(renamed === 'Next' ? undefined : 'STALE_REF');
+      expect(await page.evaluate<string>('document.title')).toBe(
+        renamed === 'Next' ? 'Next' : 'untouched'
+      );
+    }, 30000);
+  }
+
   // === Additional edge case tests ===
 
   test('should work with batch execution using refs', async () => {

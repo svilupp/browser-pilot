@@ -262,6 +262,8 @@ export interface PageSnapshot {
   refRevision?: number;
   /** Previously active refs removed by this capture. */
   removedRefs?: string[];
+  /** Some non-interactive nodes could not be assigned refs. */
+  structuralRefsTruncated?: boolean;
   /** Accessibility tree nodes */
   accessibilityTree: SnapshotNode[];
   /** Interactive elements for quick reference */

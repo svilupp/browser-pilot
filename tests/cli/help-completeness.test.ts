@@ -84,6 +84,35 @@ describe('CLI Help Completeness', () => {
     expect(result.stderr).toContain('BROWSER_PILOT_DAEMON_TIMEOUT_MS must be a positive integer');
   });
 
+  test('bp --help aligns environment defaults and purposes', async () => {
+    const { exitCode, stdout } = await runCLI(['--help']);
+    expect(exitCode).toBe(0);
+    const header = stdout.split('\n').find((line) => /^ {2}Variable +Default +Purpose$/.test(line));
+    if (!header) throw new Error('Environment table header is missing');
+    const rows = Array.from(
+      stdout.matchAll(/^ {2}(BROWSER_PILOT_[A-Z_]+)( +)(\S+)( +)\S.*$/gm),
+      ([, name, nameGap, value, valueGap]) => {
+        const defaultColumn = 2 + name!.length + nameGap!.length;
+        return {
+          name,
+          value,
+          defaultColumn,
+          purposeColumn: defaultColumn + value!.length + valueGap!.length,
+        };
+      }
+    );
+    expect(rows).toContainEqual({
+      name: 'BROWSER_PILOT_DAEMON_TIMEOUT_MS',
+      value: '500/1000/30000',
+      defaultColumn: header.indexOf('Default'),
+      purposeColumn: header.indexOf('Purpose'),
+    });
+    for (const row of rows) {
+      expect(row.defaultColumn).toBe(header.indexOf('Default'));
+      expect(row.purposeColumn).toBe(header.indexOf('Purpose'));
+    }
+  });
+
   test('bp --version prints only version and exits 0', async () => {
     const expected = (await Bun.file(new URL('../../package.json', import.meta.url)).json()) as {
       version: string;

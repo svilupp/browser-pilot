@@ -150,6 +150,8 @@ import {
 const DEFAULT_TIMEOUT = 30000;
 
 interface ActionElement extends ElementInfo {
+  /** Role and name when the ref was resolved. */
+  refSemantics?: Pick<RefBinding, 'role' | 'name'>;
   objectId: string;
   proofId?: string;
   refSelectors?: string[];
@@ -204,6 +206,11 @@ export interface FlatDomNode {
 interface ReturnFrameDescribe {
   frameId?: string;
   contentNodeId?: number;
+}
+
+interface FrameTreeNode {
+  frame: { id: string };
+  childFrames?: FrameTreeNode[];
 }
 
 /**
@@ -417,8 +424,8 @@ export class Page {
   }
   /** Current frame context (null = main frame) */
   private currentFrame: string | null = null;
-  /** Stored frame document node IDs for context switching */
-  private frameContexts: Map<string, number> = new Map();
+  private currentFrameId?: string;
+  private readonly frameParents = new Map<string, string>();
   /** Map of frameId → executionContextId for JS evaluation in frames */
   private frameExecutionContexts: Map<string, number> = new Map();
   /** Current frame's execution context ID (null = main frame default) */
@@ -813,19 +820,71 @@ export class Page {
     this.pageSubscriptions.push(() => this.cdp.off(event, handler));
   }
 
+  private isFrameWithin(frameId: string | undefined, ancestorId: string): boolean {
+    for (let id = frameId; id !== undefined; id = this.frameParents.get(id)) {
+      if (id === ancestorId) return true;
+    }
+    return false;
+  }
+
   async init(): Promise<void> {
     const invalidateDocument = () => {
       this._documentGeneration++;
       this.capabilities.invalidateDocument();
       this.invalidateRefs();
       this.rootNodeId = null;
-      this.frameContexts.clear();
     };
-    this.listen('Page.navigatedWithinDocument', invalidateDocument);
+    const affectsSelectedDocument = (frameId: string | undefined) =>
+      !frameId ||
+      !this.mainNetworkFrameId ||
+      frameId === this.mainNetworkFrameId ||
+      (this.currentFrame !== null &&
+        (!this.currentFrameId ||
+          !this.isFrameWithin(this.currentFrameId, this.mainNetworkFrameId) ||
+          this.isFrameWithin(this.currentFrameId, frameId)));
+    const forgetFrameContexts = (frameId: string) => {
+      for (const id of this.frameExecutionContexts.keys()) {
+        if (this.isFrameWithin(id, frameId)) this.frameExecutionContexts.delete(id);
+      }
+      if (this.isFrameWithin(this.currentFrameId, frameId) && this.currentFrameContextId !== null) {
+        this.currentFrameContextId = null;
+        this.frameIdentityError = new CapabilityError(
+          'FRAME_CONTEXT_MISMATCH',
+          'Selected frame navigated; select the frame again'
+        );
+      }
+    };
+    this.listen('Page.frameAttached', (params) => {
+      const { frameId, parentFrameId } = params;
+      if (typeof frameId === 'string' && typeof parentFrameId === 'string')
+        this.frameParents.set(frameId, parentFrameId);
+    });
+    this.listen('Page.navigatedWithinDocument', (params) => {
+      const id = params['frameId'];
+      // Same-document navigations keep their existing Runtime execution contexts.
+      if (affectsSelectedDocument(typeof id === 'string' ? id : undefined)) invalidateDocument();
+    });
     this.listen('Page.frameNavigated', (params) => {
       const frame = params['frame'] as { id?: string; parentId?: string } | undefined;
-      if (frame?.id && !frame.parentId) this.mainNetworkFrameId = frame.id;
-      invalidateDocument();
+      if (frame?.id) {
+        if (frame.parentId) this.frameParents.set(frame.id, frame.parentId);
+        if (!frame.parentId && this.mainNetworkFrameId !== frame.id) {
+          this.mainNetworkFrameId = frame.id;
+          this.frameParents.delete(frame.id);
+        }
+        forgetFrameContexts(frame.id);
+      }
+      if (affectsSelectedDocument(frame?.id)) invalidateDocument();
+    });
+    this.listen('Page.frameDetached', (params) => {
+      const id = params['frameId'];
+      if (typeof id !== 'string' || params['reason'] === 'swap') return;
+      forgetFrameContexts(id);
+      if (this.isFrameWithin(this.currentFrameId, id)) invalidateDocument();
+      const removed = [...this.frameParents.keys()].filter((child) =>
+        this.isFrameWithin(child, id)
+      );
+      for (const child of removed) this.frameParents.delete(child);
     });
     this.listen('DOM.documentUpdated', invalidateDocument);
     this.listen('Runtime.executionContextsCleared', () => {
@@ -891,16 +950,22 @@ export class Page {
       this.dispose();
       throw error;
     });
-    if (!this.mainNetworkFrameId) {
-      const tree = await this.cdp
-        .send<{ frameTree?: { frame?: { id?: string } } }>(
-          'Page.getFrameTree',
-          undefined,
-          undefined,
-          { timeout: 1000 }
-        )
-        .catch(() => undefined);
-      this.mainNetworkFrameId ??= tree?.frameTree?.frame?.id;
+    const tree = await this.cdp
+      .send<{ frameTree?: FrameTreeNode }>('Page.getFrameTree', undefined, undefined, {
+        timeout: 1000,
+      })
+      .catch(() => undefined);
+    const root = tree?.frameTree;
+    if (root?.frame?.id) {
+      this.mainNetworkFrameId ??= root.frame.id;
+      const rememberChildren = (parent: FrameTreeNode) => {
+        for (const child of parent.childFrames ?? []) {
+          if (!this.frameParents.has(child.frame.id))
+            this.frameParents.set(child.frame.id, parent.frame.id);
+          rememberChildren(child);
+        }
+      };
+      rememberChildren(root);
     }
 
     // Cross-origin (OOPIF) support: subscribe to target attaches and enable flat
@@ -1504,6 +1569,7 @@ export class Page {
             throw e;
           }
 
+          await this.confirmRef(element);
           const fillPos = await this.getElementPosition({ objectId });
           if (fillPos) this.setLastActionPosition(fillPos.center, fillPos.bbox);
 
@@ -1663,6 +1729,7 @@ export class Page {
             throw e;
           }
 
+          await this.confirmRef(element);
           const typePos = await this.getElementPosition({ objectId });
           if (typePos) this.setLastActionPosition(typePos.center, typePos.bbox);
           this._lastActionTargetMetadata = await this.getActionTargetMetadata({ objectId });
@@ -1773,6 +1840,7 @@ export class Page {
             throw e;
           }
 
+          await this.confirmRef(element);
           const selectPos = await this.getElementPosition({ objectId });
           if (selectPos) this.setLastActionPosition(selectPos.center, selectPos.bbox);
           this._lastActionTargetMetadata = await this.getActionTargetMetadata({ objectId });
@@ -2247,6 +2315,7 @@ export class Page {
         // the nested frame's own context instead of the OOPIF's top one.
         this.oopifFrameRootFrameId = desc.node.frameId ?? null;
         this.currentFrame = frameKey;
+        this.currentFrameId = desc.node.frameId;
         this.invalidateRefs();
         return true;
       }
@@ -2424,8 +2493,8 @@ export class Page {
           // attaching a session — never leave the caller "in" a frame it cannot
           // safely act on (that is the silent mis-resolution bug).
           this.currentFrame = null;
+          this.currentFrameId = undefined;
           this.rootNodeId = null;
-          this.frameContexts.delete(frameKey);
           if (options.optional) return false;
           throw new Error(
             `cross-origin frame "${frameKey}" did not attach a session within ${timeout}ms`
@@ -2434,8 +2503,8 @@ export class Page {
       }
     }
 
-    this.frameContexts.set(frameKey, contentNodeId);
     this.currentFrame = frameKey;
+    this.currentFrameId = frameId;
     this.rootNodeId = contentNodeId;
 
     // Clear ref map since we're in a new context
@@ -2508,6 +2577,7 @@ export class Page {
   async switchToMain(): Promise<void> {
     this.frameIdentityError = undefined;
     this.currentFrame = null;
+    this.currentFrameId = undefined;
     this.rootNodeId = null; // Will be re-fetched on next query
     this.currentFrameContextId = null;
     this.brokenFrame = null;
@@ -2535,8 +2605,8 @@ export class Page {
   private resetFrameState(): void {
     this.frameIdentityError = undefined;
     this.currentFrame = null;
+    this.currentFrameId = undefined;
     this.currentFrameContextId = null;
-    this.frameContexts.clear();
     this.brokenFrame = null;
     this.currentFrameSession = null;
     this.oopifFrameRootNodeId = null;
@@ -2579,7 +2649,7 @@ export class Page {
     if (this.currentFrameSession === sessionId) {
       // The active frame's session died mid-interaction. A partial reset that
       // only cleared `currentFrameSession` would leave `rootNodeId`,
-      // `currentFrame`, and `frameContexts` pointing at the dead child, so the
+      // and `currentFrame` pointing at the dead child, so the
       // next action would resolve a child-session nodeId against the PARENT
       // session (wrong-node errors / acting on an unrelated element — BUG C).
       // Fall all the way back to the top-level document instead.
@@ -2608,10 +2678,6 @@ export class Page {
    * failure degrades to "nothing reconciled" (same as today, before this fix).
    */
   private async reconcileExistingOopifTargets(): Promise<void> {
-    interface FrameTreeNode {
-      frame: { id: string };
-      childFrames?: FrameTreeNode[];
-    }
     if (typeof this.cdp.attachToTarget !== 'function') return;
     try {
       const [targetsRes, frameTreeRes] = await Promise.all([
@@ -2774,6 +2840,7 @@ export class Page {
     await this.verifySelectedFrame(() => verifyChildSession(this.cdp, frameId, record.sessionId));
 
     this.currentFrame = frameKey;
+    this.currentFrameId = frameId;
     this.currentFrameSession = record.sessionId;
     // OOPIF evaluation uses the child session's own default context, not a
     // numeric contextId on this page's session.
@@ -4848,7 +4915,8 @@ export class Page {
       expectedRevision: previous.revision,
       discardPrevious: !this.refsValid,
       retiredRefs: this.retiredRefs,
-      nodes: refNodes.concat(structuralNodes),
+      nodes: refNodes,
+      structuralNodes,
     };
     const publication = this.refStore
       ? await this.refStore.publish(capture, captureIsCurrent)
@@ -5025,6 +5093,7 @@ export class Page {
       timestamp: new Date().toISOString(),
       refRevision: publication.state.revision,
       removedRefs: publication.removedRefs,
+      ...(publication.structuralRefsTruncated ? { structuralRefsTruncated: true } : {}),
       accessibilityTree,
       interactiveElements,
       get text(): string {
@@ -5852,9 +5921,9 @@ export class Page {
     this.rootNodeId = null;
     this.invalidateRefs();
     this.currentFrame = null;
+    this.currentFrameId = undefined;
     this.currentFrameContextId = null;
     this.brokenFrame = null;
-    this.frameContexts.clear();
     this.currentFrameSession = null;
     this.oopifFrameRootNodeId = null;
     this.oopifFrameRootFrameId = null;
@@ -6003,7 +6072,6 @@ export class Page {
             // Re-resolve against fresh frontend handles.
             this.rootNodeId = null;
             this.currentFrameContextId = null;
-            this.frameContexts.clear();
             this.frameExecutionContexts.clear();
             if (this.actionDeadline === undefined) {
               await sleep(delay);
@@ -6069,8 +6137,12 @@ export class Page {
           const match = await this.resolveRefSelector(selector);
           if (match) {
             this._lastMatchedSelector = selector;
+            const ref = selector.slice(4);
+            const refSemantics =
+              this.snapshotRefs.entries[ref] ?? this.legacyRefs.get(ref)?.semantics;
             return {
               ...match,
+              refSemantics,
               objectId: await this.resolveObjectId(match.nodeId, this.actionTargetGroup),
             };
           }
@@ -6180,6 +6252,39 @@ export class Page {
       refSelectors,
       isLabel: selected.className === 'HTMLLabelElement',
     };
+  }
+
+  /** The page can relabel a ref's element while an action waits for it to become ready. */
+  private async confirmRef(element: ActionElement): Promise<void> {
+    const { selector, backendNodeId, refSemantics } = element;
+    // Resolving the ref again would invalidate the node IDs this action holds.
+    if (refSemantics && !(await this.matchesRefSemantics(backendNodeId, refSemantics)))
+      throw new CapabilityError(
+        'STALE_REF',
+        `Ref ${selector.slice(4)} is stale. Take a fresh snapshot.`
+      );
+  }
+
+  private async matchesRefSemantics(
+    backendNodeId: number,
+    expected: Pick<RefBinding, 'role' | 'name'>
+  ): Promise<boolean> {
+    const { nodes } = await this.cdp.send<{
+      nodes?: Array<{
+        backendDOMNodeId?: number;
+        ignored?: boolean;
+        role?: { value?: string };
+        name?: { value?: string };
+      }>;
+    }>('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: false });
+    if (!Array.isArray(nodes))
+      throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Ref identity returned no AX nodes');
+    const actual = nodes.find((node) => node.backendDOMNodeId === backendNodeId && !node.ignored);
+    return (
+      actual !== undefined &&
+      (actual.role?.value ?? 'generic').toLowerCase() === expected.role &&
+      (actual.name?.value ?? '') === expected.name
+    );
   }
 
   private async verifyActionTarget(
@@ -6350,22 +6455,7 @@ export class Page {
     }
     const expected = binding ?? legacy?.semantics;
     if (expected) {
-      const { nodes } = await this.cdp.send<{
-        nodes?: Array<{
-          backendDOMNodeId?: number;
-          ignored?: boolean;
-          role?: { value?: string };
-          name?: { value?: string };
-        }>;
-      }>('Accessibility.getPartialAXTree', { backendNodeId, fetchRelatives: false });
-      if (!Array.isArray(nodes))
-        throw new CapabilityError('PROTOCOL_RESULT_INVALID', 'Ref identity returned no AX nodes');
-      const actual = nodes.find((node) => node.backendDOMNodeId === backendNodeId && !node.ignored);
-      if (
-        !actual ||
-        (actual.role?.value ?? 'generic').toLowerCase() !== expected.role ||
-        (actual.name?.value ?? '') !== expected.name
-      ) {
+      if (!(await this.matchesRefSemantics(backendNodeId, expected))) {
         if (generation === this.refGeneration && state === this.snapshotRefs) {
           if (binding) {
             this.retiredRefs.add(ref);
@@ -6776,6 +6866,7 @@ export class Page {
     if (result.value === 'hidden' && !options.strictTarget) {
       await dispatch.captureBeforeInput();
       await this.verifyActionTarget(control ?? element);
+      await this.confirmRef(control ?? element);
       await dispatch.send(
         () =>
           this.cdp.send('Runtime.callFunctionOn', {
@@ -6824,6 +6915,7 @@ export class Page {
       );
     let pressed = false;
     try {
+      await this.confirmRef(control ?? element);
       await check(point, capture);
       await sendMouse('mousePressed');
       pressed = true;

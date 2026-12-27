@@ -1,4 +1,4 @@
-import { stopDaemonForRecovery } from '../daemon/control.ts';
+import { probeDaemon, stopDaemonForRecovery } from '../daemon/control.ts';
 import { resolveWsHeaders } from './ws-auth.ts';
 /**
  * Shared session attach helper for CLI commands.
@@ -14,8 +14,8 @@ import type { Browser } from '../browser/browser.ts';
 import type { Page } from '../browser/page.ts';
 import { emptySnapshotRefState, SnapshotRefConflict } from '../browser/refs.ts';
 import { TargetNotFoundError } from '../browser/types.ts';
-import { CDPError } from '../cdp/client.ts';
-import { clearDaemonFromSession, isDaemonAlive, stopDaemon } from '../daemon/lifecycle.ts';
+import { type CDPClient, CDPError } from '../cdp/client.ts';
+import { clearDaemonFromSession, isDaemonAlive } from '../daemon/lifecycle.ts';
 import {
   acquireDaemonLock,
   connectionKeyForBrowser,
@@ -28,9 +28,11 @@ import {
 } from '../daemon/registry.ts';
 import { DAEMON_LEASE_TIMEOUT_MS } from '../daemon/types.ts';
 import { addBatchToPage, connect } from '../index.ts';
+import type { OwnerGrant } from '../owner/lease-controller.ts';
+import type { RunOwnerOperation } from '../owner/page-operations.ts';
 import { getDaemonTimeoutMs, getEnv, isDaemonDisabledByEnv } from '../runtime/env.ts';
 import { resolveCLIEndpoint } from './browser-endpoint.ts';
-import { spawnDaemon, waitForDaemonReady } from './daemon-spawn.ts';
+import { spawnDaemon, stopSpawnedDaemonIfIdle, waitForDaemonReady } from './daemon-spawn.ts';
 import {
   applyNetworkEmulation,
   applyNetworkOverride,
@@ -57,6 +59,12 @@ export interface AttachOptions {
   targetId?: string;
   /** Borrowers never update the logical owner's current target or CDP binding. */
   persistBinding?: boolean;
+  borrow?: {
+    signal: AbortSignal;
+    observationSignal: AbortSignal;
+    run: RunOwnerOperation;
+    onGrant(client: CDPClient, grant: OwnerGrant): void;
+  };
 }
 
 export interface AttachResult {
@@ -152,148 +160,38 @@ export async function resolveSession(sessionId?: string): Promise<SessionData> {
   return session;
 }
 
-/**
- * Check if a daemon is healthy: PID alive + socket not expired.
- */
-function hasHealthyDaemonMetadata(session: SessionData): boolean {
-  if (!session.daemon) return false;
-
-  // A daemon is long-lived by design. Heartbeat/PID are the liveness signals;
-  // an arbitrary age cutoff caused healthy sessions to reconnect and prompt
-  // for permission again after an hour.
-  // Check PID is alive
-  return isDaemonAlive(session.daemon.pid);
+async function isDaemonHealthy(session: SessionData, signal?: AbortSignal): Promise<boolean> {
+  if (!session.daemon || !isDaemonAlive(session.daemon.pid)) return false;
+  const daemonId = session.transport?.mode === 'daemon' ? session.transport.daemonId : undefined;
+  const ping = await probeDaemon(
+    {
+      socketPath: session.daemon.socketPath,
+      pid: session.daemon.pid,
+      daemonId,
+      endpointFingerprint: endpointFingerprint(session.wsUrl),
+    },
+    { allowLegacyIdentity: !daemonId, signal }
+  );
+  return ping !== undefined && ping.browserConnected !== false;
 }
 
-async function isDaemonHealthy(session: SessionData): Promise<boolean> {
-  if (!hasHealthyDaemonMetadata(session)) return false;
-  let descriptorHeartbeatPath: string | undefined;
-  if (session.transport?.mode === 'daemon' && session.transport.daemonId) {
-    const descriptor = await readDaemonDescriptor(session.transport.daemonId);
-    if (
-      !descriptor ||
-      descriptor.pid !== session.daemon!.pid ||
-      descriptor.socketPath !== session.daemon!.socketPath ||
-      descriptor.endpointFingerprint !== endpointFingerprint(session.wsUrl)
-    ) {
-      return false;
-    }
-    descriptorHeartbeatPath = descriptor.heartbeatPath;
-  }
-  try {
-    const heartbeatPath = session.daemon?.heartbeatPath ?? descriptorHeartbeatPath;
-    if (heartbeatPath) {
-      try {
-        const heartbeat = await import('node:fs/promises').then((fs) =>
-          fs.readFile(heartbeatPath, 'utf8')
-        );
-        const heartbeatAge = Date.now() - new Date(heartbeat.trim()).getTime();
-        if (!Number.isFinite(heartbeatAge) || heartbeatAge > 90_000) return false;
-      } catch {
-        // The daemon writes its descriptor just before creating the initial
-        // heartbeat sidecar; the ping below is authoritative during that gap.
-      }
-    }
-    return await daemonIdentityMatches(session);
-  } catch {
-    return false;
-  }
-}
-
-async function daemonIdentityMatches(session: SessionData): Promise<boolean> {
-  if (!session.daemon) return false;
-  let closeClient: (() => Promise<void>) | undefined;
-  try {
-    const { createDaemonTransport } = await import('../daemon/transport.ts');
-    const { createCDPClientFromTransport } = await import('../cdp/client.ts');
-    const transport = await createDaemonTransport(session.daemon.socketPath);
-    const cdp = createCDPClientFromTransport(transport);
-    closeClient = () => cdp.close();
-    const ping = await cdp.send<{
-      ok?: boolean;
-      daemonId?: string;
-      endpointFingerprint?: string;
-    }>('daemon.ping', undefined, null);
-    return (
-      ping.ok === true &&
-      (session.transport?.mode !== 'daemon' ||
-        !session.transport.daemonId ||
-        ping.daemonId === session.transport.daemonId) &&
-      (ping.endpointFingerprint === undefined ||
-        ping.endpointFingerprint === endpointFingerprint(session.wsUrl))
-    );
-  } catch {
-    return false;
-  } finally {
-    await closeClient?.().catch(() => {});
-  }
-}
-
-/**
- * Clean up a stale daemon (dead PID, expired socket, etc.)
- * Logs the fallback for centralized debugging.
- */
+/** Remove stale legacy metadata after any verified owner has shut down. */
 async function cleanupStaleDaemon(session: SessionData, reason: string): Promise<void> {
-  // Log to stderr so it appears in CLI output for debugging
   console.warn(`[browser-pilot] Daemon unavailable (${reason})`);
-
-  // Only terminate a process when the registry (v2) or the canonical
-  // per-session socket path (legacy) proves that the PID is ours. A stale
-  // session can contain a PID that has since been reused by an unrelated
-  // process; signalling it would be unsafe.
-  let metadataMatches = false;
-  if (session.daemon?.pid) {
-    if (session.transport?.mode === 'daemon' && session.transport.daemonId) {
-      const descriptor = await readDaemonDescriptor(session.transport.daemonId);
-      metadataMatches =
-        descriptor?.pid === session.daemon.pid &&
-        descriptor.socketPath === session.daemon.socketPath;
-    } else {
-      const expectedSocketPath = join(
-        dirname(getSessionFilePath(session.id)),
-        session.id,
-        'daemon.sock'
-      );
-      metadataMatches = session.daemon.socketPath === expectedSocketPath;
-    }
-  }
-  const daemonAlive = session.daemon ? isDaemonAlive(session.daemon.pid) : false;
-  const identityMatches = metadataMatches && (await daemonIdentityMatches(session));
-  const ownsDaemonRuntime = metadataMatches && (!daemonAlive || identityMatches);
-  if (identityMatches && session.daemon?.pid) {
-    await stopDaemon(session.daemon.pid).catch(() => false);
-  }
-
+  const runtime = session.daemon;
   const sessionFilePath = getSessionFilePath(session.id);
-  await clearDaemonFromSession(sessionFilePath, session.daemon ?? undefined);
-
-  // A dead daemon may not have had a chance to remove its heartbeat sidecar.
-  // Clear both the canonical path and any path persisted by an older daemon.
-  const fsPromises = await import('node:fs/promises');
-  if (ownsDaemonRuntime) {
-    await fsPromises.unlink(`${sessionFilePath}.heartbeat`).catch(() => {});
+  const canonicalSocket = join(dirname(sessionFilePath), session.id, 'daemon.sock');
+  if (runtime?.socketPath === canonicalSocket) {
+    if (isDaemonAlive(runtime.pid))
+      await stopDaemonForRecovery({
+        ...runtime,
+        endpointFingerprint: endpointFingerprint(session.wsUrl),
+      });
+    const fs = await import('node:fs/promises');
+    await fs.unlink(runtime.socketPath).catch(() => {});
+    await fs.unlink(runtime.heartbeatPath ?? `${sessionFilePath}.heartbeat`).catch(() => {});
   }
-  if (
-    ownsDaemonRuntime &&
-    session.daemon?.heartbeatPath &&
-    session.daemon.heartbeatPath !== `${sessionFilePath}.heartbeat`
-  ) {
-    await fsPromises.unlink(session.daemon.heartbeatPath).catch(() => {});
-  }
-
-  // Try to remove the socket file
-  if (ownsDaemonRuntime && session.daemon?.socketPath) {
-    try {
-      await fsPromises.unlink(session.daemon.socketPath).catch(() => {});
-    } catch {
-      // Ignore
-    }
-  }
-  if (session.transport?.mode === 'daemon' && session.transport.daemonId) {
-    if (ownsDaemonRuntime) {
-      await removeDaemonDescriptor(session.transport.daemonId, session.daemon?.pid);
-    }
-  }
+  await clearDaemonFromSession(sessionFilePath, runtime ?? undefined);
 }
 
 /** Recover a daemon-owned session once, without ever downgrading it to direct mode. */
@@ -311,7 +209,7 @@ async function recoverDaemonAttachment(
     );
   }
 
-  let recoveryPid: number | undefined;
+  let spawnedDaemon: ReturnType<typeof spawnDaemon> | undefined;
   let recovered: SessionData;
   try {
     let resolvedSession = session;
@@ -398,31 +296,11 @@ async function recoverDaemonAttachment(
           recovered = await saveSession(descriptorCandidate, fresh);
         } else {
           if (descriptor) {
-            const descriptorAlive = isDaemonAlive(descriptor.pid);
-            const descriptorIdentityMatches =
-              descriptorCandidate !== undefined &&
-              (await daemonIdentityMatches(descriptorCandidate));
-            if (descriptorAlive && !descriptorIdentityMatches) {
-              throw new Error(
-                `Refusing to signal PID ${descriptor.pid}: the daemon control socket did not prove ownership`
-              );
-            }
-            if (descriptorAlive) {
-              if (candidate.provider === 'cloudflare') {
-                await stopDaemonForRecovery({
-                  pid: descriptor.pid,
-                  socketPath: descriptor.socketPath,
-                  daemonId: expectedDaemonId,
-                  endpointFingerprint: descriptor.endpointFingerprint,
-                });
-              } else await stopDaemon(descriptor.pid).catch(() => false);
-            }
-            const fsPromises = await import('node:fs/promises');
-            await fsPromises.unlink(descriptor.socketPath).catch(() => {});
-            if (descriptor.heartbeatPath) {
-              await fsPromises.unlink(descriptor.heartbeatPath).catch(() => {});
-            }
+            await stopDaemonForRecovery({ ...descriptor, daemonId: expectedDaemonId });
             await removeDaemonDescriptor(expectedDaemonId, descriptor.pid);
+            const fs = await import('node:fs/promises');
+            await fs.unlink(descriptor.socketPath).catch(() => {});
+            if (descriptor.heartbeatPath) await fs.unlink(descriptor.heartbeatPath).catch(() => {});
           }
           const recoverySession: SessionData = { ...candidate, daemon: undefined };
           const latest = await loadSession(fresh.id);
@@ -431,41 +309,35 @@ async function recoverDaemonAttachment(
             latest.daemon ? fresh : { ...fresh, daemon: undefined }
           );
           const spawned = spawnDaemon(recoverySession.id);
-          recoveryPid = spawned.pid;
+          spawnedDaemon = spawned;
           const readinessBudget = recoverySession.provider === 'cloudflare' ? 65000 : 3000;
-          const ready = await waitForDaemonReady(
-            getSessionFilePath(recoverySession.id),
-            spawned.pid,
-            readinessBudget
-          );
+          const ready = await waitForDaemonReady(recoverySession.id, spawned, readinessBudget);
           if (!ready) {
-            await stopDaemon(spawned.pid).catch(() => false);
             throw new Error(
               `Daemon did not become ready within ${readinessBudget}ms (pid ${spawned.pid})`
             );
           }
 
           recovered = await loadSession(recoverySession.id);
-          if (!recovered.daemon) throw new Error('Recovered daemon did not publish metadata');
-          await writeDaemonDescriptor({
-            schemaVersion: 1,
-            id: expectedDaemonId,
-            connectionKey,
-            endpointFingerprint: endpointFingerprint(recovered.wsUrl),
-            pid: recovered.daemon.pid,
-            socketPath: recovered.daemon.socketPath,
-            startedAt: recovered.daemon.startedAt,
-            ...(recovered.daemon.heartbeatPath
-              ? { heartbeatPath: recovered.daemon.heartbeatPath }
-              : {}),
-          });
         }
       }
+      if (!recovered.daemon) throw new Error('Recovered daemon did not publish metadata');
+      const { pid, socketPath, startedAt, heartbeatPath } = recovered.daemon;
+      await writeDaemonDescriptor({
+        schemaVersion: 1,
+        id: expectedDaemonId,
+        connectionKey,
+        endpointFingerprint: endpointFingerprint(recovered.wsUrl),
+        pid,
+        socketPath,
+        startedAt,
+        heartbeatPath,
+      });
     } finally {
       await releaseLock();
     }
   } catch (error) {
-    if (recoveryPid) await stopDaemon(recoveryPid).catch(() => false);
+    if (spawnedDaemon) await stopSpawnedDaemonIfIdle(session.id, spawnedDaemon);
     if (error instanceof SnapshotRefConflict) throw error;
     throw new Error(
       `Daemon for session "${session.id}" is unavailable (${reason}); recovery failed: ${error instanceof Error ? error.message : String(error)}. ` +
@@ -506,6 +378,10 @@ export async function attachSession(
   };
   const daemonDisabled = isDaemonDisabledByEnv();
   const daemonRequired = session.transport?.mode === 'daemon';
+  const leaseTimeout =
+    !daemonDisabled && (session.daemon || daemonRequired)
+      ? getDaemonTimeoutMs(DAEMON_LEASE_TIMEOUT_MS)
+      : DAEMON_LEASE_TIMEOUT_MS;
 
   // The environment switch controls how a session is created; it must not
   // silently rewrite an existing daemon-owned session into a direct one. This
@@ -520,10 +396,13 @@ export async function attachSession(
 
   // 1. Try daemon fast-path if daemon info is present
   if (!daemonDisabled && session.daemon) {
-    if (!(await isDaemonHealthy(session))) {
+    const signal = options.borrow?.signal;
+    const healthy = await isDaemonHealthy(session, signal);
+    signal?.throwIfAborted();
+    if (!healthy) {
       const reason = !isDaemonAlive(session.daemon.pid)
         ? 'PID not alive'
-        : 'heartbeat or control socket unresponsive';
+        : 'browser disconnected or control socket unresponsive';
       if (daemonRequired) {
         return recoverDaemonAttachment(session, options, allowRecovery, reason);
       }
@@ -536,7 +415,7 @@ export async function attachSession(
         const { createDaemonTransport } = await import('../daemon/transport.ts');
         const { createCDPClientFromTransport } = await import('../cdp/client.ts');
 
-        const transport = await createDaemonTransport(session.daemon.socketPath);
+        const transport = await createDaemonTransport(session.daemon.socketPath, { signal });
         const cdp = createCDPClientFromTransport(transport, {
           debug: options.trace,
         });
@@ -548,7 +427,8 @@ export async function attachSession(
           grantId: string;
           rawCompatibility?: boolean;
         }>('daemon.acquireLease', { session: session.id }, null, {
-          timeout: getDaemonTimeoutMs(DAEMON_LEASE_TIMEOUT_MS),
+          timeout: leaseTimeout,
+          signal,
         });
         if (ownerGrant.protocolVersion !== 2 || !ownerGrant.ownerEpoch || !ownerGrant.grantId)
           throw new Error(
@@ -558,6 +438,7 @@ export async function attachSession(
           throw new Error(
             'Owner uses the strict action profile; use borrowOwnerActions instead of a raw Page'
           );
+        options.borrow?.onGrant(cdp, ownerGrant);
 
         const { Browser: BrowserClass } = await import('../browser/browser.ts');
         const { Page: PageClass } = await import('../browser/page.ts');
@@ -649,12 +530,16 @@ export async function attachSession(
 
         const { withOwnerOperations } = await import('../owner/page-operations.ts');
         const originalPage = browser.page.bind(browser);
-        browser.page = async (...args: Parameters<typeof browser.page>) =>
-          withOwnerOperations(await originalPage(...args), cdp);
+        const { run, observationSignal } = options.borrow ?? {};
+        browser.page = (...args: Parameters<typeof browser.page>) => {
+          const open = async () =>
+            withOwnerOperations(await originalPage(...args), cdp, run, observationSignal);
+          return run ? run(open) : open();
+        };
         return {
           session: attachedSession,
           browser,
-          page: withOwnerOperations(page, cdp),
+          page: withOwnerOperations(page, cdp, run, observationSignal),
           viaDaemon: true,
         };
       } catch (err) {

@@ -6,7 +6,6 @@
  * enabled, otherwise it reintroduces repeated Chrome permission prompts.
  */
 
-import { isDaemonAlive, stopDaemon } from '../daemon/lifecycle.ts';
 import {
   acquireDaemonLock,
   connectionKeyForBrowser,
@@ -19,12 +18,11 @@ import { type BrowserOptions, connect, type Page } from '../index.ts';
 import type { ResolvedBrowserSource } from '../providers/local-discovery.ts';
 import { isDaemonDisabledByEnv } from '../runtime/env.ts';
 import { attachSession } from './attach.ts';
-import { spawnDaemon, waitForDaemonReady } from './daemon-spawn.ts';
+import { spawnDaemon, stopSpawnedDaemonIfIdle, waitForDaemonReady } from './daemon-spawn.ts';
 import {
   createSession,
   deleteSession,
   generateSessionId,
-  getSessionFilePath,
   loadSession,
   type ProviderType,
   type SessionData,
@@ -160,8 +158,7 @@ export async function createLocalSession(
     metadata,
   });
 
-  let daemonSpawned = false;
-  let spawnedDaemonPid: number | undefined;
+  let spawnedDaemon: ReturnType<typeof spawnDaemon> | undefined;
   let browser: AutoSessionResult['browser'] | undefined;
   try {
     let daemonSession: SessionData;
@@ -179,14 +176,9 @@ export async function createLocalSession(
           ? options.daemonIdleMins * 60 * 1000
           : undefined;
         const spawned = spawnDaemon(sessionId, idleTimeoutMs);
-        daemonSpawned = true;
-        spawnedDaemonPid = spawned.pid;
+        spawnedDaemon = spawned;
         const readinessBudget = options.cloudflareRequest ? 65000 : 3000;
-        const ready = await waitForDaemonReady(
-          getSessionFilePath(sessionId),
-          spawned.pid,
-          readinessBudget
-        );
+        const ready = await waitForDaemonReady(sessionId, spawned, readinessBudget);
         if (!ready) {
           throw new Error(
             `Daemon did not become ready within ${readinessBudget}ms (pid ${spawned.pid})`
@@ -269,11 +261,9 @@ export async function createLocalSession(
     return { browser, page, session: saved, isNewSession: true };
   } catch (error) {
     await browser?.disconnect().catch(() => {});
-    if (daemonSpawned) {
-      const pid = spawnedDaemonPid;
-      if (pid && isDaemonAlive(pid)) await stopDaemon(pid).catch(() => false);
-    }
-    if (!options.cloudflareRequest) {
+    const stopped =
+      spawnedDaemon === undefined || (await stopSpawnedDaemonIfIdle(sessionId, spawnedDaemon));
+    if (stopped && !options.cloudflareRequest) {
       await deleteSession(sessionId, { expected: provisional }).catch(() => {});
     }
     throw new Error(

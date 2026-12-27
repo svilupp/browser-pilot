@@ -10,9 +10,10 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   allocateSnapshotRefs,
+  decodeSnapshotRefState,
   emptySnapshotRefState,
+  encodeSnapshotRefState,
   invalidateSnapshotRefState,
-  isSnapshotRefState,
   SnapshotRefConflict,
   type SnapshotRefState,
   type SnapshotRefStore,
@@ -190,7 +191,8 @@ async function ensureSessionDir(): Promise<void> {
 
 function serializeSession(session: SessionData): string {
   const metadata = withoutViewerUrls(session.metadata);
-  return `${JSON.stringify({ ...session, schemaVersion: 1, metadata }, null, 2)}\n`;
+  const snapshotRefs = encodeSnapshotRefState(session.snapshotRefs);
+  return `${JSON.stringify({ ...session, schemaVersion: 1, metadata, snapshotRefs }, null, 2)}\n`;
 }
 
 /**
@@ -837,7 +839,7 @@ function parseSessionData(text: string): SessionData {
   if (!isSessionData(value)) throw new Error('Invalid saved session');
   // Legacy sessions may have saved a viewer URL at connect time.
   if (value.metadata) value.metadata = withoutViewerUrls(value.metadata);
-  if (!isSnapshotRefState(value.snapshotRefs)) value.snapshotRefs = undefined;
+  value.snapshotRefs = decodeSnapshotRefState(value.snapshotRefs);
   return value;
 }
 

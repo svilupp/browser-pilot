@@ -10,8 +10,8 @@ import { chmodSync } from 'node:fs';
 import { lstat, unlink } from 'node:fs/promises';
 import { createServer, connect as netConnect, type Server, type Socket } from 'node:net';
 import { cancelPointerPress } from '../browser/pointer-receiver.ts';
-import type { CDPClient } from '../cdp/client.ts';
-import { CDPError, type CDPErrorData } from '../cdp/protocol.ts';
+import type { CDPClient, CDPSendOptions } from '../cdp/client.ts';
+import { CDPError, type CDPErrorData, isMissingCDPSession } from '../cdp/protocol.ts';
 import { RuntimeResultError } from '../cdp/runtime-result.ts';
 import type { OwnerActionService } from '../core/owner-actions/index.ts';
 import { OwnerCleanupQueue } from '../owner/cleanup-queue.ts';
@@ -23,7 +23,7 @@ import {
 } from '../owner/lease-controller.ts';
 import { PassiveEvents } from '../owner/passive-events.ts';
 import { daemonLog } from './lifecycle.ts';
-import { OwnerJournal } from './owner-journal.ts';
+import { OwnerJournal, type OwnerJournalLocation } from './owner-journal.ts';
 import type { DaemonEvent, DaemonRequest, DaemonResponse } from './types.ts';
 
 /**
@@ -97,6 +97,43 @@ function serializeError(error: unknown): CDPErrorData {
   };
 }
 
+// Observation and instrumentation commands cannot leave a mutation in flight.
+const READ_ONLY_CDP_METHODS = new Set([
+  'Accessibility.getFullAXTree',
+  'Accessibility.getPartialAXTree',
+  'Browser.getVersion',
+  'DOM.describeNode',
+  'DOM.enable',
+  'DOM.getAttributes',
+  'DOM.getBoxModel',
+  'DOM.getContentQuads',
+  'DOM.getDocument',
+  'DOM.getFrameOwner',
+  'DOM.getNodeForLocation',
+  'DOM.querySelector',
+  'DOM.querySelectorAll',
+  'DOM.resolveNode',
+  'Network.enable',
+  'Network.getAllCookies',
+  'Network.getCookies',
+  'Network.getResponseBody',
+  'Page.captureScreenshot',
+  'Page.enable',
+  'Page.getFrameTree',
+  'Page.getLayoutMetrics',
+  'Page.getNavigationHistory',
+  'Page.setLifecycleEventsEnabled',
+  'Runtime.enable',
+  'Runtime.getProperties',
+  'Runtime.queryObjects',
+  'Runtime.runIfWaitingForDebugger',
+  'Storage.getCookies',
+  'Target.getBrowserContexts',
+  'Target.getTargetInfo',
+  'Target.getTargets',
+  'Target.setDiscoverTargets',
+]);
+
 export interface DaemonServer {
   /** Underlying net.Server */
   server: Server;
@@ -112,6 +149,7 @@ export interface DaemonIdentity {
   requireLease?: boolean;
   /** Location of unfinished owner work across socket replacements. */
   ownerJournalPath?: string;
+  legacyOwnerJournals?: OwnerJournalLocation[];
   daemonId?: string;
   endpointFingerprint?: string;
   handback?: (
@@ -187,15 +225,40 @@ export async function startDaemonServer(
     })
   );
   let shuttingDown = false;
+  let closing: { client: Socket; detaching: boolean } | undefined;
+  const requireIdle = (socket: Socket) => {
+    if (owner.hasHolder)
+      throw new OwnerLeaseError('session_busy: cannot close or shut down an active owner');
+    if (shuttingDown || (closing && (closing.client !== socket || closing.detaching)))
+      throw new Error('Daemon is already closing or shutting down');
+  };
+  const shutdownIfIdle = (socket: Socket, reason: unknown) => {
+    requireIdle(socket);
+    if (reason !== undefined && reason !== 'recovery')
+      throw new Error('Invalid daemon shutdown reason');
+    shuttingDown = true;
+    queueMicrotask(() => onShutdown?.(reason));
+  };
   const journal = identity?.requireLease
-    ? new OwnerJournal(identity.ownerJournalPath ?? `${socketPath}.owner-pending`)
+    ? new OwnerJournal(
+        identity.ownerJournalPath ?? `${socketPath}.owner-pending`,
+        socketPath,
+        identity.endpointFingerprint,
+        identity.legacyOwnerJournals
+      )
     : undefined;
   const leasedSessions = new WeakMap<Socket, string>();
   const grants = new WeakMap<Socket, string>();
-  const cleanup = new OwnerCleanupQueue(async (sessionId) => {
-    await cdp.send('Target.detachFromTarget', { sessionId }, null);
+  const detachTarget = async (sessionId: string, options?: CDPSendOptions) => {
+    try {
+      if (cdp.isConnected !== false)
+        await cdp.send('Target.detachFromTarget', { sessionId }, null, options);
+    } catch (error) {
+      if (!isMissingCDPSession(error)) throw error;
+    }
     passive.detach(sessionId);
-  });
+  };
+  const cleanup = new OwnerCleanupQueue(detachTarget);
   const cleanupIdle = (socket: Socket) => {
     cleanup.drainObservers(!owner.active);
     const grant = grants.get(socket);
@@ -205,7 +268,7 @@ export async function startDaemonServer(
         await identity.ownerActions.revoke(grant, (method, params, sessionId) =>
           cdp.send(method, params, sessionId)
         );
-      journal?.clear();
+      journal?.clear(grant);
     });
   };
   const bindingRevisions = new WeakMap<Socket, number>();
@@ -313,12 +376,14 @@ export async function startDaemonServer(
             throw new OwnerLeaseError(
               'owner_policy: raw CDP is unavailable under the strict action profile'
             );
+          const readOnly = READ_ONLY_CDP_METHODS.has(method);
           let admission: OwnerAdmission | undefined;
           if (identity?.requireLease)
             admission = owner.admit(
               socket,
               request.ownerFence,
-              request.ownerOperationId ? operations.get(request.ownerOperationId) : undefined
+              request.ownerOperationId ? operations.get(request.ownerOperationId) : undefined,
+              readOnly
             );
           try {
             if (admission) owner.assertCurrent(admission);
@@ -333,7 +398,8 @@ export async function startDaemonServer(
           } catch (error) {
             if (admission) {
               const state = (error as { dispatchState?: string }).dispatchState;
-              const uncertain = state !== 'not_dispatched' && !(error instanceof CDPError);
+              const uncertain =
+                !readOnly && state !== 'not_dispatched' && !(error instanceof CDPError);
               owner.finish(admission, uncertain);
               if (uncertain) passive.revoke(socket, 'owner_uncertain');
               admission = undefined;
@@ -400,21 +466,26 @@ export async function startDaemonServer(
           await cleanup.ready();
           // Cleanup can outlast the client's timeout. A lease for a closed socket is never released.
           if (disconnected) throw new OwnerLeaseError('session_busy: client disconnected');
-          if (shuttingDown) throw new OwnerLeaseError('session_busy: owner is shutting down');
-          if (journal?.unfinished)
-            throw new OwnerLeaseError(
-              'session_busy: unfinished prior owner requires reconciliation'
-            );
+          if (shuttingDown || closing)
+            throw new OwnerLeaseError('session_busy: owner is closing or shutting down');
+          if (owner.uncertain && journal) throw journal.unfinished();
           const wasActive = owner.active;
           const grant = owner.acquire(socket);
           grants.set(socket, grant.grantId);
-          if (!wasActive) {
+          if (!wasActive && journal) {
+            let conflict: OwnerJournalLocation | undefined;
             try {
-              journal?.claim(grant.ownerEpoch, grant.grantId);
+              conflict = journal.claim(grant.ownerEpoch, grant.grantId);
             } catch (error) {
               owner.release(socket);
               throw error;
             }
+            if (conflict) {
+              owner.release(socket);
+              throw await journal.explainConflict(conflict);
+            }
+          }
+          if (!wasActive) {
             handbacks.clear(socket);
           }
           const logicalSession = request.params?.['session'];
@@ -427,7 +498,7 @@ export async function startDaemonServer(
               leasedSessions.set(socket, logicalSession);
             } catch (error) {
               owner.release(socket);
-              journal?.clear();
+              journal?.clear(grant.grantId);
               throw error;
             }
           }
@@ -522,7 +593,7 @@ export async function startDaemonServer(
           owner.release(socket);
           cleanup.drainObservers(true);
           if (grantId) cleanup.markComplete(grantId);
-          journal?.clear();
+          if (grantId) journal?.clear(grantId);
           result = { ok: true };
         } else if (request.method === 'daemon.handback') {
           owner.validateControl(socket, request.ownerFence);
@@ -531,8 +602,6 @@ export async function startDaemonServer(
           result = await handbacks.commit(socket, targetId, async () => {
             const grant = await owner.freeze(socket);
             const transaction = owner.holdFrozen(socket);
-            let commitStarted = false;
-            let committed = false;
             try {
               const session = leasedSessions.get(socket);
               if (typeof targetId !== 'string' || !session || !identity?.handback)
@@ -546,7 +615,6 @@ export async function startDaemonServer(
               if (!target) throw new Error('Owner handback target is missing');
               passive.revokeLogical(session);
               owner.assertCurrent(transaction);
-              commitStarted = true;
               const bindingRevision = await identity.handback(
                 session,
                 targetId,
@@ -554,7 +622,6 @@ export async function startDaemonServer(
                 grant.ownerEpoch,
                 bindingRevisions.get(socket)
               );
-              committed = true;
               return {
                 confirmed: true,
                 ...grant,
@@ -565,17 +632,21 @@ export async function startDaemonServer(
                 observationEpoch: crypto.randomUUID(),
               };
             } finally {
-              owner.finish(transaction, commitStarted && !committed);
+              owner.finish(transaction);
               cleanupIdle(socket);
             }
           });
         } else if (request.method === 'daemon.ping') {
           result = {
             ok: true,
+            pid: process.pid,
             daemonId: identity?.daemonId,
             endpointFingerprint: identity?.endpointFingerprint,
             protocolVersion: 2,
             ownerEpoch: owner.ownerEpoch,
+            ownerUncertain: owner.uncertain,
+            browserConnected: cdp.isConnected,
+            closeSession: true,
           };
         } else if (request.method === 'daemon.status') {
           result = {
@@ -588,14 +659,34 @@ export async function startDaemonServer(
             protocolVersion: 2,
             ownerEpoch: owner.ownerEpoch,
           };
-        } else if (request.method === 'daemon.shutdown') {
-          if (owner.active) throw new Error('session_busy: cannot shut down an active owner');
+        } else if (request.method === 'daemon.closeSession') {
+          requireIdle(socket);
+          if (closing) throw new Error('Daemon close is already in progress');
+          const id = request.params?.['sessionId'];
+          const stop = request.params?.['shutdown'];
           const reason = request.params?.['reason'];
-          if (reason !== undefined && reason !== 'recovery')
+          if (id !== undefined && typeof id !== 'string') throw new Error('Invalid CDP session ID');
+          if (stop !== undefined && typeof stop !== 'boolean')
+            throw new Error('Invalid close shutdown flag');
+          if (stop && reason !== undefined && reason !== 'recovery')
             throw new Error('Invalid daemon shutdown reason');
+          const reservation = { client: socket, detaching: true };
+          closing = reservation;
+          // Keep admission closed while the caller drains its trace and removes the record.
+          try {
+            if (id) await detachTarget(id, sendOptions);
+            result = { ok: true };
+          } catch (error) {
+            closing = undefined;
+            throw error;
+          } finally {
+            reservation.detaching = false;
+            if (disconnected) closing = undefined;
+          }
+          if (stop && !disconnected) shutdownIfIdle(socket, reason);
+        } else if (request.method === 'daemon.shutdown') {
+          shutdownIfIdle(socket, request.params?.['reason']);
           result = { ok: true };
-          shuttingDown = true;
-          queueMicrotask(() => onShutdown?.(reason));
         } else if (request.method === 'daemon.detach' && request.params?.['sessionId']) {
           await sendToBrowser(
             'Target.detachFromTarget',
@@ -635,6 +726,7 @@ export async function startDaemonServer(
     const disconnectClient = () => {
       if (disconnected) return;
       disconnected = true;
+      if (closing?.client === socket && !closing.detaching) closing = undefined;
       cleanup.queueObservers(passive.takeCleanup(socket));
       passive.disconnect(socket);
       for (const [id, admission] of operations) {

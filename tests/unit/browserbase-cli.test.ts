@@ -53,7 +53,9 @@ describe('CLI provider lifecycle', () => {
         const os = await import('node:os');
         mock.module('node:os', () => ({ ...os, homedir: () => ${JSON.stringify(directory)} }));
         const scenario = ${JSON.stringify(scenario)};
+        const daemonSpawn = await import('./src/cli/daemon-spawn.ts');
         mock.module('./src/cli/daemon-spawn.ts', () => ({
+          ...daemonSpawn,
           spawnDaemon: () => { throw new Error('scripted daemon failure'); },
           waitForDaemonReady: async () => false,
         }));

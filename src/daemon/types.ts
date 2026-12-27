@@ -66,6 +66,9 @@ export interface DaemonInfo {
 /** Timeout for CLI to connect to daemon socket (ms) */
 export const DAEMON_CONNECT_TIMEOUT_MS = 500;
 
+/** Default time a CLI command waits for an identity ping. */
+export const DAEMON_PING_TIMEOUT_MS = 30_000;
+
 /** Default time a CLI command waits for its lease (ms) */
 export const DAEMON_LEASE_TIMEOUT_MS = 1000;
 

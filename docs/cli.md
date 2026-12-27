@@ -75,7 +75,7 @@ command-line flag wins over its variable.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `BROWSER_PILOT_AUTH` | unset | Saved login for `bp connect`, like `--auth` |
-| `BROWSER_PILOT_DAEMON_TIMEOUT_MS` | 500 to connect, 1000 for a lease | How long a command waits for the daemon. One value replaces both limits. Try `15000` on heavily loaded machines. |
+| `BROWSER_PILOT_DAEMON_TIMEOUT_MS` | 500 to connect, 1000 for a lease, 30000 for a health ping | How long a command waits for the daemon, in milliseconds. One value replaces these limits. Try `15000` on heavily loaded machines. |
 | `BROWSER_PILOT_NO_DAEMON` | off | Connect directly, like `--no-daemon` |
 | `BROWSER_PILOT_NO_DOTENV` | off | Skip the Node CLI's `.env` loader |
 
@@ -582,10 +582,30 @@ bp daemon list --json
 bp daemon stop --daemon-id <id>
 ```
 
-`daemon status` and `daemon stop` verify the control socket's daemon ID and
-browser fingerprint before trusting a live PID. If a registered daemon is
-unresponsive, inspect the PID first and pass `--force` only when you intend to
-signal it without that identity proof.
+`daemon status` and `daemon stop` verify the daemon's identity on its control socket.
+A successful identity ping with a live browser connection establishes health
+even when the heartbeat is stale. Stop asks the daemon to shut down while idle.
+An active or unresponsive daemon stays running, including with `daemon stop --force`.
+Older CLIs can still send signals to a daemon. Use the 0.11 CLI for session management.
+
+Current daemons reserve admission throughout close and cleanup. `bp close` refuses
+with `session_busy` while a borrower holds the lease, including with `--force`.
+`bp clean` reports those sessions as retained. If a daemon is unresponsive or its
+detach times out, `--force` can remove the local record while preserving the daemon
+and provider allocation. For an older daemon that reports a busy lease, `--force`
+also removes only the local record.
+
+### Recover quarantined browser work
+
+For a plain `session_busy`, wait for the current owner to release the lease.
+Leave its journal in place. An `unfinished prior owner` error names the journal
+under `~/.browser-pilot/owner-journals/` or the legacy session or temporary directory.
+Browser-specific endpoints share a journal across aliases. Endpoints that open
+a fresh browser on each connection use a journal per named session.
+
+Before clearing an unfinished journal, verify that its owning daemon has stopped
+and reconcile any write whose outcome is uncertain. Clear any legacy marker named
+by the error only after those checks.
 
 ### Live preview
 

@@ -16,6 +16,98 @@ describe('Snapshot and Screenshot', () => {
 
   // === Page Snapshot Tests ===
 
+  test('snapshots include and can click the last of 5,000 buttons', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/basic.html`);
+    await page.evaluate(`document.body.innerHTML = Array.from({ length: 5000 }, (_, i) =>
+      '<button>Item ' + (i + 1) + '</button>').join('');
+      document.body.onclick = event => document.body.dataset.clicked = event.target.textContent`);
+    const snapshot = await page.snapshot();
+    expect(snapshot.interactiveElements).toHaveLength(5000);
+    expect(snapshot.structuralRefsTruncated).toBe(true);
+    const last = snapshot.interactiveElements.at(-1);
+    expect(last?.name).toBe('Item 5000');
+    expect(await page.click(`ref:${last?.ref}`)).toBe(true);
+    expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('Item 5000');
+  });
+
+  test('main-page snapshot refs survive 15 cycles of four iframes reloading every 500 ms', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/basic.html`);
+    await page.evaluate(`(() => {
+      document.body.innerHTML = '<button id="go">Go</button>';
+      window.clicks = 0;
+      document.getElementById('go').onclick = () => window.clicks++;
+      window.frameLoads = 0;
+      const frames = Array.from({ length: 4 }, () => {
+        const frame = document.createElement('iframe');
+        frame.onload = () => window.frameLoads++;
+        frame.src = '/basic.html';
+        document.body.append(frame);
+        return frame;
+      });
+      window.startFrameReloads = () => setInterval(() => {
+        for (const frame of frames) frame.contentWindow.location.reload();
+      }, 500);
+    })()`);
+    async function waitForLoads(count: number) {
+      const deadline = Date.now() + 3000;
+      while ((await page.evaluate<number>('window.frameLoads')) < count) {
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${count} frame loads`);
+        await Bun.sleep(20);
+      }
+    }
+    async function goRef() {
+      const ref = (await page.snapshot()).interactiveElements.find((el) => el.name === 'Go')?.ref;
+      if (!ref) throw new Error('Missing Go ref');
+      return `ref:${ref}`;
+    }
+    await waitForLoads(4);
+    expect(await page.click(await goRef())).toBe(true);
+    const timer = await page.evaluate<number>('window.startFrameReloads()');
+    const failures: string[] = [];
+    try {
+      for (let i = 0; i < 15; i++) {
+        try {
+          const ref = await goRef();
+          await waitForLoads(8 + i * 4);
+          expect(await page.click(ref, { timeout: 500 })).toBe(true);
+        } catch (error) {
+          failures.push(String(error));
+        }
+      }
+    } finally {
+      await page.evaluate(`clearInterval(${timer})`);
+    }
+    console.log('Frame reload cycles failed:', failures.length, '/ 15', failures[0] ?? '');
+    expect(failures).toEqual([]);
+    expect(await page.evaluate<number>('window.clicks')).toBe(16);
+  }, 25000);
+
+  test('same-document navigation only invalidates refs in the selected frame or its ancestor', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/iframe-parent.html`);
+    await page.evaluate(`new Promise(resolve => {
+      const frame = document.createElement('iframe');
+      frame.id = 'sibling';
+      frame.onload = () => resolve(true);
+      frame.src = '/basic.html';
+      document.body.append(frame);
+    })`);
+    expect(await page.switchToFrame('#child-frame')).toBe(true);
+    page.importRefMap({ e42: 42 });
+    await page.evaluate(`location.hash = 'selected'`);
+    expect(page.exportRefMap()).toEqual({});
+    page.importRefMap({ e43: 43 });
+    await page.evaluate(`parent.location.hash = 'ancestor'`);
+    expect(page.exportRefMap()).toEqual({});
+    page.importRefMap({ e44: 44 });
+    await page.evaluate(
+      `parent.document.getElementById('sibling').contentWindow.location.hash = 'sibling'`
+    );
+    expect(page.exportRefMap()).toEqual({ e44: 44 });
+  });
+
   test('should get page snapshot', async () => {
     const { page, baseUrl } = ctx.get();
 

@@ -23,6 +23,8 @@ import {
 import { decodeRuntimeResult } from './runtime-result.ts';
 import { createTransport, type TransportOptions } from './transport.ts';
 
+export const DEFAULT_CDP_COMMAND_TIMEOUT_MS = 30_000;
+
 /**
  * Payload delivered to `onTargetAttached` subscribers when a flat session is
  * attached (via auto-attach or an explicit `Target.attachToTarget`).
@@ -327,7 +329,7 @@ function buildCDPClient(
   options: CDPClientOptions = {}
 ): CDPClient {
   const { debug = false } = options;
-  const timeout = options.commandTimeout ?? options.timeout ?? 30000;
+  const timeout = options.commandTimeout ?? options.timeout ?? DEFAULT_CDP_COMMAND_TIMEOUT_MS;
 
   let messageId = 0;
   let currentSessionId: string | undefined;

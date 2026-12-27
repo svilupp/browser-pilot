@@ -41,11 +41,13 @@ Handback closes new operation admission, waits for admitted actions and their CD
 
 The receipt includes `ownerEpoch`, `targetId`, `bindingRevision`, `observationEpoch`, `refsInvalidated: true` and `pendingActions: 'drained'`. Refresh observations after acquiring the next grant. Never retain snapshot refs across a handback.
 
-Each acquisition has a fresh opaque grant tied to its socket and owner epoch. Requests have increasing sequence numbers. A grant from another socket, an old epoch or a released controller cannot dispatch. Admission tracks complete public Page operations, including the intervals between mouse/key events and observation waits.
+Each acquisition has a fresh opaque grant tied to its socket and owner epoch. Requests have increasing sequence numbers. A grant from another socket, an old epoch or a released controller cannot dispatch. Admission tracks complete public Page actions, including the intervals between mouse or key events and their nested waits.
 
-A raw CDP timeout has unknown remote outcome. A disconnected unfinished logical action also has unknown outcome. Both quarantine the owner. An unfinished mode0600 journal remains beside the Unix socket across daemon restarts. The owner refuses new grants until a trusted operator reconciles the browser and the external business effect. Do not delete this journal or retry the action to make a run pass. Automated reconciliation is not provided.
+Ending a borrow stops standalone `waitFor`, `waitForNavigation`, `waitForNetworkIdle`, and `waitForReady` waits. The daemon can drain CDP reads already sent. A readiness wait with a JavaScript predicate follows the same cleanup rules as other operations that can change the page.
 
-Raw CDP callers composing multiple messages into one gesture must use the `daemon.beginOperation` / `daemon.endOperation` scope. Public borrowed Page methods do this automatically. A raw message is otherwise one operation; the daemon cannot infer a caller's larger intent.
+A timed-out CDP command that may affect the page, such as `Runtime.evaluate`, has an unknown remote outcome. A disconnected unfinished logical action also has an unknown outcome. Both quarantine the owner. Failures of explicitly read-only CDP commands, including `Page.getFrameTree`, leave the lease usable. An unfinished journal persists across daemon restarts. A plain `session_busy` means to wait for the lease. Leave a live daemon's journal in place and follow the [recovery procedure](../cli.md#recover-quarantined-browser-work) for unfinished work.
+
+Raw CDP callers composing multiple messages into one gesture must use the `daemon.beginOperation` / `daemon.endOperation` scope. Public borrowed Page actions do this automatically. Each standalone CDP message is admitted separately.
 
 ## Passive tracing
 

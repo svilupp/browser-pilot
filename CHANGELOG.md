@@ -6,7 +6,8 @@
 
 ### Added
 
-- `BROWSER_PILOT_DAEMON_TIMEOUT_MS` lets commands wait longer for the daemon on busy machines. `bp --help` lists the environment variables.
+- `BROWSER_PILOT_DAEMON_TIMEOUT_MS` configures daemon connection, health-check and lease waits. `bp --help` lists the environment variables.
+- `role:button:=Save` requires the full accessible name.
 
 ### Changed
 
@@ -15,6 +16,8 @@
 ### Fixed
 
 - A timed-out command no longer leaves its session stuck on `session_busy`.
+- Snapshots keep up to 65,536 interactive refs and survive unrelated iframe navigation. Non-positional named selectors prefer full matches, with matching controls taking priority for text actions. An action on a ref stops if the element's role or name changes before input.
+- Ending a borrow stops standalone observation waits. Interrupted actions drain during a cleanup grace period. Daemon startup and cleanup protect active leases. Failed read-only requests leave the lease usable, while unfinished work stays quarantined across browser aliases and restarts.
 - Batch receipts, background traces and artifact writes stay tied to their own operation.
 - `bp live --json` reports the shorter admission window when Cloudflare confirms one.
 

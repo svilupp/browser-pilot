@@ -54,6 +54,12 @@ handles and shared connections can use `ConnectionSessionOwner`; ordinary in-pro
   identity for retry. Detachment drains admitted work before another borrower
   can acquire. Chromium reconnects only to the authoritative allocation/target;
   a lost Kitesurf owner returns `SESSION_LOST` without replacement allocation.
+- `borrowNamedSession` and `borrowOwnerActions` use the daemon's browser-wide
+  lease. Handback and detach share the normal 30-second command budget.
+  Cancellation or deadline expiry starts a cleanup grace period, including
+  during a handback or detach. The borrower refuses new operations while admitted
+  work drains. The grace defaults to 1000 ms and can be set with
+  `cleanupGraceMs`. Before the grant, cancellation closes the connection immediately.
 - Legacy `SessionOwner` has `resolve()` returning a WebSocket locator. Its shell
   compatibility path can reconnect per command; it does not provide the shared
   physical-connection guarantee. Credentials and URLs remain in trusted hosts.

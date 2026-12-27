@@ -6,14 +6,8 @@
  * session owns the last reference.
  */
 
-import { daemonControlMatches, stopDaemonForRecovery } from '../../daemon/control.ts';
-import { isDaemonAlive, stopDaemon } from '../../daemon/lifecycle.ts';
-import {
-  countSessionReferences,
-  endpointFingerprint,
-  readDaemonDescriptor,
-  removeDaemonDescriptor,
-} from '../../daemon/registry.ts';
+import { isDaemonAlive } from '../../daemon/lifecycle.ts';
+import { removeDaemonDescriptor } from '../../daemon/registry.ts';
 import { output } from '../output.ts';
 import { releaseBrowserbaseSession } from '../provider-release.ts';
 import {
@@ -23,6 +17,7 @@ import {
   type SessionData,
   withStoppedSessionTrace,
 } from '../session.ts';
+import { withSessionDaemonClose } from '../session-daemon-close.ts';
 
 const CLOSE_HELP = `
 bp close - Close a browser session
@@ -52,25 +47,6 @@ Examples:
   bp close -s dev --json  # Close session, output as JSON
   bp close dev --force    # Drop the local record without provider release
 `.trimEnd();
-
-async function detachDaemonTarget(session: SessionData): Promise<void> {
-  if (!session.daemon?.socketPath || !session.daemon.cdpSessionId) return;
-
-  let closeClient: (() => Promise<void>) | undefined;
-  try {
-    const { createDaemonTransport } = await import('../../daemon/transport.ts');
-    const { createCDPClientFromTransport } = await import('../../cdp/client.ts');
-    const transport = await createDaemonTransport(session.daemon.socketPath);
-    const cdp = createCDPClientFromTransport(transport);
-    closeClient = () => cdp.close();
-    await cdp.send('daemon.detach', { sessionId: session.daemon.cdpSessionId }, null);
-  } catch {
-    // Closing a stale/dead daemon is still successful; cleanup below removes
-    // the local session and any reachable daemon state.
-  } finally {
-    await closeClient?.().catch(() => {});
-  }
-}
 
 function parseCloseArgs(args: string[]): { sessionArg?: string; force: boolean } {
   let force = false;
@@ -112,138 +88,74 @@ export async function closeCommand(
       throw new Error('No session found. Specify a session ID or run "bp list" to see sessions.');
     }
   }
-  const selected = session;
-  await withStoppedSessionTrace(
-    selected.id,
-    () => closeSelectedSession(selected, force, globalOptions.format),
-    selected
-  );
-}
-
-async function closeSelectedSession(
-  session: SessionData,
-  force: boolean,
-  format: 'json' | 'pretty' | undefined
-): Promise<void> {
-  // A browser-scoped local daemon is the connection owner, not the lifetime of
-  // one logical session. Keep it alive after the last local session closes so
-  // the next connect can reuse the same browser WebSocket and consent grant.
-  // Provider-owned daemons retain their provider-specific close semantics.
-  let daemonStopped = false;
-  const sharedDaemon =
-    session.transport?.mode === 'daemon' &&
-    !!session.transport.daemonId &&
-    (await countSessionReferences(session.transport.daemonId)) > 1;
-  const forcedSkipRelease =
-    force &&
-    !sharedDaemon &&
-    (session.provider === 'browserbase' || session.provider === 'cloudflare');
-  const providerRelease =
-    sharedDaemon || force ? undefined : await releaseBrowserbaseSession(session);
-  if (providerRelease?.status === 'cleanup_pending') {
-    output(
-      {
-        success: false,
-        sessionId: session.id,
-        providerRelease,
-        message: 'Cleanup pending; retry bp close.',
-      },
-      format
-    );
-    process.exitCode = 1;
-    return;
-  }
-  const keepLocalDaemon =
-    session.provider === 'generic' &&
-    session.transport?.mode === 'daemon' &&
-    !!session.transport.daemonId;
-  const daemonDescriptor =
-    session.transport?.mode === 'daemon' && session.transport.daemonId
-      ? await readDaemonDescriptor(session.transport.daemonId)
-      : null;
-  const daemonOwner = daemonDescriptor ?? session.daemon;
-  const sharedTargetAttachment =
-    session.transport?.mode === 'daemon' &&
-    !!session.transport.daemonId &&
-    !!session.daemon?.cdpSessionId &&
-    (await countSessionReferences(session.transport.daemonId, session.daemon.cdpSessionId)) > 1;
-  if (session.daemon && !sharedTargetAttachment) {
-    await detachDaemonTarget(session);
-  }
-  if (daemonOwner && !sharedDaemon && !keepLocalDaemon) {
-    try {
-      if (isDaemonAlive(daemonOwner.pid)) {
-        const identityMatches = await daemonControlMatches({
-          socketPath: daemonOwner.socketPath,
-          ...(session.transport?.mode === 'daemon' && session.transport.daemonId
-            ? { daemonId: session.transport.daemonId }
-            : {}),
-          endpointFingerprint:
-            daemonDescriptor?.endpointFingerprint ?? endpointFingerprint(session.wsUrl),
-        });
-        if (!identityMatches) {
-          throw new Error(
-            `Refusing to signal PID ${daemonOwner.pid}: the daemon control socket did not prove ownership`
+  await withSessionDaemonClose(session, force, ({ current, shared, runtime, control }) =>
+    withStoppedSessionTrace(
+      current.id,
+      async () => {
+        const providerRelease =
+          shared || force ? undefined : await releaseBrowserbaseSession(current);
+        if (providerRelease?.status === 'cleanup_pending') {
+          output(
+            {
+              success: false,
+              sessionId: current.id,
+              providerRelease,
+              message: 'Cleanup pending; retry bp close.',
+            },
+            globalOptions.format
           );
+          process.exitCode = 1;
+          return;
         }
-        if (force && session.provider === 'cloudflare') {
-          await stopDaemonForRecovery({
-            pid: daemonOwner.pid,
-            socketPath: daemonOwner.socketPath,
-            ...(session.transport?.mode === 'daemon' && session.transport.daemonId
-              ? { daemonId: session.transport.daemonId }
-              : {}),
-            endpointFingerprint:
-              daemonDescriptor?.endpointFingerprint ?? endpointFingerprint(session.wsUrl),
-          });
+        const daemonId =
+          current.transport?.mode === 'daemon' ? current.transport.daemonId : undefined;
+        // A browser-scoped local daemon survives closing a logical session.
+        const shouldStop = !shared && !(current.provider === 'generic' && daemonId);
+        let daemonStopped = false;
+        if (shouldStop && control) {
+          try {
+            await control.shutdown('recovery');
+          } catch (error) {
+            if (force) throw error;
+            throw new Error(
+              `${error instanceof Error ? error.message : String(error)}. Use --force to remove only the local record.`,
+              { cause: error }
+            );
+          }
           daemonStopped = true;
-        } else {
-          daemonStopped = await stopDaemon(daemonOwner.pid);
-          if (!daemonStopped) {
-            throw new Error(`Daemon for session "${session.id}" did not stop; close was retained`);
-          }
         }
-      }
-    } catch (error) {
-      if (isDaemonAlive(daemonOwner.pid)) throw error;
-      // Daemon exited while being checked; continue with cleanup.
-    }
+        const runtimeAlive = runtime !== undefined && isDaemonAlive(runtime.pid);
+        if (shouldStop && runtime && !runtimeAlive) {
+          await import('node:fs/promises')
+            .then((fs) => fs.unlink(runtime.socketPath))
+            .catch(() => {});
+          if (daemonId) await removeDaemonDescriptor(daemonId, runtime.pid);
+        }
+        await deleteSession(current.id, { expected: current, preserveDaemonRuntime: runtimeAlive });
 
-    // Clean up socket file
-    try {
-      const fsPromises = await import('node:fs/promises');
-      await fsPromises.unlink(daemonOwner.socketPath).catch(() => {});
-    } catch {
-      // Ignore
-    }
-  }
-  if (
-    !sharedDaemon &&
-    !keepLocalDaemon &&
-    session.transport?.mode === 'daemon' &&
-    session.transport.daemonId
-  ) {
-    await removeDaemonDescriptor(session.transport.daemonId, daemonDescriptor?.pid);
-  }
-
-  // Delete session file
-  await deleteSession(session.id, { expected: session, preserveDaemonRuntime: keepLocalDaemon });
-
-  output(
-    {
-      success: true,
-      sessionId: session.id,
-      message: forcedSkipRelease
-        ? 'Session closed (local record only; provider session was not released due to --force)'
-        : 'Session closed',
-      daemonStopped: daemonStopped || undefined,
-      ...(providerRelease ? { providerRelease } : {}),
-      ...(forcedSkipRelease
-        ? {
-            warning: `${session.provider === 'cloudflare' ? 'Cloudflare' : 'Browserbase'} session was not released; only the local record was removed (--force).`,
-          }
-        : {}),
-    },
-    format
+        const forcedSkipRelease =
+          force &&
+          !shared &&
+          (current.provider === 'browserbase' || current.provider === 'cloudflare');
+        output(
+          {
+            success: true,
+            sessionId: current.id,
+            message: forcedSkipRelease
+              ? 'Session closed (local record only; provider session was not released due to --force)'
+              : 'Session closed',
+            daemonStopped: daemonStopped || undefined,
+            ...(providerRelease ? { providerRelease } : {}),
+            ...(forcedSkipRelease
+              ? {
+                  warning: `${current.provider === 'cloudflare' ? 'Cloudflare' : 'Browserbase'} session was not released; only the local record was removed (--force).`,
+                }
+              : {}),
+          },
+          globalOptions.format
+        );
+      },
+      current
+    )
   );
 }

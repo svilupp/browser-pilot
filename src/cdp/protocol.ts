@@ -45,6 +45,13 @@ export class CDPError extends Error {
   }
 }
 
+export function isMissingCDPSession(error: unknown): boolean {
+  return (
+    error instanceof CDPError &&
+    /^(No session with given id|Session with given id not found)$/.test(error.message)
+  );
+}
+
 // Target Types
 export interface TargetInfo {
   targetId: string;

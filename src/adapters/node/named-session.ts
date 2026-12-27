@@ -1,7 +1,9 @@
 import type { Browser } from '../../browser/browser.ts';
 import type { Page } from '../../browser/page.ts';
 import { attachSession, resolveSession } from '../../cli/attach.ts';
-import { now as clockNow } from '../../runtime/clock.ts';
+import type { OwnerGrant } from '../../owner/lease-controller.ts';
+import { now } from '../../runtime/clock.ts';
+import { createBorrowLifetime } from './borrow-lifetime.ts';
 
 export interface NamedSessionOptions {
   session: string;
@@ -10,6 +12,8 @@ export interface NamedSessionOptions {
   recovery?: 'never';
   signal?: AbortSignal;
   deadline?: number;
+  /** Time to drain and release after abort or deadline expiry. Defaults to 1000 ms. */
+  cleanupGraceMs?: number;
 }
 export interface NamedSessionHandback {
   confirmed: true;
@@ -36,51 +40,44 @@ export interface NamedSessionBorrow {
 export async function borrowNamedSession(
   options: NamedSessionOptions
 ): Promise<NamedSessionBorrow> {
-  if (options.signal?.aborted || (options.deadline !== undefined && options.deadline <= clockNow()))
-    throw new Error('Named session borrowing cancelled before acquisition');
-  const saved = await resolveSession(options.session);
-  if (!saved.daemon) throw new Error('Named borrowing requires an existing daemon owner');
-  const targetId = options.targetPolicy === 'exact' ? options.targetId : saved.targetId;
-  if (!targetId) throw new Error('Named borrowing requires an exact existing page identity');
-  const attached = await attachSession(
-    // Legacy records may carry daemon metadata without a transport declaration.
-    // Borrowing must still forbid attachSession's legacy direct-connect fallback.
-    {
-      ...saved,
-      transport: {
-        mode: 'daemon',
-        ...(saved.transport?.mode === 'daemon' ? { daemonId: saved.transport.daemonId } : {}),
-      },
-    },
-    { policy: 'observe', targetId, persistBinding: false },
-    false
-  );
-  let detached = false;
-  const expire = () => {
-    void attached.browser.disconnect();
-  };
-  options.signal?.addEventListener('abort', expire, { once: true });
-  const timer =
-    options.deadline === undefined
-      ? undefined
-      : setTimeout(expire, Math.max(0, options.deadline - clockNow()));
-  const clearLifetime = () => {
-    if (timer) clearTimeout(timer);
-    options.signal?.removeEventListener('abort', expire);
-  };
+  const lifetime = createBorrowLifetime(options);
   try {
-    if (!attached.viaDaemon) throw new Error('Named borrowing requires a daemon owner');
-    const grant = await attached.page.cdpClient.send<{
-      protocolVersion: number;
-      ownerEpoch: string;
-      grantId: string;
-    }>('daemon.acquireLease', { session: saved.id }, null);
-    if (grant.protocolVersion !== 2 || !grant.ownerEpoch || !grant.grantId)
-      throw new Error('Named borrowing requires owner protocol version 2');
-    if (
-      options.signal?.aborted ||
-      (options.deadline !== undefined && options.deadline <= clockNow())
-    )
+    const saved = await resolveSession(options.session);
+    if (!saved.daemon) throw new Error('Named borrowing requires an existing daemon owner');
+    const targetId = options.targetPolicy === 'exact' ? options.targetId : saved.targetId;
+    if (!targetId) throw new Error('Named borrowing requires an exact existing page identity');
+    let grant: OwnerGrant | undefined;
+    const attached = await attachSession(
+      // Require the existing daemon even when the saved record predates transport declarations.
+      {
+        ...saved,
+        transport: {
+          mode: 'daemon',
+          ...(saved.transport?.mode === 'daemon' ? { daemonId: saved.transport.daemonId } : {}),
+        },
+      },
+      {
+        policy: 'observe',
+        targetId,
+        persistBinding: false,
+        borrow: {
+          signal: lifetime.acquisitionSignal,
+          observationSignal: lifetime.observationSignal,
+          run: lifetime.run,
+          onGrant(client, acquired) {
+            grant = acquired;
+            lifetime.acquired(client);
+          },
+        },
+      },
+      false
+    );
+    lifetime.initialized(async () => {
+      attached.page.dispose();
+      await attached.browser.disconnect();
+    });
+    if (!attached.viaDaemon || !grant) throw new Error('Named borrowing requires a daemon owner');
+    if (options.signal?.aborted || (options.deadline !== undefined && options.deadline <= now()))
       throw new Error('Named session borrowing cancelled after acquisition');
     return {
       protocolVersion: 1,
@@ -90,28 +87,12 @@ export async function borrowNamedSession(
       capabilities: { ownerProtocolVersion: 2, rawCompatibility: true, nativeAtomic: false },
       browser: attached.browser,
       page: attached.page,
-      handback: ({ targetId: returnedTarget }) =>
-        attached.page.cdpClient.send<NamedSessionHandback>(
-          'daemon.handback',
-          { targetId: returnedTarget },
-          null
-        ),
-      async detach() {
-        if (detached) return;
-        detached = true;
-        clearLifetime();
-        attached.page.dispose();
-        try {
-          await attached.page.cdpClient.send('daemon.releaseLease', undefined, null);
-        } finally {
-          await attached.browser.disconnect();
-        }
-      },
+      handback: lifetime.handback,
+      detach: lifetime.detach,
     };
   } catch (error) {
-    clearLifetime();
-    attached.page.dispose();
-    await attached.browser.disconnect();
+    lifetime.initialized();
+    await lifetime.detach().catch(() => {});
     throw error;
   }
 }
