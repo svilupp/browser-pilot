@@ -109,6 +109,22 @@ describe('positional + scoped special selectors (real Chrome)', () => {
     expect(await page.evaluate('document.body.dataset.clicked ?? null')).toBeNull();
   });
 
+  test('text actions prefer matching controls before preferring a full name', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/basic.html`);
+    await page.evaluate(`document.body.innerHTML = '<h1>Checkout</h1><button id="checkout">Checkout now</button>' +
+      '<button id="save">Save</button><button id="draft">Save as draft</button>' +
+      '<button disabled>Print</button><button id="print">Print later</button>';
+      document.body.onclick = event => document.body.dataset.clicked = event.target.id`);
+    expect(await page.elementState('text:Checkout')).toMatchObject({ text: 'Checkout' });
+    expect(await page.click('text:Checkout', { timeout: 1000 })).toBe(true);
+    expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('checkout');
+    expect(await page.click('text:Save', { timeout: 1000 })).toBe(true);
+    expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('save');
+    await expect(page.click('text:Print', { timeout: 600 })).rejects.toThrow(/disabled/i);
+    expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('save');
+  });
+
   test('the exact role form refuses substrings, while the plain form still accepts a unique substring', async () => {
     const { page, baseUrl } = ctx.get();
     await page.goto(`${baseUrl}/basic.html`);

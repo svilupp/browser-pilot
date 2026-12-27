@@ -427,18 +427,25 @@ function bpContains(parent, node) {
   return false;
 }
 
-function bpNameMatches(elements, query, exact, preferFullName) {
+function bpNameMatches(elements, query, exact, preferFullName, preferControls) {
   const needle = bpNormalizeSpace(query).toLowerCase();
   if (!needle && !exact) return elements;
-  const full = [];
   const matches = [];
+  let best = -1;
   for (const element of elements) {
     const name = bpNormalizeSpace(bpAccessibleName(element)).toLowerCase();
     const fullName = name === needle;
-    if (preferFullName && fullName) full.push(element);
-    if (fullName || (!exact && name.includes(needle))) matches.push(element);
+    if (!fullName && (exact || !name.includes(needle))) continue;
+    const control = preferControls && bpIsInteractive(bpInferRole(element), element);
+    const score = (control ? 2 : 0) + (preferFullName && fullName ? 1 : 0);
+    if (score < best) continue;
+    if (score > best) {
+      best = score;
+      matches.length = 0;
+    }
+    matches.push(element);
   }
-  return full.length ? full : matches;
+  return matches;
 }
 
 function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacityZero) {
@@ -446,9 +453,9 @@ function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacity
     (!locator.role || bpInferRole(element) === locator.role) &&
     (includeHidden || bpIsVisible(element, allowOpacityZero))
   );
-  const candidates = bpNameMatches(
-    elements, locator.name || locator.query, locator.exact, locator.index === undefined
-  );
+  const preferFullName = locator.index === undefined;
+  const preferControls = !includeHidden && controlsOnly && !!locator.query && !locator.exact && preferFullName;
+  const candidates = bpNameMatches(elements, locator.name || locator.query, locator.exact, preferFullName, preferControls);
   if (!locator.query || !controlsOnly || locator.index !== undefined) return candidates;
   const controls = candidates.filter(element => bpIsInteractive(bpInferRole(element), element));
   if (controls.length) return controls;
