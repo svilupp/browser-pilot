@@ -9,8 +9,12 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stopDaemonForRecovery } from '../daemon/control.ts';
+import { isDaemonAlive } from '../daemon/lifecycle.ts';
+import { endpointFingerprint } from '../daemon/registry.ts';
 import { DAEMON_READY_TIMEOUT_MS } from '../daemon/types.ts';
 import { isRecord } from '../utils/json.ts';
+import { loadSession } from './session.ts';
 
 /**
  * Spawn a daemon subprocess for a session.
@@ -88,4 +92,21 @@ export async function waitForDaemonReady(
   }
 
   return false;
+}
+
+/** A child without published and verified control identity cannot be stopped safely. */
+export async function stopSpawnedDaemonIfIdle(sessionId: string, pid: number): Promise<boolean> {
+  if (!isDaemonAlive(pid)) return true;
+  try {
+    const session = await loadSession(sessionId);
+    if (session.daemon?.pid === pid)
+      await stopDaemonForRecovery({
+        ...session.daemon,
+        daemonId: session.transport?.mode === 'daemon' ? session.transport.daemonId : undefined,
+        endpointFingerprint: endpointFingerprint(session.wsUrl),
+      });
+  } catch {
+    // Retain the record when an owner is active, still starting or unresponsive.
+  }
+  return !isDaemonAlive(pid);
 }

@@ -22,23 +22,32 @@ import { DAEMON_CONNECT_TIMEOUT_MS } from './types.ts';
  */
 export function createDaemonTransport(
   socketPath: string,
-  options?: { timeout?: number }
+  options?: { timeout?: number; signal?: AbortSignal }
 ): Promise<Transport> {
-  const { timeout = getDaemonTimeoutMs(DAEMON_CONNECT_TIMEOUT_MS) } = options ?? {};
+  const { timeout = getDaemonTimeoutMs(DAEMON_CONNECT_TIMEOUT_MS), signal } = options ?? {};
+  if (signal?.aborted) return Promise.reject(new Error('Daemon connection cancelled'));
 
   return new Promise<Transport>((resolve, reject) => {
     const handleInitialError = (err: Error) => {
-      clearTimeout(timer);
+      finishConnecting();
       reject(err);
     };
-    const timer = setTimeout(() => {
-      socket.off('error', handleInitialError);
+    const failConnection = (error: Error) => {
+      handleInitialError(error);
       socket.destroy();
-      reject(new Error(`Daemon connection timeout after ${timeout}ms`));
-    }, timeout);
+    };
+    const abort = () => failConnection(new Error('Daemon connection cancelled'));
+    const finishConnecting = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    };
+    const timer = setTimeout(
+      () => failConnection(new Error(`Daemon connection timeout after ${timeout}ms`)),
+      timeout
+    );
 
     const socket: Socket = netConnect(socketPath, () => {
-      clearTimeout(timer);
+      finishConnecting();
       socket.off('error', handleInitialError);
 
       let buffer = '';
@@ -128,10 +137,12 @@ export function createDaemonTransport(
               resolveClose();
               return;
             }
-            socket.once('close', () => resolveClose());
+            const timer = setTimeout(() => socket.destroy(), 200);
+            socket.once('close', () => {
+              clearTimeout(timer);
+              resolveClose();
+            });
             socket.end();
-            // Fallback in case close event doesn't fire
-            setTimeout(resolveClose, 200);
           });
         },
 
@@ -151,6 +162,7 @@ export function createDaemonTransport(
       resolve(transport);
     });
 
-    socket.once('error', handleInitialError);
+    socket.on('error', handleInitialError);
+    signal?.addEventListener('abort', abort, { once: true });
   });
 }

@@ -17,9 +17,6 @@ let stopResult = true;
 const actualSessionModule = await import(
   new URL('../../src/cli/session.ts?actual', import.meta.url).href
 );
-const actualDaemonLifecycle = await import(
-  new URL('../../src/daemon/lifecycle.ts?actual', import.meta.url).href
-);
 const actualDaemonControl = (await import(
   new URL('../../src/daemon/control.ts?actual', import.meta.url).href
 )) as typeof import('../../src/daemon/control.ts');
@@ -48,17 +45,15 @@ mock.module('../../src/cli/session.ts', () => ({
   },
 }));
 
-mock.module('../../src/daemon/lifecycle.ts', () => ({
-  ...actualDaemonLifecycle,
-  stopDaemon: (pid: number) => {
-    stopCalls.push(pid);
-    return Promise.resolve(stopResult);
-  },
-}));
-
 void mock.module('../../src/daemon/control.ts', () => ({
   ...actualDaemonControl,
-  daemonControlMatches: () => Promise.resolve(true),
+  reserveDaemonClose: async ({ pid }: { pid: number }) => ({
+    async shutdown() {
+      stopCalls.push(pid);
+      if (!stopResult) throw new Error('Daemon did not stop');
+    },
+    async close() {},
+  }),
 }));
 
 const { cleanCommand } = await import('../../src/cli/commands/clean.ts');

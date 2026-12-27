@@ -153,27 +153,33 @@ if (!worker) {
     },
   }));
   if (hold === 'stop-wait') {
-    const lifecycle = await import('../../src/daemon/lifecycle.ts');
-    const stop = lifecycle.stopDaemon;
-    await mock.module('../../src/daemon/lifecycle.ts', () => ({
-      ...lifecycle,
-      stopDaemon(...args: Parameters<typeof stop>) {
-        const stopped = stop(...args);
-        holdFilesystem('stop-wait');
-        return stopped;
+    const control = await import('../../src/daemon/control.ts');
+    const reserve = control.reserveDaemonClose;
+    await mock.module('../../src/daemon/control.ts', () => ({
+      ...control,
+      async reserveDaemonClose(...args: Parameters<typeof reserve>) {
+        const reservation = await reserve(...args);
+        return {
+          ...reservation,
+          shutdown(...request: Parameters<typeof reservation.shutdown>) {
+            const stopped = reservation.shutdown(...request);
+            holdFilesystem('stop-wait');
+            return stopped;
+          },
+        };
       },
     }));
   }
   if (hold === 'stop-refused') {
-    const lifecycle = await import('../../src/daemon/lifecycle.ts');
-    await mock.module('../../src/daemon/lifecycle.ts', () => ({
-      ...lifecycle,
-      stopDaemon: () => Promise.resolve(false),
-    }));
     const control = await import('../../src/daemon/control.ts');
     await mock.module('../../src/daemon/control.ts', () => ({
       ...control,
-      daemonControlMatches: () => Promise.resolve(true),
+      reserveDaemonClose: async () => ({
+        shutdown: async () => {
+          throw new Error('Daemon did not stop');
+        },
+        close: async () => {},
+      }),
     }));
   }
   if (hold === 'legacy-endpoint' || hold === 'legacy-shutdown') {

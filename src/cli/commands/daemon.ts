@@ -5,8 +5,8 @@
 import * as fs from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { daemonControlMatches } from '../../daemon/control.ts';
-import { clearDaemonFromSession, isDaemonAlive, stopDaemon } from '../../daemon/lifecycle.ts';
+import { daemonControlMatches, stopDaemonIfIdle } from '../../daemon/control.ts';
+import { clearDaemonFromSession, isDaemonAlive } from '../../daemon/lifecycle.ts';
 import {
   endpointFingerprint,
   listDaemonDescriptors,
@@ -39,7 +39,7 @@ Subcommands:
 Options:
   -n, --lines <n>      Number of log lines to show (default: 50)
   --daemon-id <id>     Address a browser-scoped daemon without a logical session
-  --force              Signal an unresponsive registered PID without identity proof
+  --force              Accepted for compatibility. Shutdown still requires an idle owner.
 
 Global options:
   -s, --session <id>   Target session (default: most recent)
@@ -223,40 +223,31 @@ export async function daemonCommand(
       const daemonId =
         descriptor?.id ??
         (session?.transport?.mode === 'daemon' ? session.transport.daemonId : undefined);
-      const alive = isDaemonAlive(daemonInfo.pid);
-      const identityMatches =
-        !alive ||
-        (await daemonControlMatches({
-          socketPath: daemonInfo.socketPath,
-          ...(daemonId ? { daemonId } : {}),
-          ...(descriptor?.endpointFingerprint
-            ? { endpointFingerprint: descriptor.endpointFingerprint }
-            : session?.wsUrl
-              ? { endpointFingerprint: endpointFingerprint(session.wsUrl) }
-              : {}),
-        }));
-      if (alive && !identityMatches && !daemonOptions.force) {
-        throw new Error(
-          `Refusing to signal PID ${daemonInfo.pid}: the daemon control socket did not prove ownership. ` +
-            'Retry with --force only after verifying the PID.'
-        );
-      }
-      const stopped = await stopDaemon(daemonInfo.pid);
+      const stopped = await stopDaemonIfIdle({
+        ...daemonInfo,
+        daemonId,
+        endpointFingerprint:
+          descriptor?.endpointFingerprint ??
+          (session ? endpointFingerprint(session.wsUrl) : undefined),
+      });
       if (daemonId) {
         for (const referencedSession of await listSessions()) {
           if (
             referencedSession.transport?.mode === 'daemon' &&
             referencedSession.transport.daemonId === daemonId
           ) {
-            await clearDaemonFromSession(
-              getSessionFilePath(referencedSession.id),
-              referencedSession.daemon ?? { pid: daemonInfo.pid }
-            );
+            await clearDaemonFromSession(getSessionFilePath(referencedSession.id), {
+              pid: daemonInfo.pid,
+              socketPath: daemonInfo.socketPath,
+            });
           }
         }
         await removeOwnedDaemonDescriptor(daemonId, daemonInfo.pid).catch(() => false);
       } else if (session) {
-        await clearDaemonFromSession(getSessionFilePath(session.id), session.daemon ?? undefined);
+        await clearDaemonFromSession(getSessionFilePath(session.id), {
+          pid: daemonInfo.pid,
+          socketPath: daemonInfo.socketPath,
+        });
       }
 
       // Clean up socket file

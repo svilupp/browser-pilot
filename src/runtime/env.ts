@@ -5,6 +5,8 @@
  * ast-grep can enforce the boundary and tests can inject overrides.
  */
 
+import { MAX_TIMER_MS } from './clock.ts';
+
 function getProcessEnv(): Record<string, string | undefined> {
   if (typeof globalThis.process !== 'undefined' && globalThis.process.env) {
     return globalThis.process.env;
@@ -86,9 +88,7 @@ export function isDaemonDisabledByEnv(): boolean {
   return isEnvEnabled('BROWSER_PILOT_NO_DAEMON');
 }
 
-const MAX_TIMER_MS = 2_147_483_647;
-
-/** Time allowed for the daemon to accept a connection or grant a lease. */
+/** Time allowed for daemon connections, identity checks and leases. */
 export function getDaemonTimeoutMs(defaultMs: number): number {
   const raw = (getEnv('BROWSER_PILOT_DAEMON_TIMEOUT_MS') ?? '').trim();
   if (!raw) return defaultMs;

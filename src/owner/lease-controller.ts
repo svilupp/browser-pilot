@@ -30,6 +30,9 @@ export class LeaseController {
   get active(): boolean {
     return this.lease !== undefined;
   }
+  get hasHolder(): boolean {
+    return this.lease?.disconnected === false;
+  }
   owns(client: object): boolean {
     return this.lease?.client === client;
   }

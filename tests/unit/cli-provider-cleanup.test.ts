@@ -13,9 +13,19 @@ for (const mode of ['all', 'age', 'size', 'dry-run', 'missing-key', 'daemon', 's
       const os = await import('node:os');
       mock.module('node:os', () => ({ ...os, homedir: () => ${JSON.stringify(directory)} }));
       const lifecycle = await import('./src/daemon/lifecycle.ts');
+      const control = await import('./src/daemon/control.ts');
       let stops = 0;
-      mock.module('./src/daemon/lifecycle.ts', () => ({ ...lifecycle, stopDaemon: async () => { stops++; return true; } }));
-      mock.module('./src/daemon/control.ts', () => ({ daemonControlMatches: async () => true, stopDaemonForRecovery: async () => { stops++; } }));
+      mock.module('./src/daemon/lifecycle.ts', () => ({
+        ...lifecycle,
+        isDaemonAlive: (pid) => pid === process.pid ? stops === 0 : lifecycle.isDaemonAlive(pid),
+      }));
+      mock.module('./src/daemon/control.ts', () => ({
+        ...control,
+        reserveDaemonClose: async () => ({
+          shutdown: async () => { stops++; },
+          close: async () => {},
+        }),
+      }));
       const { cleanCommand } = await import('./src/cli/commands/clean.ts');
       const { createSession, sessionExists } = await import('./src/cli/session.ts');
       const { writeDaemonDescriptor, readDaemonDescriptor } = await import('./src/daemon/registry.ts');

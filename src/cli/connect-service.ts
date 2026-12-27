@@ -6,7 +6,6 @@
  * enabled, otherwise it reintroduces repeated Chrome permission prompts.
  */
 
-import { isDaemonAlive, stopDaemon } from '../daemon/lifecycle.ts';
 import {
   acquireDaemonLock,
   connectionKeyForBrowser,
@@ -19,7 +18,7 @@ import { type BrowserOptions, connect, type Page } from '../index.ts';
 import type { ResolvedBrowserSource } from '../providers/local-discovery.ts';
 import { isDaemonDisabledByEnv } from '../runtime/env.ts';
 import { attachSession } from './attach.ts';
-import { spawnDaemon, waitForDaemonReady } from './daemon-spawn.ts';
+import { spawnDaemon, stopSpawnedDaemonIfIdle, waitForDaemonReady } from './daemon-spawn.ts';
 import {
   createSession,
   deleteSession,
@@ -160,7 +159,6 @@ export async function createLocalSession(
     metadata,
   });
 
-  let daemonSpawned = false;
   let spawnedDaemonPid: number | undefined;
   let browser: AutoSessionResult['browser'] | undefined;
   try {
@@ -179,7 +177,6 @@ export async function createLocalSession(
           ? options.daemonIdleMins * 60 * 1000
           : undefined;
         const spawned = spawnDaemon(sessionId, idleTimeoutMs);
-        daemonSpawned = true;
         spawnedDaemonPid = spawned.pid;
         const readinessBudget = options.cloudflareRequest ? 65000 : 3000;
         const ready = await waitForDaemonReady(
@@ -269,11 +266,10 @@ export async function createLocalSession(
     return { browser, page, session: saved, isNewSession: true };
   } catch (error) {
     await browser?.disconnect().catch(() => {});
-    if (daemonSpawned) {
-      const pid = spawnedDaemonPid;
-      if (pid && isDaemonAlive(pid)) await stopDaemon(pid).catch(() => false);
-    }
-    if (!options.cloudflareRequest) {
+    const stopped =
+      spawnedDaemonPid === undefined ||
+      (await stopSpawnedDaemonIfIdle(sessionId, spawnedDaemonPid));
+    if (stopped && !options.cloudflareRequest) {
       await deleteSession(sessionId, { expected: provisional }).catch(() => {});
     }
     throw new Error(

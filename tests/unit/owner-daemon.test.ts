@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CDPClient } from '../../src/cdp/client.ts';
 import { createCDPClientFromTransport } from '../../src/cdp/client.ts';
+import { CDPError } from '../../src/cdp/protocol.ts';
 import { type DaemonIdentity, startDaemonServer } from '../../src/daemon/server.ts';
 import { createDaemonTransport } from '../../src/daemon/transport.ts';
 import { withOwnerOperations } from '../../src/owner/page-operations.ts';
@@ -105,6 +106,133 @@ test('unfinished owner work blocks a daemon on a replacement socket', async () =
   const next = await client(replacement);
   await expect(next.send('daemon.acquireLease')).rejects.toThrow('reconciliation');
 });
+
+test('a competing daemon cannot clear another grant’s journal', async () => {
+  const f = fixture((async () => ({})) as CDPClient['send']);
+  const ownerJournalPath = `${f.path}.owner-pending`;
+  const replacement = join(dirname(f.path), 'replacement.sock');
+  await open(f.path, f.cdp, { ownerJournalPath });
+  const second = await open(replacement, f.cdp, { ownerJournalPath });
+  const a = await client(f.path);
+  const b = await client(replacement);
+  await a.send('daemon.acquireLease');
+  const error = await b.send('daemon.acquireLease').catch((failure: unknown) => failure);
+  await b.close();
+  while (second.clientCount > 0) await Bun.sleep(5);
+  expect(existsSync(ownerJournalPath)).toBe(true);
+  expect(error).toMatchObject({
+    message: expect.stringContaining(ownerJournalPath),
+  });
+  await a.send('daemon.releaseLease');
+  expect(existsSync(ownerJournalPath)).toBe(false);
+  await (await client(replacement)).send('daemon.acquireLease');
+});
+
+test('close reserves the daemon during detach and allows quarantined work to retain its journal', async () => {
+  const detached = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const f = fixture((async (method) => {
+    if (method === 'Target.detachFromTarget') {
+      entered.resolve();
+      await detached.promise;
+    }
+    return {};
+  }) as CDPClient['send']);
+  const server = await open(f.path, f.cdp);
+  const a = await client(f.path);
+  const b = await client(f.path);
+  await a.send('daemon.acquireLease');
+  await expect(b.send('daemon.closeSession', { sessionId: 'page-sid' })).rejects.toThrow(
+    'session_busy'
+  );
+  await a.send('daemon.beginOperation');
+  await a.close();
+  while (server.clientCount > 1) await Bun.sleep(5);
+  const closing = b.send('daemon.closeSession', { sessionId: 'page-sid' });
+  const rival = await client(f.path);
+  try {
+    await Promise.race([entered.promise, closing]);
+    await expect(rival.send('daemon.acquireLease')).rejects.toThrow('session_busy');
+  } finally {
+    detached.resolve();
+  }
+  await expect(closing).resolves.toEqual({ ok: true });
+  expect(existsSync(`${f.path}.owner-pending`)).toBe(true);
+  await b.close();
+  await expect(rival.send('daemon.acquireLease')).rejects.toThrow('session_busy');
+});
+
+test('close can request daemon shutdown while keeping the quarantined journal', async () => {
+  const f = fixture((async () => ({})) as CDPClient['send']);
+  const shutdown = Promise.withResolvers<string | undefined>();
+  const server = await startDaemonServer(f.path, f.cdp, () => {}, shutdown.resolve, {
+    requireLease: true,
+  });
+  cleanups.push(() => server.close());
+  const owner = await client(f.path);
+  await owner.send('daemon.acquireLease');
+  await owner.send('daemon.beginOperation');
+  await owner.close();
+  const closing = await client(f.path);
+  await expect(
+    closing.send('daemon.closeSession', {
+      sessionId: 'page-sid',
+      shutdown: true,
+      reason: 'recovery',
+    })
+  ).resolves.toEqual({ ok: true });
+  await expect(shutdown.promise).resolves.toBe('recovery');
+  expect(existsSync(`${f.path}.owner-pending`)).toBe(true);
+});
+
+test('a failed local handback commit still permits release and another borrow', async () => {
+  const f = fixture((async () => ({
+    targetInfos: [{ targetId: 'page', type: 'page', url: 'https://fixture.test' }],
+  })) as CDPClient['send']);
+  await open(f.path, f.cdp, {
+    async handback() {
+      throw new Error('local binding write failed');
+    },
+  });
+  const a = await client(f.path);
+  const b = await client(f.path);
+  await a.send('daemon.acquireLease', { session: 'example' });
+  await expect(a.send('daemon.handback', { targetId: 'page' })).rejects.toThrow(
+    'local binding write failed'
+  );
+  await expect(a.send('daemon.releaseLease')).resolves.toEqual({ ok: true });
+  await b.send('daemon.acquireLease');
+});
+
+for (const message of [
+  'No session with given id',
+  'Session with given id not found',
+  'Other detach error',
+]) {
+  test(`observer cleanup after disconnect: ${message}`, async () => {
+    let detachAttempts = 0;
+    const f = fixture((async (method) => {
+      if (method === 'Target.attachToTarget') return { sessionId: 'observer-sid' };
+      if (method === 'Target.detachFromTarget') {
+        detachAttempts++;
+        throw new CDPError({ code: -32001, message });
+      }
+      return {};
+    }) as CDPClient['send']);
+    const server = await open(f.path, f.cdp);
+    const observer = await client(f.path);
+    await observer.send('daemon.acquireLease');
+    await observer.send('daemon.attachObserver', { targetId: 'observer-page' });
+    await observer.send('daemon.releaseLease');
+    await observer.close();
+    while (server.clientCount > 0) await Bun.sleep(5);
+    const next = await client(f.path);
+    const acquire = next.send('daemon.acquireLease');
+    if (message === 'Other detach error') await expect(acquire).rejects.toThrow('reconciliation');
+    else await expect(acquire).resolves.toMatchObject({ ok: true });
+    expect(detachAttempts).toBe(1);
+  });
+}
 
 test('disconnect between gesture messages quarantines the whole logical operation', async () => {
   const f = fixture((async () => ({})) as CDPClient['send']);

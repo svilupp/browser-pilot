@@ -17,7 +17,6 @@ import {
 import { domainMatches, hostFromUrl } from '../../auth/cookie-scope.ts';
 import { restoreCookieState } from '../../auth/cookie-state.ts';
 import type { CookieState } from '../../auth/types.ts';
-import { stopDaemon } from '../../daemon/lifecycle.ts';
 import {
   connectionKeyForBrowser,
   daemonIdForConnection,
@@ -30,7 +29,7 @@ import { getBuildProvenance } from '../../runtime/provenance.ts';
 import { attachSession } from '../attach.ts';
 import { formatBrowserDiscoveryError, resolveCLIEndpoint } from '../browser-endpoint.ts';
 import { createLocalSession } from '../connect-service.ts';
-import { spawnDaemon, waitForDaemonReady } from '../daemon-spawn.ts';
+import { spawnDaemon, stopSpawnedDaemonIfIdle, waitForDaemonReady } from '../daemon-spawn.ts';
 import { output } from '../output.ts';
 import {
   createSession,
@@ -825,6 +824,7 @@ export async function connectCommand(
     let daemonResult: { pid: number; socketPath: string } | undefined;
 
     if (!options.noDaemon && !daemonDisabledByEnv && !useDaemon) {
+      let spawnedPid: number | undefined;
       try {
         const idleTimeoutMs = options.daemonIdleMins
           ? options.daemonIdleMins * 60 * 1000
@@ -845,11 +845,11 @@ export async function connectCommand(
         const daemonId = daemonIdForConnection(connectionKey);
         await updateSession(sessionId, { transport: { mode: 'daemon', daemonId } });
         const spawned = spawnDaemon(sessionId, idleTimeoutMs);
+        spawnedPid = spawned.pid;
 
         // Wait for daemon to become ready (writes daemon info to session file)
         const ready = await waitForDaemonReady(getSessionFilePath(sessionId), spawned.pid);
         if (!ready) {
-          await stopDaemon(spawned.pid).catch(() => false);
           throw new Error(`Daemon did not become ready within ${3000}ms (pid ${spawned.pid})`);
         }
         // Re-read session to get daemon info
@@ -877,10 +877,12 @@ export async function connectCommand(
         // direct WebSocket connection; that is what caused repeated permission
         // prompts and makes lifecycle failures invisible.
         // Keep Browserbase's cleanup handle: keepAlive survives a failed daemon handoff.
-        if (provider !== 'browserbase') await deleteSession(sessionId).catch(() => {});
+        const stopped =
+          spawnedPid === undefined || (await stopSpawnedDaemonIfIdle(sessionId, spawnedPid));
+        if (stopped && provider !== 'browserbase') await deleteSession(sessionId).catch(() => {});
         throw new Error(
           `Could not start the session daemon: ${error instanceof Error ? error.message : String(error)}` +
-            (provider === 'browserbase'
+            (!stopped || provider === 'browserbase'
               ? `; session ${sessionId} retained for retry or bp close.`
               : '')
         );

@@ -38,7 +38,11 @@ import {
   installSignalHandlers,
   startHeartbeat,
 } from './lifecycle.ts';
-import { endpointFingerprint, removeOwnedDaemonDescriptor } from './registry.ts';
+import {
+  endpointFingerprint,
+  readDaemonDescriptor,
+  removeOwnedDaemonDescriptor,
+} from './registry.ts';
 import { startDaemonServer } from './server.ts';
 import type { DaemonInfo } from './types.ts';
 
@@ -54,12 +58,47 @@ function daemonSocketPath(sessionDir: string, instanceId: string): string {
   );
 }
 
-function ownerJournalPath(sessionDir: string): string {
-  // Preserve unfinished work recorded beside the original session-scoped socket.
-  const legacySocket = join(sessionDir, 'daemon.sock');
-  if (Buffer.byteLength(legacySocket) < SOCKET_PATH_BYTES) return `${legacySocket}.owner-pending`;
-  const sessionHash = createHash('sha256').update(sessionDir).digest('hex').slice(0, 16);
-  return resolve(tmpdir(), `bp-${sessionHash}.sock.owner-pending`);
+async function ownerJournalPaths(sessionDir: string, fingerprint: string, daemonId?: string) {
+  const { listSessions } = await import('../cli/session.ts');
+  const dirs = new Set([sessionDir]);
+  const addRuntimeDir = (heartbeatPath?: string) => {
+    if (heartbeatPath && dirname(dirname(heartbeatPath)) === SESSION_DIR)
+      dirs.add(dirname(heartbeatPath));
+  };
+  const descriptor = daemonId ? await readDaemonDescriptor(daemonId) : null;
+  if (descriptor?.endpointFingerprint === fingerprint) addRuntimeDir(descriptor.heartbeatPath);
+  for (const session of await listSessions()) {
+    if (endpointFingerprint(session.wsUrl) !== fingerprint) continue;
+    dirs.add(join(SESSION_DIR, session.id));
+    addRuntimeDir(session.daemon?.heartbeatPath);
+  }
+  const legacyOwnerJournalPaths = [...dirs].flatMap((dir) => {
+    const hash = createHash('sha256').update(dir).digest('hex').slice(0, 16);
+    return [
+      join(dir, 'daemon.sock.owner-pending'),
+      resolve(tmpdir(), `bp-${hash}.sock.owner-pending`),
+    ];
+  });
+  const journalDir = join(homedir(), '.browser-pilot', 'owner-journals');
+  fs.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+  const ownerJournalPath = join(journalDir, `${fingerprint}.json`);
+  const legacyPath = legacyOwnerJournalPaths.find(fs.existsSync);
+  if (legacyPath) {
+    // Preserve a legacy marker even if its logical session directory is cleaned.
+    try {
+      fs.writeFileSync(
+        ownerJournalPath,
+        JSON.stringify({ endpointFingerprint: fingerprint, legacyPath }),
+        {
+          flag: 'wx',
+          mode: 0o600,
+        }
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  return { ownerJournalPath, legacyOwnerJournalPaths };
 }
 
 function parseSessionRecord(raw: string): Record<string, unknown> | null {
@@ -353,6 +392,8 @@ async function main(): Promise<void> {
   let requestShutdown: ((reason?: 'recovery') => void) | undefined;
 
   // Start the Unix socket server
+  const fingerprint = endpointFingerprint(sessionData.wsUrl);
+  const journal = await ownerJournalPaths(sessionDir, fingerprint, sessionData.daemonId);
   const idleTimer = idleTimeoutMs
     ? createIdleTimer(() => {
         if (daemonServer.commandLeaseActive) {
@@ -372,9 +413,9 @@ async function main(): Promise<void> {
     (reason) => requestShutdown?.(reason),
     {
       ...(sessionData.daemonId ? { daemonId: sessionData.daemonId } : {}),
-      endpointFingerprint: endpointFingerprint(sessionData.wsUrl),
+      endpointFingerprint: fingerprint,
       requireLease: true,
-      ownerJournalPath: ownerJournalPath(sessionDir),
+      ...journal,
       resolveBinding: async (sessionId) => {
         const { loadSession } = await import('../cli/session.ts');
         const current = await loadSession(sessionId);
