@@ -144,20 +144,6 @@ describe('iframe context safety', () => {
     cdpCalls = [];
   });
 
-  it('sets brokenFrame when frame context acquisition times out', async () => {
-    const cdp = createMockCDPClient();
-    const page = new Page(cdp, 'target-1');
-    await page.init();
-
-    // switchToFrame finds the iframe and gets contentDocument,
-    // but no execution context event arrives, so waitForFrameContext times out.
-    const result = await page.switchToFrame('iframe#my-frame', { timeout: 300 });
-
-    // switchToFrame returns true (DOM access works), but frame is marked broken
-    expect(result).toBe(true);
-    expect(page.getCurrentFrame()).toBe('iframe#my-frame');
-  });
-
   it('text propagates a dead renderer exception instead of returning empty content', async () => {
     const cdp = createMockCDPClient();
     cdp.send = mock(() =>
@@ -175,8 +161,10 @@ describe('iframe context safety', () => {
     const page = new Page(cdp, 'target-1');
     await page.init();
 
-    // Switch to frame with no execution context available (broken)
-    await page.switchToFrame('iframe#cross-origin', { timeout: 300 });
+    // No execution context event arrives, so waitForFrameContext times out and
+    // marks the frame broken. DOM access still works, so the switch succeeds.
+    expect(await page.switchToFrame('iframe#cross-origin', { timeout: 300 })).toBe(true);
+    expect(page.getCurrentFrame()).toBe('iframe#cross-origin');
 
     // page.text() without a selector delegates to evaluateInFrame internally.
     // It should throw with a clear error message about cross-origin/sandboxed iframe.

@@ -2,33 +2,24 @@
  * Fitness: No runtime dependencies in src/
  *
  * Verifies the zero-dependency policy: src/ must not import packages
- * outside node: builtins and bun: builtins.
+ * outside node: builtins and bun: builtins. Type-only imports are allowed.
  */
 import { expect, test } from 'bun:test';
+import { extractSpecifiers } from './import-specifiers.ts';
 
-const ALLOWED_PREFIXES = ['node:', 'bun:'];
+const ALLOWED_PREFIXES = ['.', 'node:', 'bun:'];
+
+// `ws` is an optional peer dependency, so the Node transport may only load it on demand.
+const ALLOWED_DYNAMIC_IMPORTS = new Set(['src/adapters/node/transport.ts: ws']);
 
 test('no runtime dependencies in src/', async () => {
-  const glob = new Bun.Glob('src/**/*.ts');
   const violations: string[] = [];
 
-  for await (const file of glob.scan('.')) {
-    const content = await Bun.file(file).text();
-    const lines = content.split('\n');
-
-    for (const line of lines) {
-      const trimmed = line.trimStart();
-      // Only check actual import/export-from statements at the top level
-      if (!trimmed.startsWith('import ') && !trimmed.startsWith('export ')) continue;
-      // Skip type-only imports
-      if (trimmed.startsWith('import type ')) continue;
-
-      const match = trimmed.match(/from\s+['"]([^./][^'"]+)['"]/);
-      if (!match?.[1]) continue;
-
-      const pkg = match[1];
-      if (ALLOWED_PREFIXES.some((a) => pkg.startsWith(a))) continue;
-      violations.push(`${file}: imports "${pkg}"`);
+  for await (const file of new Bun.Glob('src/**/*.ts').scan('.')) {
+    for (const { specifier, typeOnly, dynamic } of extractSpecifiers(await Bun.file(file).text())) {
+      if (typeOnly || ALLOWED_PREFIXES.some((prefix) => specifier.startsWith(prefix))) continue;
+      const found = `${file}: ${specifier}`;
+      if (!dynamic || !ALLOWED_DYNAMIC_IMPORTS.has(found)) violations.push(found);
     }
   }
 

@@ -4,7 +4,7 @@ import { createTransport } from '../../src/cdp/transport.ts';
 
 const RealWebSocket = globalThis.WebSocket;
 
-type Listener = (event?: { data?: string }) => void;
+type Listener = (event?: { data?: unknown }) => void;
 
 class MockWebSocket {
   static CONNECTING = 0;
@@ -50,7 +50,7 @@ class MockWebSocket {
     // Intentionally never emits "close" to exercise the fallback path.
   }
 
-  emit(type: string, event?: { data?: string }) {
+  emit(type: string, event?: { data?: unknown }) {
     for (const handler of this.listeners.get(type) ?? []) {
       handler(event);
     }
@@ -101,6 +101,26 @@ describe('CDP transport', () => {
     const connecting = createTransport('ws://example.test');
     MockWebSocket.lastInstance.emit('close');
     await expect(connecting).rejects.toThrow('closed before connection opened');
+  });
+
+  test('decodes Blob frames without letting later frames overtake them', async () => {
+    const transport = await createTransport('ws://example.test');
+    const received: string[] = [];
+    const done = new Promise<void>((resolve) => {
+      transport.onMessage((message) => {
+        received.push(message);
+        if (message === 'last') resolve();
+      });
+    });
+
+    MockWebSocket.lastInstance.emit('message', { data: new Blob(['first']) });
+    MockWebSocket.lastInstance.emit('message', { data: 'second' });
+    MockWebSocket.lastInstance.emit('message', { data: new Blob(['third']) });
+    MockWebSocket.lastInstance.emit('message', { data: 'last' });
+    await done;
+
+    expect(received).toEqual(['first', 'second', 'third', 'last']);
+    await transport.close();
   });
 
   test('close resolves quickly when the runtime never emits a close event', async () => {

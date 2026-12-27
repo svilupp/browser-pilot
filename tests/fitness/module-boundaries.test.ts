@@ -8,6 +8,8 @@
  * - Provider types must not import concrete providers
  */
 import { expect, test } from 'bun:test';
+import { dirname, join } from 'node:path';
+import { extractSpecifiers } from './import-specifiers.ts';
 
 const BOUNDARY_RULES = [
   {
@@ -17,7 +19,13 @@ const BOUNDARY_RULES = [
   { from: 'src/wait/', mustNotImport: ['src/cli/', 'src/daemon/'] },
   {
     from: 'src/providers/types.ts',
-    mustNotImport: ['src/providers/browserbase', 'src/providers/browserless'],
+    mustNotImport: [
+      'src/providers/browser-use',
+      'src/providers/browserbase',
+      'src/providers/browserless',
+      'src/providers/cloudflare',
+      'src/providers/generic',
+    ],
   },
   { from: 'src/actions/', mustNotImport: ['src/cli/', 'src/daemon/'] },
   {
@@ -34,12 +42,11 @@ for (const rule of BOUNDARY_RULES) {
 
     for await (const file of glob.scan('.')) {
       const content = await Bun.file(file).text();
-      for (const forbidden of rule.mustNotImport) {
-        // Match relative imports that resolve to the forbidden path
-        const segment = forbidden.replace('src/', '');
-        const re = new RegExp(`from\\s+['"]\\..*${segment}`, 'g');
-        if (re.test(content)) {
-          violations.push(`${file} imports from ${forbidden}`);
+      for (const { specifier } of extractSpecifiers(content)) {
+        if (!specifier.startsWith('.')) continue;
+        const imported = join(dirname(file), specifier);
+        if (rule.mustNotImport.some((forbidden) => imported.startsWith(forbidden))) {
+          violations.push(`${file} imports ${imported}`);
         }
       }
     }
@@ -54,8 +61,7 @@ test('src/auth/** must not import node:* built-ins', async () => {
 
   for await (const file of glob.scan('.')) {
     const content = await Bun.file(file).text();
-    const re = /from\s+['"]node:/g;
-    if (re.test(content)) {
+    if (extractSpecifiers(content).some(({ specifier }) => specifier.startsWith('node:'))) {
       violations.push(`${file} imports a node:* built-in`);
     }
   }
