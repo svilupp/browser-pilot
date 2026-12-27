@@ -15,6 +15,8 @@
 - Outcome conditions try every selector in an array.
 - `chooseOption` picks only visible options in the named listbox and prefers exact matches.
 - Selecting an option no longer runs inline `onchange` and `oninput` handlers twice in the last fallback.
+- CDP connections no longer break under `bun test` when a test awaits `expect(...).rejects`. An unreadable CDP message now fails the connection.
+- Stopping a recording or trace keeps the last events.
 
 ## [0.11.0] - 2026-12-25
 
