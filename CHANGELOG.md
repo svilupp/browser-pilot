@@ -11,6 +11,9 @@
 - `bp actions` lists every action.
 - `--debug` output shows only the length of typed text and `Runtime.callFunctionOn` arguments. Script source and page content stay visible.
 - `bp diagnose` suggests a ref instead of `[data-backend-node-id=...]`, which matches nothing.
+- A removed field or text no longer counts as a change. Such steps now report `ambiguous` instead of success.
+- Outcome conditions try every selector in an array.
+- `chooseOption` picks only visible options in the named listbox and prefers exact matches.
 - Selecting an option no longer runs inline `onchange` and `oninput` handlers twice in the last fallback.
 
 ## [0.11.0] - 2026-12-25
