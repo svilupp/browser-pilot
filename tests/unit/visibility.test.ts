@@ -1,265 +1,83 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
+import { detectCoveringElement, getVisibilityState } from '../../src/browser/visibility.ts';
 
-// Mock CDP client factory
-function createMockCDPClient(evaluateResult: unknown, callFunctionResult?: unknown) {
-  return {
-    send: mock((method: string, _params?: Record<string, unknown>) => {
-      if (method === 'Runtime.evaluate') {
-        return Promise.resolve({ result: { value: evaluateResult } });
-      }
-      if (method === 'DOM.resolveNode') {
-        return Promise.resolve({ object: { objectId: 'test-object-id' } });
-      }
-      if (method === 'Runtime.callFunctionOn') {
-        return Promise.resolve({ result: { value: callFunctionResult ?? evaluateResult } });
-      }
-      return Promise.resolve({});
+const VISIBLE = { display: 'block', visibility: 'visible', opacity: '1', zIndex: 'auto' };
+const BOX = { left: 10, top: 10, width: 100, height: 50 };
+
+/** Runs the page function against a fake element, so the tests cover the script itself. */
+function pageWith(options: { style?: object; box?: Partial<typeof BOX>; top?: object | null }) {
+  const box = { ...BOX, ...options.box };
+  const element = {
+    getBoundingClientRect: () => ({
+      ...box,
+      right: box.left + box.width,
+      bottom: box.top + box.height,
     }),
-    on: mock(() => {}),
-    off: mock(() => {}),
-    onAny: mock(() => {}),
-    close: mock(() => Promise.resolve()),
-    attachToTarget: mock(() => Promise.resolve('session-id')),
-    sessionId: 'test-session',
-    isConnected: true,
+    contains: (other: { inside?: boolean }) => other.inside === true,
   };
+  const top = options.top === undefined ? element : options.top;
+  return {
+    send: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'element' } };
+      expect(method).toBe('Runtime.callFunctionOn');
+      expect(params).toMatchObject({ objectId: 'element', returnByValue: true });
+      const run = new Function(
+        'window',
+        'document',
+        'getComputedStyle',
+        `return (${params['functionDeclaration'] as string})`
+      )(
+        { innerWidth: 800, innerHeight: 600 },
+        { elementFromPoint: (x: number, y: number) => (x === 60 && y === 35 ? top : null) },
+        (el: object) => ({ ...VISIBLE, ...(el === element ? options.style : { zIndex: '1000' }) })
+      ) as () => unknown;
+      return { result: { value: run.call(element) } };
+    },
+  } as never;
 }
 
-describe('visibility utilities', () => {
-  describe('getVisibilityStateBySelector', () => {
-    it('returns visibility state for visible element', async () => {
-      const { getVisibilityStateBySelector } = await import('../../src/browser/visibility.ts');
+const unresolved = { send: async () => ({}) } as never;
 
-      const mockState = {
-        visible: true,
-        display: 'block',
-        visibility: 'visible',
-        opacity: 1,
-        width: 100,
-        height: 50,
-        inViewport: true,
-        reasons: [],
-      };
+describe('getVisibilityState', () => {
+  it.each([
+    [{}, []],
+    [{ style: { display: 'none' } }, ['display: none']],
+    [{ style: { visibility: 'hidden' } }, ['visibility: hidden']],
+    [{ style: { opacity: '0' } }, ['opacity: 0']],
+    [{ box: { width: 0, height: 0 } }, ['zero dimensions']],
+    [{ box: { width: 0 } }, ['zero width']],
+    [{ box: { height: 0 } }, ['zero height']],
+    [{ box: { top: 700 } }, ['outside viewport']],
+  ])('%j gives reasons %j', async (options, reasons) => {
+    const state = await getVisibilityState(pageWith(options), 1);
+    expect(state).toMatchObject({ visible: reasons.length === 0, reasons });
+  });
 
-      const cdp = createMockCDPClient(mockState);
-      const result = await getVisibilityStateBySelector(cdp as never, '#test-element');
+  it('returns null when the node cannot be resolved', async () => {
+    expect(await getVisibilityState(unresolved, 1)).toBeNull();
+  });
+});
 
-      expect(result).not.toBeNull();
-      expect(result?.visible).toBe(true);
-      expect(result?.display).toBe('block');
-      expect(result?.reasons).toEqual([]);
-    });
-
-    it('returns reasons for hidden element (display:none)', async () => {
-      const { getVisibilityStateBySelector } = await import('../../src/browser/visibility.ts');
-
-      const mockState = {
-        visible: false,
-        display: 'none',
-        visibility: 'visible',
-        opacity: 1,
-        width: 0,
-        height: 0,
-        inViewport: false,
-        reasons: ['display: none'],
-      };
-
-      const cdp = createMockCDPClient(mockState);
-      const result = await getVisibilityStateBySelector(cdp as never, '#hidden-element');
-
-      expect(result).not.toBeNull();
-      expect(result?.visible).toBe(false);
-      expect(result?.reasons).toContain('display: none');
-    });
-
-    it('returns reasons for zero opacity element', async () => {
-      const { getVisibilityStateBySelector } = await import('../../src/browser/visibility.ts');
-
-      const mockState = {
-        visible: false,
-        display: 'block',
-        visibility: 'visible',
-        opacity: 0,
-        width: 100,
-        height: 50,
-        inViewport: true,
-        reasons: ['opacity: 0'],
-      };
-
-      const cdp = createMockCDPClient(mockState);
-      const result = await getVisibilityStateBySelector(cdp as never, '#transparent-element');
-
-      expect(result).not.toBeNull();
-      expect(result?.visible).toBe(false);
-      expect(result?.opacity).toBe(0);
-      expect(result?.reasons).toContain('opacity: 0');
-    });
-
-    it('returns reasons for zero-size element', async () => {
-      const { getVisibilityStateBySelector } = await import('../../src/browser/visibility.ts');
-
-      const mockState = {
-        visible: false,
-        display: 'block',
-        visibility: 'visible',
-        opacity: 1,
-        width: 0,
-        height: 0,
-        inViewport: true,
-        reasons: ['zero dimensions'],
-      };
-
-      const cdp = createMockCDPClient(mockState);
-      const result = await getVisibilityStateBySelector(cdp as never, '#zero-size-element');
-
-      expect(result).not.toBeNull();
-      expect(result?.visible).toBe(false);
-      expect(result?.reasons).toContain('zero dimensions');
-    });
-
-    it('returns null for non-existent element', async () => {
-      const { getVisibilityStateBySelector } = await import('../../src/browser/visibility.ts');
-
-      const cdp = createMockCDPClient(null);
-      const result = await getVisibilityStateBySelector(cdp as never, '#nonexistent');
-
-      expect(result).toBeNull();
-    });
-
-    it('passes contextId when provided', async () => {
-      const { getVisibilityStateBySelector } = await import('../../src/browser/visibility.ts');
-
-      const mockState = {
-        visible: true,
-        display: 'block',
-        visibility: 'visible',
-        opacity: 1,
-        width: 100,
-        height: 50,
-        inViewport: true,
-        reasons: [],
-      };
-
-      const cdp = createMockCDPClient(mockState);
-      await getVisibilityStateBySelector(cdp as never, '#test', 123);
-
-      expect(cdp.send).toHaveBeenCalledWith(
-        'Runtime.evaluate',
-        expect.objectContaining({
-          contextId: 123,
-        })
-      );
+describe('detectCoveringElement', () => {
+  it('describes the element on top', async () => {
+    const top = { tagName: 'DIV', id: 'modal', className: 'overlay' };
+    expect(await detectCoveringElement(pageWith({ top }), 1)).toEqual({
+      tagName: 'div',
+      id: 'modal',
+      className: 'overlay',
+      zIndex: 1000,
     });
   });
 
-  describe('getVisibilityState (by nodeId)', () => {
-    it('resolves node and returns visibility state', async () => {
-      const { getVisibilityState } = await import('../../src/browser/visibility.ts');
-
-      const mockState = {
-        visible: true,
-        display: 'block',
-        visibility: 'visible',
-        opacity: 1,
-        width: 100,
-        height: 50,
-        inViewport: true,
-        reasons: [],
-      };
-
-      const cdp = createMockCDPClient(null, mockState);
-      const result = await getVisibilityState(cdp as never, 123);
-
-      expect(result).not.toBeNull();
-      expect(result?.visible).toBe(true);
-    });
-
-    it('returns null when node cannot be resolved', async () => {
-      const { getVisibilityState } = await import('../../src/browser/visibility.ts');
-
-      const cdp = {
-        send: mock((method: string) => {
-          if (method === 'DOM.resolveNode') {
-            return Promise.resolve({ object: null });
-          }
-          return Promise.resolve({});
-        }),
-      };
-
-      const result = await getVisibilityState(cdp as never, 999);
-      expect(result).toBeNull();
-    });
+  it.each([
+    ['itself', undefined],
+    ['its own child', { tagName: 'SPAN', inside: true }],
+    ['nothing', null],
+  ])('is not covered by %s', async (_name, top) => {
+    expect(await detectCoveringElement(pageWith({ top }), 1)).toBeNull();
   });
 
-  describe('detectCoveringElementBySelector', () => {
-    it('returns null when element is not covered', async () => {
-      const { detectCoveringElementBySelector } = await import('../../src/browser/visibility.ts');
-
-      const cdp = createMockCDPClient({ covered: false });
-      const result = await detectCoveringElementBySelector(cdp as never, '#uncovered-button');
-
-      expect(result).toBeNull();
-    });
-
-    it('returns covering element info when element is covered', async () => {
-      const { detectCoveringElementBySelector } = await import('../../src/browser/visibility.ts');
-
-      const mockResult = {
-        covered: true,
-        coveringElement: {
-          tagName: 'div',
-          id: 'modal',
-          className: 'overlay',
-          zIndex: 1000,
-        },
-      };
-
-      const cdp = createMockCDPClient(mockResult);
-      const result = await detectCoveringElementBySelector(cdp as never, '#covered-button');
-
-      expect(result).not.toBeNull();
-      expect(result?.tagName).toBe('div');
-      expect(result?.id).toBe('modal');
-      expect(result?.className).toBe('overlay');
-      expect(result?.zIndex).toBe(1000);
-    });
-
-    it('returns null when element not found', async () => {
-      const { detectCoveringElementBySelector } = await import('../../src/browser/visibility.ts');
-
-      const cdp = createMockCDPClient({ error: 'Element not found' });
-      const result = await detectCoveringElementBySelector(cdp as never, '#nonexistent');
-
-      expect(result).toBeNull();
-    });
-  });
-
-  describe('detectCoveringElement (by nodeId)', () => {
-    it('returns covering element when covered', async () => {
-      const { detectCoveringElement } = await import('../../src/browser/visibility.ts');
-
-      const mockResult = {
-        covered: true,
-        coveringElement: {
-          tagName: 'div',
-          id: 'overlay',
-        },
-      };
-
-      const cdp = createMockCDPClient(null, mockResult);
-      const result = await detectCoveringElement(cdp as never, 123);
-
-      expect(result).not.toBeNull();
-      expect(result?.tagName).toBe('div');
-    });
-
-    it('returns null when not covered', async () => {
-      const { detectCoveringElement } = await import('../../src/browser/visibility.ts');
-
-      const cdp = createMockCDPClient(null, { covered: false });
-      const result = await detectCoveringElement(cdp as never, 123);
-
-      expect(result).toBeNull();
-    });
+  it('returns null when the node cannot be resolved', async () => {
+    expect(await detectCoveringElement(unresolved, 1)).toBeNull();
   });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { diagnoseElement } from '../../src/browser/diagnose.ts';
 import {
   generateSelectorStrings,
   generateSelectors,
@@ -89,32 +90,73 @@ describe('generateSelectors', () => {
     expect(cssSelector).toBeDefined();
   });
 
-  it('handles data-test-id variant', () => {
-    const element: InteractiveElement = {
+  it.each([
+    ['[data-test-id="save-btn"]', '[data-test-id="save-btn"]'],
+    ["button[data-test='cancel-btn']", "[data-test='cancel-btn']"],
+    ['[data-qa="menu"]', '[data-qa="menu"]'],
+    [String.raw`[data-test="say \"hi\""]`, String.raw`[data-test="say \"hi\""]`],
+  ])('keeps the test attribute the selector uses: %s', (selector, expected) => {
+    const selectors = generateSelectors({ ref: 'e7', role: 'button', name: 'Save', selector });
+    expect(selectors.find((s) => s.type === 'testid')?.selector).toBe(expected);
+  });
+
+  it.each([
+    [{ 'data-test-id': 'save' }, '[data-test-id="save"]'],
+    [{ 'data-qa': 'q', 'data-test': 'save' }, '[data-test="save"]'],
+    [{ 'data-test': String.raw`a"b\c` }, String.raw`[data-test="a\"b\\c"]`],
+  ])('uses the test attribute found on the element: %j', (attributes, expected) => {
+    const selectors = generateSelectors({
       ref: 'e7',
       role: 'button',
       name: 'Save',
-      selector: '[data-test-id="save-btn"]',
-    };
-
-    const selectors = generateSelectors(element);
-    const testidSelector = selectors.find((s) => s.type === 'testid');
-    expect(testidSelector).toBeDefined();
-    expect(testidSelector?.selector).toBe('[data-testid="save-btn"]');
+      selector: '[data-backend-node-id="7"]',
+      attributes,
+    });
+    expect(selectors.find((s) => s.type === 'testid')?.selector).toBe(expected);
   });
 
-  it('handles data-test variant', () => {
-    const element: InteractiveElement = {
-      ref: 'e8',
+  it.each([
+    ['[data-test="toolbar"] button[data-testid="save"]', '[data-testid="save"]'],
+    ['button[data-qa="save"][title="a > b"]', '[data-qa="save"]'],
+    ['[data-test="toolbar"] > button', undefined],
+    ['button:not([data-test="cancel"])', undefined],
+  ])('takes the test id only from the target part of %s', (selector, expected) => {
+    const selectors = generateSelectors({ ref: 'e7', role: 'button', name: 'Save', selector });
+    expect(selectors.find((s) => s.type === 'testid')?.selector).toBe(expected);
+  });
+
+  it('does not suggest an ancestor test id the element itself lacks', () => {
+    const selectors = generateSelectors({
+      ref: 'e7',
       role: 'button',
-      name: 'Cancel',
-      selector: '[data-test="cancel-btn"]',
+      name: 'Save',
+      selector: '[data-test="toolbar"] button',
+      attributes: { class: 'btn' },
+    });
+    expect(selectors.some((s) => s.type === 'testid')).toBe(false);
+  });
+
+  it('diagnose suggests the test attribute read from the DOM', async () => {
+    const responses: Record<string, unknown> = {
+      'DOM.getDocument': { root: { nodeId: 1 } },
+      'DOM.querySelector': { nodeId: 2 },
+      'DOM.describeNode': { node: { backendNodeId: 7 } },
+      'DOM.getAttributes': { attributes: ['class', 'btn', 'data-test', 'save'] },
+      'DOM.resolveNode': {},
+    };
+    const page = {
+      cdpClient: { send: async (method: string) => responses[method] },
+      snapshot: async () => ({
+        interactiveElements: [
+          { ref: 'e7', role: 'button', name: 'Save', selector: '[data-backend-node-id="7"]' },
+        ],
+      }),
+      exportRefMap: () => ({ e7: 7 }),
     };
 
-    const selectors = generateSelectors(element);
-    const testidSelector = selectors.find((s) => s.type === 'testid');
-    expect(testidSelector).toBeDefined();
-    expect(testidSelector?.selector).toBe('[data-testid="cancel-btn"]');
+    const result = await diagnoseElement(page as never, '.btn');
+
+    expect(result.matched && result.suggestedSelectors).toContain('[data-test="save"]');
   });
 
   it('escapes special characters in attribute values', () => {

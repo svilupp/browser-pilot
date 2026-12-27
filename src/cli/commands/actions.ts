@@ -37,6 +37,12 @@ INTERACTION
   {"action": "select", "trigger": ".dropdown", "option": ".item", "value": "Label", "match": "text"}
     Custom dropdown: click trigger, then click matching option.
 
+  {"action": "chooseOption", "trigger": "#country", "value": "Norway", "match": "contains"}
+    Combobox: open it and choose the matching option. Match: exact | contains | startsWith.
+
+  {"action": "upload", "selector": "#file", "files": ["/path/to/doc.pdf"]}
+    Set files on a file input and check that they were accepted.
+
   {"action": "check", "selector": "#checkbox"}
   {"action": "uncheck", "selector": "#checkbox"}
     Check/uncheck checkbox or radio.
@@ -49,6 +55,9 @@ INTERACTION
   {"action": "press", "key": "Escape"}
   {"action": "press", "key": "Tab"}
     Press key. Common keys: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right.
+
+  {"action": "shortcut", "combo": "Control+a"}
+    Press a key combination.
 
   {"action": "focus", "selector": "#input"}
   {"action": "hover", "selector": ".menu-item"}
@@ -69,6 +78,13 @@ WAITING
   {"action": "wait", "timeout": 1000}
     Simple delay (milliseconds).
 
+  {"action": "waitForReady", "any": ["main"], "loadingHidden": ".spinner", "stableForMs": 250}
+    Wait until the page is usable. Combine any, all, loadingHidden, predicate,
+    stableForMs and domQuietForMs.
+
+  {"action": "waitForWsMessage", "match": "*realtime*", "where": {"type": "session.ready"}}
+    Wait for a WebSocket message whose socket URL or payload fits match.
+
 CONTENT EXTRACTION
   {"action": "snapshot"}
     Get accessibility tree (best for understanding page structure).
@@ -78,6 +94,12 @@ CONTENT EXTRACTION
 
   {"action": "text"}
     Extract visible page text.
+
+  {"action": "review"}
+    Extract structured page state: headings, forms, tables, alerts and key values.
+
+  {"action": "delta"}
+    Same page state as review. To compare states, use 'bp snapshot --diff prev.json'.
 
   {"action": "screenshot"}
   {"action": "screenshot", "fullPage": true, "format": "jpeg", "quality": 80}
@@ -187,6 +209,10 @@ ASSERTIONS
   {"action":"assertText","expect":"Welcome back"}
   {"action":"assertUrl","expect":"/dashboard"}
   {"action":"assertValue","selector":"#email","expect":"user@example.com"}
+  {"action":"assertTextChanged","selector":"#status","from":"Connecting","to":"Live"}
+  {"action":"assertNoConsoleErrors","windowMs":500}
+  {"action":"assertPermission","name":"microphone","state":"granted"}
+  {"action":"assertMediaTrackLive","kind":"audio"}
     Assertion steps verify state inline inside a batch workflow.
 
 MESSAGE INJECTION

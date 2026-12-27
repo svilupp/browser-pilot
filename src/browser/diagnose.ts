@@ -313,7 +313,7 @@ export async function diagnoseElement(
         disabled,
       };
 
-      const suggestedSelectors = generateSelectorStrings(element, snapshot);
+      const suggestedSelectors = generateSelectorStrings({ ...element, attributes }, snapshot);
 
       return {
         matched: true,

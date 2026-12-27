@@ -16,28 +16,25 @@ export interface GeneratedSelector {
  * Escape special characters in attribute values for CSS selectors
  */
 function escapeAttrValue(value: string): string {
-  return value.replace(/"/g, '\\"').replace(/'/g, "\\'");
+  return value.replace(/["'\\]/g, '\\$&');
 }
 
+const TEST_ID_ATTRIBUTES = ['data-testid', 'data-test-id', 'data-test', 'data-qa'];
+/** Matches only in the last part of a selector, which is the element itself. */
+const TEST_ID_SELECTOR =
+  /\[data-(?:testid|test-id|test|qa)=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')\](?=(?:\[[^\]]*\]|[^\s>+~,)[])*$)/;
+
 /**
- * Extract potential testid from selector string
- * Looks for data-testid, data-test-id, or data-test patterns
+ * Test-id selector for the attribute the element really has: from its captured
+ * attributes, or copied from the original selector when none were captured.
  */
-function extractTestId(selector: string): string | null {
-  const patterns = [
-    /\[data-testid=["']([^"']+)["']\]/,
-    /\[data-test-id=["']([^"']+)["']\]/,
-    /\[data-test=["']([^"']+)["']\]/,
-  ];
-
-  for (const pattern of patterns) {
-    const match = selector.match(pattern);
-    if (match) {
-      return match[1] ?? null;
-    }
+function testIdSelector(element: InteractiveElement): string | undefined {
+  if (!element.attributes) return element.selector.match(TEST_ID_SELECTOR)?.[0];
+  for (const name of TEST_ID_ATTRIBUTES) {
+    const value = element.attributes[name];
+    if (value) return `[${name}="${escapeAttrValue(value)}"]`;
   }
-
-  return null;
+  return undefined;
 }
 
 /**
@@ -100,11 +97,11 @@ export function generateSelectors(
     });
   }
 
-  // 2. data-testid selector (if present in original selector)
-  const testId = extractTestId(element.selector);
+  // 2. Test-id selector (from captured attributes or the original selector)
+  const testId = testIdSelector(element);
   if (testId) {
     selectors.push({
-      selector: `[data-testid="${escapeAttrValue(testId)}"]`,
+      selector: testId,
       type: 'testid',
     });
   }

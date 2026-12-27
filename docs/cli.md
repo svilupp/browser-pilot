@@ -582,6 +582,8 @@ bp daemon list --json
 bp daemon stop --daemon-id <id>
 ```
 
+`bp list` removes the local records and logs of sessions unused for more than two days, unless their browser or daemon is still running. Hosted browsers and remote launch URLs are not checked.
+
 `daemon status` and `daemon stop` verify the daemon's identity on its control socket.
 A successful identity ping with a live browser connection establishes health
 even when the heartbeat is stale. Stop asks the daemon to shut down while idle.

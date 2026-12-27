@@ -2,7 +2,7 @@
  * Unit tests for Console & Dialog Handling
  */
 
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test';
 import type {
   ConsoleMessage,
   ConsoleMessageType,
@@ -483,6 +483,241 @@ describe('Dialog Handling', () => {
       });
 
       expect(handlerCalled).toBe(false);
+    });
+  });
+
+  describe('5s auto-dismiss', () => {
+    let warnings: ReturnType<typeof spyOn<Console, 'warn'>>;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      warnings = spyOn(console, 'warn').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      warnings.mockRestore();
+      jest.useRealTimers();
+    });
+
+    const open = (cdp: ReturnType<typeof createMockCDPClient>, message: string) =>
+      cdp.emitAsync('Page.javascriptDialogOpening', { type: 'confirm', message });
+    const answers = (cdp: ReturnType<typeof createMockCDPClient>) =>
+      cdp.findAllCalls('Page.handleJavaScriptDialog').map((call) => call.params?.['accept']);
+
+    test('dismisses once when the handler hangs, and ignores its late answer', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const dialogs: Dialog[] = [];
+      await page.onDialog((dialog) => {
+        dialogs.push(dialog);
+        return new Promise(() => {});
+      });
+
+      await open(cdp, 'first');
+      jest.advanceTimersByTime(4999);
+      expect(answers(cdp)).toEqual([]);
+      jest.advanceTimersByTime(1);
+      expect(answers(cdp)).toEqual([false]);
+      expect(warnings).toHaveBeenCalledTimes(1);
+
+      await open(cdp, 'second');
+      await dialogs[0]!.accept();
+      expect(answers(cdp)).toEqual([false]);
+    });
+
+    test('dismisses when the handler returns without answering', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      await page.onDialog(async () => {});
+
+      await open(cdp, 'ignored');
+      jest.advanceTimersByTime(5000);
+      expect(answers(cdp)).toEqual([false]);
+    });
+
+    test.each([
+      ['answers', async (dialog: Dialog) => dialog.accept()],
+      [
+        'answers and keeps working',
+        async (dialog: Dialog) => {
+          await dialog.accept();
+          await new Promise(() => {});
+        },
+      ],
+      [
+        'answers and then throws',
+        async (dialog: Dialog) => {
+          await dialog.accept();
+          throw new Error('after answer');
+        },
+      ],
+    ])('leaves a later dialog alone when the handler %s', async (_name, handler) => {
+      const errors = spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const cdp = createMockCDPClient();
+        const page = await createTestPage(cdp);
+        await page.onDialog(handler);
+        await open(cdp, 'first');
+        expect(answers(cdp)).toEqual([true]);
+        expect(jest.getTimerCount()).toBe(0);
+
+        await page.onDialog(() => new Promise(() => {}));
+        jest.advanceTimersByTime(3000);
+        await open(cdp, 'second');
+        jest.advanceTimersByTime(4999);
+        expect(answers(cdp)).toEqual([true]);
+        jest.advanceTimersByTime(1);
+        expect(answers(cdp)).toEqual([true, false]);
+      } finally {
+        errors.mockRestore();
+      }
+    });
+
+    test('leaves a later dialog alone when the first handler throws', async () => {
+      const errors = spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const cdp = createMockCDPClient();
+        const page = await createTestPage(cdp);
+        await page.onDialog(async () => {
+          throw new Error('no answer');
+        });
+        await open(cdp, 'first');
+        expect(answers(cdp)).toEqual([false]);
+        jest.advanceTimersByTime(5000);
+        expect(answers(cdp)).toEqual([false]);
+      } finally {
+        errors.mockRestore();
+      }
+    });
+
+    test('still dismisses when the handler answer fails to send', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const send = cdp.send;
+      await page.onDialog(async (dialog) => {
+        cdp.send = async () => {
+          cdp.send = send;
+          throw new Error('send failed');
+        };
+        await dialog.accept().catch(() => {});
+      });
+
+      await open(cdp, 'first');
+      jest.advanceTimersByTime(5000);
+      expect(answers(cdp)).toEqual([false]);
+    });
+
+    test('does nothing after the page is disposed', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const dialogs: Dialog[] = [];
+      await page.onDialog((dialog) => {
+        dialogs.push(dialog);
+        return new Promise(() => {});
+      });
+      await open(cdp, 'first');
+      page.dispose();
+      expect(jest.getTimerCount()).toBe(0);
+      await dialogs[0]!.dismiss();
+      expect(answers(cdp)).toEqual([]);
+    });
+
+    test('reports a default dismissal that fails', async () => {
+      const errors = spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const cdp = createMockCDPClient();
+        await createTestPage(cdp);
+        cdp.send = async () => {
+          throw new Error('send failed');
+        };
+        await open(cdp, 'first');
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(errors.mock.calls.flat().join()).toContain('send failed');
+      } finally {
+        errors.mockRestore();
+      }
+    });
+
+    test('forgets a dialog that the user closed', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const dialogs: Dialog[] = [];
+      await page.onDialog((dialog) => {
+        dialogs.push(dialog);
+        return new Promise(() => {});
+      });
+      await open(cdp, 'first');
+      cdp.emit('Page.javascriptDialogClosed', { result: true, userInput: '' });
+      expect(jest.getTimerCount()).toBe(0);
+      await dialogs[0]!.accept();
+      expect(answers(cdp)).toEqual([]);
+    });
+
+    test('dismisses after an answer fails later than the deadline', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const send = cdp.send;
+      let failSend: (error: Error) => void = () => {};
+      let accepted: Promise<void> | undefined;
+      await page.onDialog(async (dialog) => {
+        cdp.send = () => new Promise((_resolve, reject) => (failSend = reject));
+        accepted = dialog.accept().catch(() => {});
+        cdp.send = send;
+        await accepted;
+      });
+      await open(cdp, 'first');
+      jest.advanceTimersByTime(6000);
+      expect(warnings).not.toHaveBeenCalled();
+      failSend(new Error('timed out'));
+      await accepted;
+      jest.advanceTimersByTime(5000);
+      expect(answers(cdp)).toEqual([false]);
+    });
+
+    test('an old failed answer does not disturb a newer answer in flight', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const sends: Array<{ params?: Record<string, unknown>; fail: (error: Error) => void }> = [];
+      const dialogs: Dialog[] = [];
+      cdp.send = (_method, params) =>
+        new Promise((_resolve, reject) => sends.push({ params, fail: reject }));
+      await page.onDialog((dialog) => {
+        dialogs.push(dialog);
+        return new Promise(() => {});
+      });
+
+      await open(cdp, 'first');
+      const first = dialogs[0]!.accept().catch(() => {});
+      await open(cdp, 'second');
+      void dialogs[1]!.accept();
+      void dialogs[1]!.accept();
+      sends[0]!.fail(new Error('timed out'));
+      await first;
+      void dialogs[0]!.dismiss();
+      jest.advanceTimersByTime(5000);
+      expect(sends.map(({ params }) => params?.['accept'])).toEqual([true, true]);
+    });
+
+    test('an old failed answer does not postpone the next dismissal', async () => {
+      const cdp = createMockCDPClient();
+      const page = await createTestPage(cdp);
+      const send = cdp.send;
+      let failSend: (error: Error) => void = () => {};
+      const dialogs: Dialog[] = [];
+      await page.onDialog((dialog) => {
+        dialogs.push(dialog);
+        return new Promise(() => {});
+      });
+      await open(cdp, 'first');
+      cdp.send = () => new Promise((_resolve, reject) => (failSend = reject));
+      const first = dialogs[0]!.accept().catch(() => {});
+      cdp.send = send;
+      await open(cdp, 'second');
+      jest.advanceTimersByTime(4000);
+      failSend(new Error('timed out'));
+      await first;
+      jest.advanceTimersByTime(1000);
+      expect(answers(cdp)).toEqual([false]);
     });
   });
 });
