@@ -64,3 +64,4 @@ bp trace summary -s vt --view session
 - `audio check` says `0 AudioContexts`: app has not initialized
 - `audio check` says `NOT READY`: setup happened too late or app needs reload
 - roundtrip returns no response: inspect `trace summary --view voice` and `--view console`
+- `cannot be captured` in `--verbose` output or the console: cross-origin audio without CORS; serve it with CORS headers and `crossorigin="anonymous"`

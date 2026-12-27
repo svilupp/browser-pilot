@@ -1002,6 +1002,8 @@ const capture = await page.audioOutput.captureUntilSilence({
 - `captureUntilSilence(options)` - Capture until silence detected
 - `teardown()` - Remove all hooks
 
+Capture includes AudioContext graphs and files that were already playing when it started. Media files are recorded at their element's volume, so muted ones are silent. Chrome blocks recording of DRM-protected media and of cross-origin files served without CORS; `onDiag(handler)` and the page console report `cannot be captured`.
+
 **`CaptureResult`:**
 - `left: Float32Array` - Left channel PCM data
 - `right: Float32Array` - Right channel PCM data

@@ -1,12 +1,13 @@
 import { now as clockNow } from '../runtime/clock.ts';
-import { decodeObject, jsonNumber, jsonString, parseJson } from '../utils/json.ts';
+import { decodeObject, isRecord, jsonNumber, jsonString, parseJson } from '../utils/json.ts';
 /**
  * AudioOutput — capture audio that a page plays
  *
  * Intercepts audio at multiple levels:
  * 1. AudioContext constructor tracking + per-context ScriptProcessorNode taps
- * 2. AudioNode.connect override to tap connections to AudioDestinationNode
- * 3. HTMLMediaElement.play interception via captureStream
+ * 2. AudioNode.connect/disconnect overrides mirror every connection to an
+ *    AudioDestinationNode onto a per-context bus that capture can tap at any time
+ * 3. HTMLMediaElement.play interception, files via captureStream
  * 3b. HTMLMediaElement.srcObject setter override for WebRTC MediaStreams
  * 4. RTCPeerConnection override to capture WebRTC audio tracks
  * 5. MutationObserver for dynamically created media elements
@@ -40,9 +41,8 @@ const AUDIO_OUTPUT_SCRIPT = `
   }
 
   var BUFFER_SIZE = 4096;
-  var FLUSH_SAMPLES = 48000; // flush every ~1s at 48kHz (scales with sample rate)
   var capturing = false;
-  var capturedChunks = [];
+  var blockQueues = {}; // sample rate -> Map(tap -> blocks waiting to be mixed)
   var totalSamples = 0;
   var flushCount = 0;
   var pendingTracks = [];
@@ -51,19 +51,30 @@ const AUDIO_OUTPUT_SCRIPT = `
   // --- Per-context tap infrastructure ---
   // Preserve any AudioContexts tracked by a previous script version
   var allAudioContexts = window.__bpTrackedAudioContexts || [];
-  // Use a WeakMap to associate taps with AudioContext instances
-  // (native objects like AudioContext may not support custom properties)
-  var contextTapMap = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
-  var contextTapList = []; // fallback: [{ctx, proc}]
+  // ScriptProcessorNode taps by AudioContext
+  var contextTaps = new Map();
 
   var OrigAudioContext = window.__bpOrigAudioContext || window.AudioContext || window.webkitAudioContext;
   // Save the native connect function once; on re-injection, reuse it to avoid double-wrapping
   var origConnect = window.__bpOrigConnect || AudioNode.prototype.connect;
   window.__bpOrigConnect = origConnect;
+  var origDisconnect = window.__bpOrigDisconnect || AudioNode.prototype.disconnect;
+  window.__bpOrigDisconnect = origDisconnect;
+
+  // Page state seen before capture starts. Kept on window because every
+  // re-injection (one per CLI command) replaces this closure.
+  var destinationBuses = window.__bpDestinationBuses || (window.__bpDestinationBuses = new WeakMap());
+  var routedElements = window.__bpRoutedElements || (window.__bpRoutedElements = new WeakSet());
+  var pageStreams = window.__bpPageStreams || (window.__bpPageStreams = new WeakMap());
+  window.__bpKnownElements = window.__bpKnownElements || []; // WeakRefs
 
   // Our own capture context (48kHz) for WebRTC tracks and media elements
   var captureCtx = null;
   var captureProcessor = null;
+
+  // Per-capture state, undone by releaseCapture()
+  var captureAbort = null; // removes listeners from page elements
+  var elementTaps = new Map(); // element -> { gain, stream, owned, track, clone, source } or null
 
   // Save original AudioContext constructor once
   if (!window.__bpOrigAudioContext) {
@@ -103,37 +114,10 @@ const AUDIO_OUTPUT_SCRIPT = `
   // Expose tracked contexts on window so re-injections preserve them
   window.__bpTrackedAudioContexts = allAudioContexts;
 
-  // Look up an existing tap for a given AudioContext
-  function findTap(ctx) {
-    if (contextTapMap) return contextTapMap.get(ctx) || null;
-    for (var i = 0; i < contextTapList.length; i++) {
-      if (contextTapList[i].ctx === ctx) return contextTapList[i].proc;
-    }
-    return null;
-  }
-
-  // Store a tap for a given AudioContext
-  function storeTap(ctx, proc) {
-    if (contextTapMap) { contextTapMap.set(ctx, proc); }
-    else { contextTapList.push({ ctx: ctx, proc: proc }); }
-  }
-
-  // Count stored taps
-  function tapCount() {
-    if (contextTapMap) {
-      var count = 0;
-      for (var i = 0; i < allAudioContexts.length; i++) {
-        if (contextTapMap.has(allAudioContexts[i])) count++;
-      }
-      return count;
-    }
-    return contextTapList.length;
-  }
-
   // Create or retrieve a ScriptProcessorNode tap for a specific AudioContext.
   // The tap lives in the SAME context as the source, avoiding cross-context errors.
   function getOrCreateTap(ctx) {
-    var existing = findTap(ctx);
+    var existing = contextTaps.get(ctx);
     if (existing) return existing;
 
     try {
@@ -147,53 +131,190 @@ const AUDIO_OUTPUT_SCRIPT = `
         var right = e.inputBuffer.numberOfChannels > 1
           ? new Float32Array(e.inputBuffer.getChannelData(1))
           : new Float32Array(left.length);
-        capturedChunks.push({ left: left, right: right, sampleRate: ctx.sampleRate });
-        totalSamples += left.length;
-        if (totalSamples >= FLUSH_SAMPLES) {
-          flushToNodeJs();
-        }
+        queueBlock(proc, left, right, ctx.sampleRate);
       };
       // Must connect to destination to keep ScriptProcessorNode alive
       origConnect.call(proc, ctx.destination);
-      storeTap(ctx, proc);
+      origConnect.call(destinationBus(ctx.destination), proc);
+      contextTaps.set(ctx, proc);
       return proc;
     } catch(e) {
       return null;
     }
   }
 
-  // Override AudioNode.prototype.connect to tap connections to any AudioDestinationNode
-  AudioNode.prototype.connect = function(destination) {
-    var result = origConnect.apply(this, arguments);
-
-    if (capturing && destination instanceof AudioDestinationNode) {
-      try {
-        var tap = getOrCreateTap(destination.context);
-        // Don't connect the tap to itself
-        if (tap && tap !== this) {
-          origConnect.call(this, tap);
-        }
-      } catch(e) {}
+  // A GainNode that receives everything the page connects to this destination.
+  // It has no output until capture taps it, so it costs and changes nothing.
+  function destinationBus(destination) {
+    var bus = destinationBuses.get(destination);
+    if (!bus) {
+      bus = destination.context.createGain();
+      destinationBuses.set(destination, bus);
     }
+    return bus;
+  }
+
+  // Offline contexts render to a buffer, not to the speakers.
+  function isSpeaker(destination) {
+    return destination instanceof AudioDestinationNode &&
+      !(destination.context instanceof OfflineAudioContext);
+  }
+
+  AudioNode.prototype.connect = function(destination, output) {
+    var result = origConnect.apply(this, arguments);
+    try {
+      if (this instanceof MediaElementAudioSourceNode) {
+        routedElements.add(this.mediaElement);
+        updateElementGain(this.mediaElement);
+      }
+      if (isSpeaker(destination)) {
+        var ctx = destination.context;
+        if (allAudioContexts.indexOf(ctx) === -1) allAudioContexts.push(ctx);
+        origConnect.call(this, destinationBus(destination), output || 0);
+        if (capturing) getOrCreateTap(ctx);
+      }
+    } catch(e) {}
+    return result;
+  };
+
+  // disconnect() and disconnect(output) already drop the bus connection too.
+  AudioNode.prototype.disconnect = function(destination, output) {
+    var result = origDisconnect.apply(this, arguments);
+    try {
+      if (isSpeaker(destination)) {
+        var bus = destinationBus(destination);
+        if (output === undefined) origDisconnect.call(this, bus);
+        else origDisconnect.call(this, bus, output);
+      }
+    } catch(e) {}
     return result;
   };
 
   var origPlay = window.__bpOrigPlay || HTMLMediaElement.prototype.play;
   window.__bpOrigPlay = origPlay;
   HTMLMediaElement.prototype.play = function() {
-    if (capturing && !this.__bpCaptured) {
-      this.__bpCaptured = true;
-      try {
-        if (!captureCtx) initCaptureCtx();
-        var stream = this.captureStream ? this.captureStream() : null;
-        if (stream && captureCtx) {
-          var source = captureCtx.createMediaStreamSource(stream);
-          origConnect.call(source, captureProcessor);
-        }
-      } catch(e) {}
-    }
+    rememberElement(this);
+    if (capturing) tapElement(this);
     return origPlay.apply(this, arguments);
   };
+
+  // An element outside the document can only be found again through this list.
+  function rememberElement(el) {
+    window.__bpKnownElements = window.__bpKnownElements.filter(function(ref) {
+      var known = ref.deref();
+      return known && known !== el;
+    });
+    window.__bpKnownElements.push(new WeakRef(el));
+  }
+
+  // --- Media elements ---
+
+  // Record what is audible: nothing from a muted element, and nothing from one
+  // routed through an AudioContext, whose own tap records it.
+  function updateElementGain(el) {
+    var tap = elementTaps.get(el);
+    if (tap) tap.gain.gain.value = el.muted || routedElements.has(el) ? 0 : el.volume;
+  }
+
+  function tapElement(el) {
+    if (elementTaps.has(el)) return;
+    elementTaps.set(el, null);
+    var options = { signal: captureAbort.signal };
+    // A file has no audio track until its metadata has loaded. This event comes
+    // after Chrome has updated the tracks and before playback starts.
+    el.addEventListener('loadeddata', function() { captureElement(el); }, options);
+    el.addEventListener('volumechange', function() { updateElementGain(el); }, options);
+    if (el.srcObject || el.readyState > 1) captureElement(el);
+  }
+
+  function isLive(track) { return track.readyState === 'live'; }
+
+  function captureElement(el) {
+    if (el.srcObject) {
+      releaseElement(el);
+      if (el.srcObject.getAudioTracks) el.srcObject.getAudioTracks().forEach(tapAudioTrack);
+      return;
+    }
+    // One stream follows the element through replays and new files. Chrome ends
+    // its tracks when the element loads a file that must not be captured.
+    var current = elementTaps.get(el);
+    updateElementGain(el); // loading a new file cancels a pending volumechange
+    if (current && current.stream.getTracks().some(isLive)) return;
+    releaseElement(el);
+    try {
+      var stream = pageStreams.get(el);
+      var tracks = stream ? stream.getTracks() : [];
+      var owned = !stream || (tracks.length > 0 && !tracks.some(isLive));
+      if (owned) stream = origCaptureStream.call(el);
+      if (!captureCtx) initCaptureCtx();
+      var tap = { gain: captureCtx.createGain(), stream: stream, owned: owned, track: null, clone: null, source: null };
+      origConnect.call(tap.gain, captureProcessor);
+      elementTaps.set(el, tap);
+      updateElementGain(el);
+      stream.getTracks().forEach(function(track) { useTrack(tap, track); });
+      // Chrome adds a track for every replay and new file; only the last one plays.
+      stream.addEventListener('addtrack', function(e) {
+        if (elementTaps.get(el) === tap) useTrack(tap, e.track);
+      }, { signal: captureAbort.signal });
+    } catch(e) {
+      var src = el.currentSrc;
+      var report = function() { if (el.currentSrc === src) reportUncapturable(el, e); };
+      if (el.paused) el.addEventListener('playing', report, { once: true, signal: captureAbort.signal });
+      else report();
+    }
+  }
+
+  function useTrack(tap, track) {
+    if (track.kind !== 'audio') {
+      if (tap.owned) track.stop();
+      return;
+    }
+    if (track === tap.track) return;
+    releaseTrack(tap);
+    tap.track = track;
+    // A clone keeps running when the page stops its own track.
+    tap.clone = track.clone();
+    tap.source = captureCtx.createMediaStreamSource(new MediaStream([tap.clone]));
+    origConnect.call(tap.source, tap.gain);
+  }
+
+  function releaseTrack(tap) {
+    if (!tap.source) return;
+    origDisconnect.call(tap.source);
+    tap.clone.stop();
+  }
+
+  function releaseElement(el) {
+    var tap = elementTaps.get(el);
+    if (!tap) return;
+    origDisconnect.call(tap.gain);
+    releaseTrack(tap);
+    if (tap.owned) tap.stream.getTracks().forEach(function(track) { track.stop(); });
+    elementTaps.set(el, null);
+  }
+
+  // Chrome feeds only the newest captured stream of an element, and stopping an
+  // older one silences it. Hand over to the page's stream and share it.
+  var origCaptureStream = window.__bpOrigCaptureStream || HTMLMediaElement.prototype.captureStream;
+  window.__bpOrigCaptureStream = origCaptureStream;
+  HTMLMediaElement.prototype.captureStream = function() {
+    releaseElement(this);
+    try {
+      var stream = origCaptureStream.apply(this, arguments);
+      pageStreams.set(this, stream);
+      return stream;
+    } finally {
+      if (elementTaps.has(this) && this.readyState > 1) captureElement(this);
+    }
+  };
+
+  // Browser security rules (cross-origin media without CORS, DRM) cannot be
+  // worked around; say so instead of returning unexplained silence.
+  function reportUncapturable(el, error) {
+    var message = 'a playing <' + el.tagName.toLowerCase() + '> cannot be captured: ' + error.message;
+    console.warn('[bp:output] ' + message);
+    try { window.__bpAudioOutputData(JSON.stringify({ diag: message })); } catch(e) {}
+  }
 
   // Intercept srcObject assignment to catch WebRTC streams attached to media elements
   var origSrcObjectDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
@@ -201,6 +322,7 @@ const AUDIO_OUTPUT_SCRIPT = `
     Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
       set: function(stream) {
         origSrcObjectDesc.set.call(this, stream);
+        rememberElement(this);
         if (stream && stream.getAudioTracks) {
           var tracks = stream.getAudioTracks();
           for (var i = 0; i < tracks.length; i++) {
@@ -225,13 +347,56 @@ const AUDIO_OUTPUT_SCRIPT = `
       if (!capturing) return;
       var left = new Float32Array(e.inputBuffer.getChannelData(0));
       var right = new Float32Array(e.inputBuffer.getChannelData(1));
-      capturedChunks.push({ left: left, right: right, sampleRate: 48000 });
-      totalSamples += left.length;
-      if (totalSamples >= FLUSH_SAMPLES) {
-        flushToNodeJs();
-      }
+      queueBlock(captureProcessor, left, right, 48000);
     };
     origConnect.call(captureProcessor, captureCtx.destination);
+  }
+
+  function longestQueue(taps) {
+    return Math.max.apply(null, Array.from(taps.values(), function(queue) { return queue.length; }));
+  }
+
+  function queueBlock(tap, left, right, rate) {
+    var taps = blockQueues[rate] || (blockQueues[rate] = new Map());
+    if (!taps.has(tap)) taps.set(tap, []);
+    var queue = taps.get(tap);
+    // A tap that starts late joins now, not at the oldest waiting block. One that
+    // is a block or two behind is only jitter; padding it would leave a gap.
+    var missed = queue.length === 0 ? longestQueue(taps) - 1 : 0;
+    if (missed > 2) while (missed--) queue.push(null);
+    queue.push({ left: left, right: right });
+    totalSamples += left.length;
+    // Every second of one tap, however many there are, so that all have delivered.
+    if (queue.length * BUFFER_SIZE >= rate) flushToNodeJs(false);
+  }
+
+  function power(samples) {
+    return samples.reduce(function(sum, sample) { return sum + sample * sample; }, 0) / samples.length;
+  }
+
+  // Sum the taps of one rate block by block. Taps deliver at slightly different
+  // moments, so a block waits until every active tap has its counterpart.
+  function mixBlocks(taps, rate, final) {
+    var queues = Array.from(taps.values()).filter(function(queue) { return queue.length > 0; });
+    var lengths = queues.map(function(queue) { return queue.length; });
+    var count = queues.length === 0 ? 0 : (final ? Math.max : Math.min).apply(null, lengths);
+    var mix = {
+      left: new Float32Array(count * BUFFER_SIZE),
+      right: new Float32Array(count * BUFFER_SIZE),
+      sampleRate: rate,
+      level: 0
+    };
+    queues.forEach(function(queue) {
+      queue.splice(0, count).forEach(function(block, index) {
+        if (!block) return;
+        for (var i = 0; i < BUFFER_SIZE; i++) {
+          mix.left[index * BUFFER_SIZE + i] += block.left[i];
+          mix.right[index * BUFFER_SIZE + i] += block.right[i];
+        }
+      });
+    });
+    mix.level = Math.max(power(mix.left), power(mix.right));
+    return mix;
   }
 
   function uint8ToBase64(bytes) {
@@ -248,63 +413,33 @@ const AUDIO_OUTPUT_SCRIPT = `
     return btoa(parts.join(''));
   }
 
-  function flushGroup(chunks, rate) {
-    var totalLen = 0;
-    for (var i = 0; i < chunks.length; i++) {
-      totalLen += chunks[i].left.length;
-    }
-    if (totalLen === 0) return;
-
-    var left = new Float32Array(totalLen);
-    var right = new Float32Array(totalLen);
-    var offset = 0;
-    for (var i = 0; i < chunks.length; i++) {
-      left.set(chunks[i].left, offset);
-      right.set(chunks[i].right, offset);
-      offset += chunks[i].left.length;
-    }
-
-    var leftB64 = uint8ToBase64(new Uint8Array(left.buffer));
-    var rightB64 = uint8ToBase64(new Uint8Array(right.buffer));
-
+  function sendMix(mix) {
     flushCount++;
 
     try {
       if (typeof window.__bpAudioOutputData === 'function') {
         window.__bpAudioOutputData(JSON.stringify({
-          left: leftB64,
-          right: rightB64,
-          sampleRate: rate,
-          samples: totalLen
+          left: uint8ToBase64(new Uint8Array(mix.left.buffer)),
+          right: uint8ToBase64(new Uint8Array(mix.right.buffer)),
+          sampleRate: mix.sampleRate,
+          samples: mix.left.length
         }));
       }
     } catch(e) {}
   }
 
-  function flushToNodeJs() {
-    if (capturedChunks.length === 0) return;
-
-    // Group chunks by sample rate to avoid mixing different-rate audio
-    var byRate = {};
-    for (var i = 0; i < capturedChunks.length; i++) {
-      var rate = capturedChunks[i].sampleRate || 48000;
-      if (!byRate[rate]) byRate[rate] = [];
-      byRate[rate].push(capturedChunks[i]);
-    }
-
-    // Flush each sample rate group separately
-    for (var rateKey in byRate) {
-      if (byRate.hasOwnProperty(rateKey)) {
-        flushGroup(byRate[rateKey], Number(rateKey));
-      }
-    }
-
-    capturedChunks = [];
+  function flushToNodeJs(final) {
+    // Each sample rate is sent separately, the loudest last: captureUntilSilence
+    // judges by the latest chunk, which must not be the silence of an idle tap.
+    Object.keys(blockQueues)
+      .map(function(rate) { return mixBlocks(blockQueues[rate], Number(rate), final); })
+      .filter(function(mix) { return mix.left.length > 0; })
+      .sort(function(a, b) { return a.level - b.level; })
+      .forEach(sendMix);
     totalSamples = 0;
   }
 
   // --- WebRTC interception (for apps that use RTCPeerConnection) ---
-  var rtcTrackedStreams = [];
   var rtcPeerConnections = [];
 
   function tapAudioTrack(track) {
@@ -315,7 +450,6 @@ const AUDIO_OUTPUT_SCRIPT = `
       var stream = new MediaStream([track]);
       var source = captureCtx.createMediaStreamSource(stream);
       origConnect.call(source, captureProcessor);
-      rtcTrackedStreams.push(source);
     } catch(e) {}
   }
 
@@ -331,7 +465,7 @@ const AUDIO_OUTPUT_SCRIPT = `
   }
 
   if (typeof RTCPeerConnection !== 'undefined') {
-    var OrigRTC = RTCPeerConnection;
+    var OrigRTC = window.__bpOrigRTC || (window.__bpOrigRTC = RTCPeerConnection);
 
     window.RTCPeerConnection = function() {
       var pc = new (Function.prototype.bind.apply(OrigRTC, [null].concat(Array.prototype.slice.call(arguments))))();
@@ -357,16 +491,33 @@ const AUDIO_OUTPUT_SCRIPT = `
     window.__bpTrackedPCs = rtcPeerConnections;
   }
 
+  // Remove everything capture added to the page's graphs and elements.
+  function releaseCapture() {
+    if (captureAbort) captureAbort.abort();
+    elementTaps.forEach(function(tap, el) { releaseElement(el); });
+    elementTaps.clear();
+    contextTaps.forEach(function(proc, ctx) {
+      proc.onaudioprocess = null;
+      origDisconnect.call(destinationBus(ctx.destination));
+      origDisconnect.call(proc);
+    });
+    contextTaps.clear();
+    if (captureCtx) {
+      captureProcessor.onaudioprocess = null;
+      captureCtx.close();
+      captureCtx = captureProcessor = null;
+    }
+  }
+
   window.__bpAudioOutput = {
     start: function() {
+      releaseCapture();
+      captureAbort = new AbortController();
       capturing = true;
-      capturedChunks = [];
+      blockQueues = {};
       totalSamples = 0;
       flushCount = 0;
       tappedTrackIds = {};
-
-      // Resume any suspended capture context
-      if (captureCtx && captureCtx.state === 'suspended') captureCtx.resume();
 
       // Create taps for all tracked AudioContexts (catches contexts created before capture)
       for (var i = 0; i < allAudioContexts.length; i++) {
@@ -387,20 +538,14 @@ const AUDIO_OUTPUT_SCRIPT = `
         tapExistingPeerConnection(rtcPeerConnections[k]);
       }
 
-      // Scan existing media elements for srcObject with audio tracks
-      var mediaEls = document.querySelectorAll('audio, video');
-      for (var i = 0; i < mediaEls.length; i++) {
-        var el = mediaEls[i];
-        if (el.srcObject && el.srcObject.getAudioTracks && !el.__bpCaptured) {
-          el.__bpCaptured = true;
-          var tracks = el.srcObject.getAudioTracks();
-          for (var j = 0; j < tracks.length; j++) {
-            tapAudioTrack(tracks[j]);
-          }
-        }
-      }
+      // Tap media elements in the document, and known ones outside it
+      document.querySelectorAll('audio, video').forEach(tapElement);
+      window.__bpKnownElements.forEach(function(ref) {
+        var el = ref.deref();
+        if (el) tapElement(el);
+      });
 
-      // Watch for dynamically added media elements with srcObject
+      // Watch for dynamically added media elements
       if (typeof MutationObserver !== 'undefined') {
         if (window.__bpMediaObserver) {
           window.__bpMediaObserver.disconnect();
@@ -418,12 +563,7 @@ const AUDIO_OUTPUT_SCRIPT = `
                 for (var k = 0; k < nested.length; k++) els.push(nested[k]);
               }
               for (var m = 0; m < els.length; m++) {
-                var el = els[m];
-                if (el.srcObject && el.srcObject.getAudioTracks && !el.__bpCaptured) {
-                  el.__bpCaptured = true;
-                  var tracks = el.srcObject.getAudioTracks();
-                  for (var t = 0; t < tracks.length; t++) tapAudioTrack(tracks[t]);
-                }
+                tapElement(els[m]);
               }
             }
           }
@@ -433,12 +573,13 @@ const AUDIO_OUTPUT_SCRIPT = `
     },
     stop: function() {
       capturing = false;
-      flushToNodeJs();
+      flushToNodeJs(true);
       // Disconnect MutationObserver
       if (window.__bpMediaObserver) {
         window.__bpMediaObserver.disconnect();
         window.__bpMediaObserver = null;
       }
+      releaseCapture();
     },
     isCapturing: function() { return capturing; },
     getBufferedSamples: function() { return totalSamples; },
@@ -449,22 +590,17 @@ const AUDIO_OUTPUT_SCRIPT = `
       }
       if (capturing) {
         tapExistingPeerConnection(pc);
+        // Every capture discovers the connection again, so listen for this one only.
+        pc.addEventListener('track', function(event) {
+          if (event.track.kind === 'audio') tapAudioTrack(event.track);
+        }, { signal: captureAbort.signal });
       }
-      pc.addEventListener('track', function(event) {
-        if (event.track && event.track.kind === 'audio') {
-          if (capturing) {
-            tapAudioTrack(event.track);
-          } else {
-            pendingTracks.push(event.track);
-          }
-        }
-      });
       return true;
     },
     getStats: function() {
       return {
         audioContexts: allAudioContexts.filter(function(c) { return c.state !== 'closed'; }).length,
-        contextTaps: tapCount(),
+        contextTaps: contextTaps.size,
         audioNodes: captureCtx ? captureCtx.destination.numberOfInputs : 0,
         rtcConnections: rtcPeerConnections.length,
         mediaElements: document.querySelectorAll('audio, video').length,
@@ -502,7 +638,9 @@ const AUDIO_OUTPUT_SCRIPT = `
                 hasSrcObject: hasSrcObject,
                 hasSrc: !!(el.src || el.currentSrc),
                 audioTracks: audioTracks,
-                tapped: !!(el.__bpCaptured)
+                tapped: hasSrcObject
+                  ? audioTracks > 0 && el.srcObject.getAudioTracks().some(function(t) { return tappedTrackIds[t.id]; })
+                  : !!elementTaps.get(el)
               });
             }
             return details;
@@ -694,8 +832,7 @@ export class AudioOutput {
           // Check latest chunk for sound
           const latest = this.chunks[this.chunks.length - 1];
           if (latest) {
-            const rms = calculateRMS(latest.left);
-            if (rms > silenceThreshold) {
+            if (chunkLevel(latest) > silenceThreshold) {
               if (!heardAudio) {
                 heardAudio = true;
                 this.onDiagHandler?.('first audio detected — silence countdown begins');
@@ -812,7 +949,12 @@ export class AudioOutput {
 
   private handleAudioData(payload: string): void {
     try {
-      const data = decodeObject(parseJson(payload), {
+      const message = parseJson(payload);
+      if (isRecord(message) && typeof message['diag'] === 'string') {
+        this.onDiagHandler?.(message['diag']);
+        return;
+      }
+      const data = decodeObject(message, {
         left: jsonString,
         right: jsonString,
         sampleRate: jsonNumber,
@@ -833,15 +975,14 @@ export class AudioOutput {
 
       // Emit chunk diagnostic
       if (this.onDiagHandler) {
-        const rms = calculateRMS(chunk.left);
+        const rms = chunkLevel(chunk);
         const label = rms > 0.01 ? 'audio' : 'silence';
         this.onDiagHandler(`chunk: ${chunk.samples} samples, RMS=${rms.toFixed(4)} (${label})`);
       }
 
       // Track first non-silent chunk
       if (this.firstChunkTime === null) {
-        const rms = calculateRMS(chunk.left);
-        if (rms > 0.001) {
+        if (chunkLevel(chunk) > 0.001) {
           this.firstChunkTime = clockNow();
         }
       }
@@ -866,20 +1007,26 @@ export class AudioOutput {
     }
 
     // Pick the best sample rate group:
-    // Prefer the group with the most non-silent audio content
+    // Prefer the group with the most non-silent audio content, then the loudest
     let bestRate = this.chunks[0]!.sampleRate;
     let bestNonSilentSamples = 0;
+    let bestLevel = 0;
 
     for (const [rate, chunks] of byRate) {
       let nonSilentSamples = 0;
+      let level = 0;
       for (const chunk of chunks) {
-        const rms = calculateRMS(chunk.left);
-        if (rms > 0.01) {
+        level = Math.max(level, chunkLevel(chunk));
+        if (chunkLevel(chunk) > 0.01) {
           nonSilentSamples += chunk.left.length;
         }
       }
-      if (nonSilentSamples > bestNonSilentSamples) {
+      if (
+        nonSilentSamples > bestNonSilentSamples ||
+        (nonSilentSamples === bestNonSilentSamples && level > bestLevel)
+      ) {
         bestNonSilentSamples = nonSilentSamples;
+        bestLevel = level;
         bestRate = rate;
       }
     }
@@ -914,6 +1061,11 @@ export class AudioOutput {
       chunkCount: bestChunks.length,
     };
   }
+}
+
+/** RMS of the louder channel, so sound on one side only still counts. */
+function chunkLevel(chunk: AudioChunk): number {
+  return Math.max(calculateRMS(chunk.left), calculateRMS(chunk.right));
 }
 
 function emptyCaptureResult(): CaptureResult {

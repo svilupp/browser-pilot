@@ -101,6 +101,7 @@ If `audio check` shows:
 - `0 AudioContexts`: the app has not initialized yet
 - `NOT READY`: setup happened too late or the app needs to be reloaded
 - no response on roundtrip: inspect `trace summary --view voice` and `--view console`
+- `cannot be captured` with `--verbose` or in the console: the page plays a file from another origin and Chrome does not let scripts read it. Serve the file with CORS headers and set `crossorigin="anonymous"` on the element, or serve it from the page's origin. DRM-protected media cannot be captured.
 
 If transcription is poor:
 
