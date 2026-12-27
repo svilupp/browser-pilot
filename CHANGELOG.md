@@ -17,6 +17,8 @@
 - Selecting an option no longer runs inline `onchange` and `oninput` handlers twice in the last fallback.
 - CDP connections no longer break under `bun test` when a test awaits `expect(...).rejects`. An unreadable CDP message now fails the connection.
 - Stopping a recording or trace keeps the last events.
+- Audio capture records AudioContexts wired before it starts and files played with `new Audio(url).play()`, mixes simultaneous sounds, and reports media Chrome will not let it record.
+- Mocked responses and rewritten POST bodies accept any text and are sent as UTF-8.
 
 ## [0.11.0] - 2026-12-25
 
