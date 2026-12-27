@@ -37,6 +37,11 @@ function testIdSelector(element: InteractiveElement): string | undefined {
   return undefined;
 }
 
+/** Snapshot placeholder for an element without a known selector. It matches nothing. */
+export function isPlaceholderSelector(selector: string): boolean {
+  return selector.startsWith('[data-backend-node-id=');
+}
+
 /**
  * Extract potential ID from selector string
  */
@@ -134,7 +139,11 @@ export function generateSelectors(
 
   // 6. CSS path fallback (simplified from original selector)
   const cssPath = simplifyCssPath(element.selector);
-  if (cssPath && !selectors.some((s) => s.selector === cssPath)) {
+  if (
+    cssPath &&
+    !isPlaceholderSelector(cssPath) &&
+    !selectors.some((s) => s.selector === cssPath)
+  ) {
     selectors.push({
       selector: cssPath,
       type: 'css',

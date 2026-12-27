@@ -5,7 +5,7 @@
 import { CHECK_HIT_TARGET, type HitElement, type PointerEventsDiagnosis } from './actionability.ts';
 import { fuzzyMatchElements } from './fuzzy-match.ts';
 import type { Page } from './page.ts';
-import { generateSelectorStrings } from './selector-generator.ts';
+import { generateSelectorStrings, isPlaceholderSelector } from './selector-generator.ts';
 import type { InteractiveElement } from './types.ts';
 import {
   type CoveringElement,
@@ -360,7 +360,9 @@ export async function diagnoseElement(
     candidates: matches.map((m) => ({
       score: m.score,
       ref: m.element.ref,
-      selector: m.element.selector,
+      selector: isPlaceholderSelector(m.element.selector)
+        ? `ref:${m.element.ref}`
+        : m.element.selector,
       role: m.element.role,
       name: m.element.name,
       visible: true, // We assume visible since they're interactive

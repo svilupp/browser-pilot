@@ -15,8 +15,10 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-async function bp(...args: string[]): Promise<string> {
-  const proc = Bun.spawn(['bun', 'src/cli/index.ts', ...args], {
+const bp = (...args: string[]) => run('src/cli/index.ts', ...args);
+
+async function run(...args: string[]): Promise<string> {
+  const proc = Bun.spawn(['bun', ...args], {
     env: { ...process.env, HOME: home, BROWSER_PILOT_NO_DOTENV: '1' },
     stdout: 'pipe',
     stderr: 'pipe',
@@ -163,11 +165,21 @@ describe('bp list cleanup', () => {
 
   test('keeps a session that another command uses while the list runs', async () => {
     let wsUrl = '';
+    const trace = join(home, '.browser-pilot', 'sessions', 'in-use', 'trace-capture.json');
+    const running = {
+      schemaVersion: 1,
+      captureId: 'capture',
+      sessionId: 'in-use',
+      pid: process.pid,
+      status: 'running',
+      stopPath: join(home, 'trace-capture.stop'),
+    };
     const chrome = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
       fetch: async () => {
         await save('in-use', 0, { wsUrl, createdAt: '2026-01-01T00:00:00.000Z' });
+        await Bun.write(trace, JSON.stringify(running));
         return Response.json({ webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/other' });
       },
     });
@@ -177,9 +189,42 @@ describe('bp list cleanup', () => {
 
       expect(await listed()).toEqual(['in-use']);
       expect(onDisk('in-use')).toEqual([true, true]);
+      expect(await Bun.file(trace).json()).toEqual(running);
     } finally {
       await chrome.stop(true);
     }
+  });
+
+  test.each([
+    ['used', { lastActivity: new Date().toISOString() }],
+    ['pinned to another tab', { targetId: 'tab' }],
+  ])('keeps a session that is %s while cleanup waits for its record lock', async (_name, change) => {
+    await save('raced', 72);
+    const record = join(home, '.browser-pilot', 'sessions', 'raced.json');
+    // Update the record at the last moment before cleanup gets the lock.
+    const output = await run(
+      '-e',
+      `const { mock } = await import('bun:test');
+      const { readFileSync, writeFileSync } = await import('node:fs');
+      const files = { ...(await import('node:fs/promises')) };
+      const record = ${JSON.stringify(record)};
+      await mock.module('node:fs/promises', () => ({
+        ...files,
+        link: (from, to) => {
+          if (to === record + '.lock') {
+            const session = JSON.parse(readFileSync(record, 'utf8'));
+            writeFileSync(record, JSON.stringify({ ...session, ...${JSON.stringify(change)} }));
+          }
+          return files.link(from, to);
+        },
+      }));
+      const { listCommand } = await import('./src/cli/commands/list.ts');
+      await listCommand([], { format: 'json' });`
+    );
+
+    expect(JSON.parse(output)).toMatchObject([{ id: 'raced' }]);
+    expect(await Bun.file(record).json()).toMatchObject(change);
+    expect(onDisk('raced')).toEqual([true, true]);
   });
 
   test('keeps idle sessions whose daemon still has a control socket', async () => {

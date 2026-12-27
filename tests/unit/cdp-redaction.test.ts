@@ -238,6 +238,101 @@ const cases: Array<{ name: string; input: Record<string, unknown>; output: objec
       },
     },
   },
+  {
+    name: 'typed text',
+    input: { method: 'Input.insertText', params: { text: SECRET, password: SECRET } },
+    output: {
+      method: 'Input.insertText',
+      params: { text: '[REDACTED: 7 characters]', password: R },
+    },
+  },
+  {
+    name: 'typed character',
+    input: {
+      method: 'Input.dispatchKeyEvent',
+      params: {
+        type: 'keyDown',
+        key: 'h',
+        code: 'KeyH',
+        windowsVirtualKeyCode: 72,
+        modifiers: 8,
+        text: 'h',
+        unmodifiedText: 'h',
+      },
+    },
+    output: {
+      method: 'Input.dispatchKeyEvent',
+      params: {
+        type: 'keyDown',
+        key: '[REDACTED: 1 characters]',
+        code: R,
+        windowsVirtualKeyCode: R,
+        modifiers: 8,
+        text: '[REDACTED: 1 characters]',
+        unmodifiedText: '[REDACTED: 1 characters]',
+      },
+    },
+  },
+  {
+    name: 'named key',
+    input: {
+      method: 'Input.dispatchKeyEvent',
+      params: {
+        type: 'keyDown',
+        key: 'Enter',
+        code: 'Enter',
+        windowsVirtualKeyCode: 13,
+        password: SECRET,
+      },
+    },
+    output: {
+      method: 'Input.dispatchKeyEvent',
+      params: {
+        type: 'keyDown',
+        key: 'Enter',
+        code: 'Enter',
+        windowsVirtualKeyCode: 13,
+        password: R,
+      },
+    },
+  },
+  {
+    name: 'script arguments',
+    input: {
+      method: 'Runtime.callFunctionOn',
+      params: {
+        objectId: '1.2.3',
+        functionDeclaration: 'function(val) { this.value = val; }',
+        arguments: [
+          { value: SECRET },
+          { value: [SECRET, 3, { text: SECRET, password: 1234, postData: [104] }] },
+          { objectId: '1.2.4' },
+        ],
+      },
+    },
+    output: {
+      method: 'Runtime.callFunctionOn',
+      params: {
+        objectId: '1.2.3',
+        functionDeclaration: 'function(val) { this.value = val; }',
+        arguments: [
+          { value: '[REDACTED: 7 characters]' },
+          {
+            value: [
+              '[REDACTED: 7 characters]',
+              3,
+              {
+                text: '[REDACTED: 7 characters]',
+                password: '[REDACTED: 10 characters]',
+                postData: '[REDACTED: 10 characters]',
+              },
+            ],
+          },
+          { objectId: '1.2.4' },
+        ],
+      },
+    },
+  },
 ];
 
 describe('redactCdpMessage', () => {
@@ -266,9 +361,31 @@ describe('redactCdpMessage', () => {
   });
 });
 
+test.each([
+  ['Runtime.callFunctionOn', SECRET, '[REDACTED: 7 characters]'],
+  [
+    'Runtime.callFunctionOn',
+    { value: SECRET, selectionStart: 7 },
+    { value: '[REDACTED: 7 characters]', selectionStart: 7 },
+  ],
+  [
+    'Runtime.evaluate',
+    [{ type: 'password', value: SECRET, placeholder: `/?token=${SECRET}` }],
+    [{ type: 'password', value: '[REDACTED: 7 characters]', placeholder: `/?token=${R}` }],
+  ],
+  ['Runtime.evaluate', 'Page title', 'Page title'],
+])('a %s reply masks a field value that the script read', (method, value, expected) => {
+  const reply = (result: unknown) => ({
+    id: 3,
+    result: { result: { type: 'any', value: result } },
+  });
+  expect(redactCdpMessage(reply(value), method)).toEqual(reply(expected));
+});
+
 test('CDP client debug output is redacted in both directions', async () => {
   let receive: (raw: string) => void = () => {};
   let fail: (error: Error) => void = () => {};
+  let replyResult: unknown = { cookies: [{ name: 'sid', value: SECRET }] };
   const log = spyOn(console, 'debug').mockImplementation(() => {});
   const error = spyOn(console, 'error').mockImplementation(() => {});
   try {
@@ -276,7 +393,7 @@ test('CDP client debug output is redacted in both directions', async () => {
       {
         send: (raw) => {
           const { id } = JSON.parse(raw) as { id: number };
-          receive(JSON.stringify({ id, result: { cookies: [{ name: 'sid', value: SECRET }] } }));
+          receive(JSON.stringify({ id, result: replyResult }));
         },
         close: async () => {},
         onMessage: (handler) => {
@@ -291,6 +408,12 @@ test('CDP client debug output is redacted in both directions', async () => {
     );
 
     const result = await cdp.send('Network.setExtraHTTPHeaders', { headers: { 'X-Any': SECRET } });
+    replyResult = { result: { type: 'string', value: SECRET } };
+    await cdp.send('Runtime.callFunctionOn', { arguments: [{ value: SECRET }] });
+    replyResult = { result: { type: 'string', value: 'Page title' } };
+    await cdp.send('Runtime.evaluate', { expression: 'document.title' });
+    // A reply that arrives after its request timed out.
+    receive(JSON.stringify({ id: 999, result: { result: { type: 'string', value: SECRET } } }));
     receive(`{"method":"broken","params":"${SECRET}`);
     receive(`["${SECRET}"]`);
     receive(`{"params":"${SECRET}"}`);
@@ -301,6 +424,7 @@ test('CDP client debug output is redacted in both directions', async () => {
     expect(output).toContain('Network.setExtraHTTPHeaders');
     expect(output).toContain('X-Any');
     expect(output).toContain('sid');
+    expect(output).toContain('Page title');
     expect(output).toContain('Failed to parse message');
     expect(output).toContain('cannot reach wss://connect.example/');
     expect(output).not.toContain(SECRET);

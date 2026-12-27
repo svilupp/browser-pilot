@@ -283,12 +283,49 @@ function redactValue(value: unknown): unknown {
   );
 }
 
+function maskText(text: unknown): unknown {
+  return typeof text === 'string' ? `[REDACTED: ${text.length} characters]` : text;
+}
+
+/** Mask every string in a script value, or only those in its `value` fields. */
+function maskStrings(value: unknown, onlyValueFields = false): unknown {
+  if (Array.isArray(value)) return value.map((item) => maskStrings(item, onlyValueFields));
+  if (!isRecord(value)) return onlyValueFields ? value : maskText(value);
+  return Object.fromEntries(
+    Object.entries(value).map(([key, field]) => [
+      key,
+      maskStrings(field, onlyValueFields && key !== 'value'),
+    ])
+  );
+}
+
+/** Mask each field that identifies a typed character. Named keys such as Enter stay. */
+function redactKeyEvent(params: Record<string, unknown>): Record<string, unknown> {
+  const named = typeof params['key'] === 'string' && /^[a-z][a-z0-9]+$/i.test(params['key']);
+  return Object.fromEntries(
+    Object.entries(params).map(([field, value]) => {
+      if (field === 'text' || field === 'unmodifiedText') return [field, maskText(value)];
+      if (named) return [field, value];
+      if (field === 'key') return [field, maskText(value)];
+      return [
+        field,
+        /^(code|keyIdentifier|.*VirtualKeyCode)$/.test(field) ? REDACTED_VALUE : value,
+      ];
+    })
+  );
+}
+
 /**
  * Copy a parsed CDP message for a debug log or trace file with credentials
  * masked: cookies, header values, request bodies, HTTP auth and secrets in URLs.
- * Page content, script source and WebSocket frames are only checked for URL secrets.
+ * Typed text, script arguments and field values read back by a script are
+ * masked to their length. For a reply, pass the method of its request.
+ * Page content, script source (with any values written into it) and WebSocket frames are only checked for URL secrets.
  */
-export function redactCdpMessage(message: Record<string, unknown>): Record<string, unknown> {
+export function redactCdpMessage(
+  message: Record<string, unknown>,
+  requestMethod?: string
+): Record<string, unknown> {
   const out = redactValue(message) as Record<string, unknown>;
   const params = message['params'];
   if (isRecord(params)) {
@@ -296,7 +333,27 @@ export function redactCdpMessage(message: Record<string, unknown>): Record<strin
       out['params'] = { ...params, headers: redactHeaders(params['headers'], true) };
     } else if (message['method'] === 'Network.setCookie') {
       out['params'] = redactCookie(params);
+    } else if (message['method'] === 'Input.insertText') {
+      out['params'] = {
+        ...(out['params'] as Record<string, unknown>),
+        text: maskText(params['text']),
+      };
+    } else if (message['method'] === 'Input.dispatchKeyEvent') {
+      out['params'] = redactKeyEvent(out['params'] as Record<string, unknown>);
+    } else if (message['method'] === 'Runtime.callFunctionOn') {
+      const call = out['params'] as Record<string, unknown>;
+      if (Array.isArray(call['arguments'])) {
+        call['arguments'] = call['arguments'].map((arg: unknown) => maskStrings(arg, true));
+      }
     }
+  }
+  const reply = out['result'];
+  const returned = isRecord(reply) ? reply['result'] : undefined;
+  if (isRecord(reply) && isRecord(returned) && 'value' in returned) {
+    // A string returned to an expression is page content; any other may be a field value.
+    const { value } = returned;
+    const isField = typeof value === 'string' && requestMethod !== 'Runtime.evaluate';
+    out['result'] = { ...reply, result: { ...returned, value: maskStrings(value, !isField) } };
   }
   return out;
 }
@@ -424,7 +481,10 @@ function buildCDPClient(
     }
 
     if (debug) {
-      const redacted = redactCdpMessage({ ...msg });
+      const redacted = redactCdpMessage(
+        { ...msg },
+        'id' in msg ? pending.get(msg.id)?.method : undefined
+      );
       reportDiagnostic(
         'debug',
         'cdp',

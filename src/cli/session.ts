@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   allocateSnapshotRefs,
   decodeSnapshotRefState,
@@ -653,13 +654,17 @@ async function liveDaemonPaths(): Promise<Array<{ socketPath: string; heartbeatP
 export async function withStoppedSessionTrace<T>(
   id: string,
   remove: (checkSession: () => Promise<SessionData | null>) => Promise<T>,
-  expected?: SessionData
+  expected?: SessionData,
+  ifUnchanged = false
 ): Promise<T> {
   validateSessionId(id);
   const selected = expected ?? (await readSavedSession(id));
   const checkSession = async () => {
     const current = await readSavedSession(id);
     checkSessionForCleanup(id, selected, current);
+    if (ifUnchanged && !isDeepStrictEqual(current, selected)) {
+      throw new SessionCleanupDeferredError(`Session "${id}" was used during cleanup`);
+    }
     return current;
   };
   const { captureId, requested } = await withBackgroundTraceState(id, async (state) => {
@@ -698,6 +703,8 @@ export async function deleteSessionFull(
   options: {
     preserveDaemonRuntime?: boolean;
     expected?: SessionData;
+    /** Keep the session if any part of its record differs from `expected`. */
+    ifUnchanged?: boolean;
     /** After trace drain, run teardown and remove the files under the same runtime lock. */
     withRuntime?: (
       remove: (preserveDaemonRuntime: boolean, expectedRuntime: SessionData) => Promise<void>,
@@ -756,7 +763,8 @@ export async function deleteSessionFull(
       if (options.withRuntime) await options.withRuntime(remove, checkSession);
       else await remove();
     },
-    options.expected
+    options.expected,
+    options.ifUnchanged
   );
 }
 

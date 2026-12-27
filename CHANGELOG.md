@@ -9,6 +9,9 @@
 - `bp diagnose` suggests the test attribute the element has, such as `data-test`.
 - `bp list` keeps old sessions whose browser or daemon is still running.
 - `bp actions` lists every action.
+- `--debug` output shows only the length of typed text and `Runtime.callFunctionOn` arguments. Script source and page content stay visible.
+- `bp diagnose` suggests a ref instead of `[data-backend-node-id=...]`, which matches nothing.
+- Selecting an option no longer runs inline `onchange` and `oninput` handlers twice in the last fallback.
 
 ## [0.11.0] - 2026-12-25
 

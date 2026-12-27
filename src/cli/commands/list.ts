@@ -270,17 +270,8 @@ export async function listCommand(
       continue;
     }
     try {
-      await deleteSessionFull(s.id, {
-        expected: s,
-        withRuntime: async (remove, checkSession) => {
-          // Another command may have used the session since it was listed.
-          const current = await checkSession();
-          if (current?.lastActivity !== s.lastActivity) {
-            throw new SessionCleanupDeferredError(`Session "${s.id}" was used during cleanup`);
-          }
-          await remove(false, s);
-        },
-      });
+      // Another command may have used the session since it was listed.
+      await deleteSessionFull(s.id, { expected: s, ifUnchanged: true });
       cleaned++;
     } catch (error) {
       if (!(error instanceof SessionCleanupDeferredError)) throw error;

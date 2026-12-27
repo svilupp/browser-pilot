@@ -4691,8 +4691,8 @@ export class Page {
 
             var phase = currentTarget === target ? 2 : capture ? 1 : 3;
 
-            // Invoke inline handler if present (e.g. onclick, oninput)
-            var inlineHandler = currentTarget['on' + type];
+            // Inline handlers (e.g. onchange, oninput) are bubble listeners.
+            var inlineHandler = capture ? null : currentTarget['on' + type];
             if (typeof inlineHandler === 'function') {
               var inlineEvent = createEvent(type, target, currentTarget, path, phase);
               inlineHandler.call(currentTarget, inlineEvent);

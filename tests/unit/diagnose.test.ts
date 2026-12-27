@@ -115,6 +115,27 @@ describe('diagnose with mock page', () => {
     }
   });
 
+  it('suggests the ref when the snapshot has no real selector', async () => {
+    const { diagnoseElement } = await import('../../src/browser/diagnose.ts');
+    const page = createMockPage({
+      snapshotResult: {
+        interactiveElements: [
+          { ref: 'e7', role: 'button', name: 'Save', selector: '[data-backend-node-id="7"]' },
+        ],
+      },
+      refMap: { e7: 7 },
+      querySelectorResult: { nodeId: 5 },
+      describeNodeResult: { node: { backendNodeId: 7 } },
+    });
+
+    expect(await diagnoseElement(page as never, 'save')).toMatchObject({
+      candidates: [{ ref: 'e7', selector: 'ref:e7' }],
+    });
+    const exact = await diagnoseElement(page as never, '.icon');
+    expect(exact.matched && exact.suggestedSelectors).toContain('ref:e7');
+    expect(JSON.stringify(exact)).not.toContain('data-backend-node-id');
+  });
+
   it('returns exact match when CSS selector finds element', async () => {
     const { diagnoseElement } = await import('../../src/browser/diagnose.ts');
 
