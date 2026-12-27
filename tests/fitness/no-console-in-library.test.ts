@@ -16,10 +16,7 @@ const ALLOWED_DIRS = ['src/cli/', 'src/daemon/', 'src/trace/'];
 const KNOWN_VIOLATIONS = new Set([
   'src/audio/output.ts',
   'src/audio/input.ts',
-  'src/browser/browser.ts',
   'src/browser/page.ts',
-  'src/network/interceptor.ts',
-  'src/cdp/client.ts',
 ]);
 
 test('no new console.* in library code outside allowed modules', async () => {

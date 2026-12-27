@@ -2,176 +2,125 @@
  * Unit tests for CDP client
  */
 
-import { describe, expect, mock, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { createCDPClientFromTransport } from '../../src/cdp/client.ts';
-import { CDPError } from '../../src/cdp/protocol.ts';
+import { disableTracing, enableTracing } from '../../src/trace/tracer.ts';
 
-describe('CDPError', () => {
-  test('should create error with code and message', () => {
-    const error = new CDPError({ code: -32000, message: 'Test error' });
+/**
+ * A transport that captures outgoing frames and lets the test decide when (or
+ * whether) to reply or close, so failures and timeouts are deterministic.
+ */
+function createFakeTransport() {
+  let onMsg: ((m: string) => void) | undefined;
+  let onSocketClose: (() => void) | undefined;
+  return {
+    sent: [] as Array<{ id: number; method: string; params?: unknown; sessionId?: string }>,
+    send(message: string) {
+      this.sent.push(JSON.parse(message));
+    },
+    async close() {},
+    onMessage(handler: (m: string) => void) {
+      onMsg = handler;
+    },
+    onClose(handler: () => void) {
+      onSocketClose = handler;
+    },
+    onError() {},
+    reply(id: number, result: unknown) {
+      onMsg?.(JSON.stringify({ id, result }));
+    },
+    replyError(id: number, error: { code: number; message: string; data?: string }) {
+      onMsg?.(JSON.stringify({ id, error }));
+    },
+    dropSocket() {
+      onSocketClose?.();
+    },
+  };
+}
 
-    expect(error.name).toBe('CDPError');
-    expect(error.message).toBe('Test error');
-    expect(error.code).toBe(-32000);
-  });
+describe('CDPClient command failures', () => {
+  test('an error reply rejects its command with the CDP code, message and data', async () => {
+    const transport = createFakeTransport();
+    const client = createCDPClientFromTransport(transport, { timeout: 50 });
 
-  test('should include data if provided', () => {
-    const error = new CDPError({
+    const command = client.send('DOM.resolveNode');
+    transport.replyError(1, { code: -32000, message: 'No node', data: 'Node 7' });
+
+    await expect(command).rejects.toMatchObject({
+      name: 'CDPError',
       code: -32000,
-      message: 'Test error',
-      data: 'Additional info',
+      message: 'No node',
+      data: 'Node 7',
     });
+  });
 
-    expect(error.data).toBe('Additional info');
+  test('a socket close rejects every pending command and refuses new ones', async () => {
+    const transport = createFakeTransport();
+    const client = createCDPClientFromTransport(transport, { timeout: 50 });
+
+    const pending = Promise.allSettled([
+      client.send('Page.enable'),
+      client.send('DOM.enable', undefined, 'child'),
+    ]);
+    transport.dropSocket();
+
+    for (const outcome of await pending) {
+      expect(outcome).toMatchObject({
+        status: 'rejected',
+        reason: { message: 'WebSocket connection closed' },
+      });
+    }
+    expect(client.isConnected).toBe(false);
+    await expect(client.send('Page.enable')).rejects.toThrow('not connected');
+    expect(transport.sent).toHaveLength(2);
+  });
+
+  test('aborting a dispatched command reports an unknown outcome', async () => {
+    const transport = createFakeTransport();
+    const client = createCDPClientFromTransport(transport, { timeout: 50 });
+    const controller = new AbortController();
+
+    const command = client.send('Page.navigate', {}, undefined, { signal: controller.signal });
+    expect(transport.sent).toHaveLength(1);
+    controller.abort();
+
+    await expect(command).rejects.toMatchObject({
+      message: 'CDP command cancelled after dispatch; outcome unknown',
+      dispatchState: 'unknown',
+    });
   });
 });
 
-describe('CDP Protocol Types', () => {
-  test('should define correct message structure', () => {
-    // Request format
-    const request = {
-      id: 1,
-      method: 'Page.navigate',
-      params: { url: 'https://example.com' },
-    };
+describe('CDPClient debug log', () => {
+  afterEach(disableTracing);
 
-    expect(request.id).toBe(1);
-    expect(request.method).toBe('Page.navigate');
-    expect(request.params.url).toBe('https://example.com');
-
-    // Response format
-    const response = {
-      id: 1,
-      result: { frameId: 'abc123' },
-    };
-
-    expect(response.id).toBe(1);
-    expect(response.result.frameId).toBe('abc123');
-
-    // Event format
-    const event = {
-      method: 'Page.loadEventFired',
-      params: { timestamp: 123456 },
-    };
-
-    expect(event.method).toBe('Page.loadEventFired');
-    expect(event.params.timestamp).toBe(123456);
-  });
-});
-
-describe('Mock CDP Client', () => {
-  // Create a simple mock CDP client for testing
-  function createMockCDPClient() {
-    const responses = new Map<string, unknown>();
-    const eventHandlers = new Map<string, Set<(params: unknown) => void>>();
-
-    return {
-      sent: [] as Array<{ method: string; params?: unknown }>,
-
-      async send(method: string, params?: unknown) {
-        this.sent.push({ method, params });
-
-        if (responses.has(method)) {
-          return responses.get(method);
-        }
-
-        return {};
-      },
-
-      on(event: string, handler: (params: unknown) => void) {
-        if (!eventHandlers.has(event)) {
-          eventHandlers.set(event, new Set());
-        }
-        eventHandlers.get(event)!.add(handler);
-      },
-
-      off(event: string, handler: (params: unknown) => void) {
-        eventHandlers.get(event)?.delete(handler);
-      },
-
-      emit(event: string, params: unknown) {
-        eventHandlers.get(event)?.forEach((h) => {
-          h(params);
-        });
-      },
-
-      mockResponse(method: string, response: unknown) {
-        responses.set(method, response);
-      },
-    };
-  }
-
-  test('should track sent commands', async () => {
-    const client = createMockCDPClient();
-
-    await client.send('Page.navigate', { url: 'https://example.com' });
-    await client.send('Page.enable');
-
-    expect(client.sent).toHaveLength(2);
-    expect(client.sent[0]).toEqual({
-      method: 'Page.navigate',
-      params: { url: 'https://example.com' },
+  test('redacts cookie values in both directions', async () => {
+    const lines: string[] = [];
+    enableTracing({
+      level: 'debug',
+      output: 'callback',
+      callback: (event) => lines.push(event.action ?? ''),
     });
-    expect(client.sent[1]).toEqual({
-      method: 'Page.enable',
-      params: undefined,
-    });
-  });
+    const transport = createFakeTransport();
+    const client = createCDPClientFromTransport(transport, { timeout: 50, debug: true });
 
-  test('should return mocked responses', async () => {
-    const client = createMockCDPClient();
+    const set = client.send('Network.setCookie', { name: 'sid', value: 'outbound-secret' });
+    transport.reply(1, { success: true });
+    await set;
+    const get = client.send('Storage.getCookies');
+    transport.reply(2, { cookies: [{ name: 'sid', value: 'inbound-secret' }] });
+    // Only the log is redacted; Chrome and the caller still receive the values.
+    expect(transport.sent[0]?.params).toEqual({ name: 'sid', value: 'outbound-secret' });
+    expect(await get).toEqual({ cookies: [{ name: 'sid', value: 'inbound-secret' }] });
 
-    client.mockResponse('Page.navigate', { frameId: 'abc123' });
-
-    const result = await client.send('Page.navigate', { url: 'https://example.com' });
-
-    expect(result).toEqual({ frameId: 'abc123' });
-  });
-
-  test('should handle event subscriptions', () => {
-    const client = createMockCDPClient();
-    const handler = mock(() => {});
-
-    client.on('Page.loadEventFired', handler);
-    client.emit('Page.loadEventFired', { timestamp: 123 });
-
-    expect(handler).toHaveBeenCalledWith({ timestamp: 123 });
-  });
-
-  test('should unsubscribe from events', () => {
-    const client = createMockCDPClient();
-    const handler = mock(() => {});
-
-    client.on('Page.loadEventFired', handler);
-    client.off('Page.loadEventFired', handler);
-    client.emit('Page.loadEventFired', { timestamp: 123 });
-
-    expect(handler).not.toHaveBeenCalled();
+    const log = lines.join('\n');
+    expect(log.match(/\[REDACTED\]/g)).toHaveLength(2);
+    expect(log).not.toContain('outbound-secret');
+    expect(log).not.toContain('inbound-secret');
   });
 });
 
 describe('CDPClient per-call timeout override', () => {
-  // A transport that captures outgoing frames and lets the test decide when (or
-  // whether) to reply, so we can observe timeout behavior deterministically.
-  function createFakeTransport() {
-    let onMsg: ((m: string) => void) | undefined;
-    return {
-      sent: [] as Array<{ id: number; method: string; sessionId?: string }>,
-      send(message: string) {
-        this.sent.push(JSON.parse(message));
-      },
-      async close() {},
-      onMessage(handler: (m: string) => void) {
-        onMsg = handler;
-      },
-      onClose() {},
-      onError() {},
-      reply(id: number, result: unknown) {
-        onMsg?.(JSON.stringify({ id, result }));
-      },
-    };
-  }
-
   test('per-call timeout fires faster than the client-wide default', async () => {
     const transport = createFakeTransport();
     const client = createCDPClientFromTransport(transport, { timeout: 30000 });

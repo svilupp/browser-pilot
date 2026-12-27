@@ -4,6 +4,13 @@
  * Verifies src/index.ts doesn't export CLI, daemon, or test internals.
  */
 import { expect, test } from 'bun:test';
+import { type BrowserUseOptions, BrowserUseProvider } from '../../src/index.ts';
+
+// The options type is not covered by the consumer type tests; tsc checks it here.
+test('Browser Use is exported with its options type', () => {
+  const options: BrowserUseOptions = { apiKey: 'test-key' };
+  expect(new BrowserUseProvider(options).name).toBe('browser-use');
+});
 
 test('src/index.ts does not export CLI/daemon/test internals', async () => {
   const content = await Bun.file('src/index.ts').text();

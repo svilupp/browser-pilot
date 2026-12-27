@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { describe, expect, it, mock, spyOn } from 'bun:test';
 import { Page } from '../../src/browser/page.ts';
 import type { CDPClient } from '../../src/cdp/client.ts';
 
@@ -159,8 +159,8 @@ describe('OOPIF nested switchToFrame (M3)', () => {
   it('throws when a child frameId resolves but no child session ever attaches (the M3 bug path)', async () => {
     // The nested <iframe> resolves a frameId, but no matching child session is
     // live (hasSession=false, empty registry), so enterOopifFrame returns false.
-    // Pre-fix this returned false silently; it must now throw. NOTE: honours the
-    // OOPIF attach floor, so this waits ~5s for the child session before failing.
+    // Pre-fix this returned false silently; it must now throw. The attach
+    // wait is stubbed: it must get the 5s floor, not the caller's 1ms.
     const page = new Page(
       createMockCDPClient({ frameElementObjectId: 'obj-frame', frameElementFrameId: 'nested-fid' }),
       'target-1'
@@ -168,9 +168,17 @@ describe('OOPIF nested switchToFrame (M3)', () => {
     await page.init();
     enterOopif(page, 'parent-oopif');
 
+    const attachWait = spyOn(
+      page as unknown as {
+        waitForOopifSession(frameId: string, timeout: number): Promise<unknown>;
+      },
+      'waitForOopifSession'
+    ).mockResolvedValue(null);
+
     await expect(page.switchToFrame('iframe#nested', { timeout: 1 })).rejects.toThrow(
-      /nested|did not attach|not yet supported/i
+      'no child debugging session attached for it within the timeout (5000ms)'
     );
+    expect(attachWait.mock.calls).toEqual([['nested-fid', 5000]]);
     expect(currentFrameSession(page)).toBe('parent-oopif');
-  }, 15000);
+  });
 });
