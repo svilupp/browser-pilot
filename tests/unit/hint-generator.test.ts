@@ -83,13 +83,22 @@ describe('generateHintsFromSnapshot', () => {
   it('is more confident in an exact name than in a partial one', () => {
     const snapshot = createMockSnapshot([
       { ref: 'e1', role: 'button', name: 'Submit Form', selector: '#other' },
-      { ref: 'e2', role: 'button', name: 'Submit', selector: '#submit' },
+      { ref: 'e2', role: 'button', name: 'Submit', selector: '#other' },
     ]);
 
     const [exact, partial] = generateHintsFromSnapshot(snapshot, ['submit'], 'click');
     expect(exact?.element.ref).toBe('e2');
-    expect(['medium', 'high']).toContain(exact!.confidence);
+    expect(exact?.confidence).toBe('high');
     expect(partial?.confidence).toBe('low');
+
+    const [longer] = generateHintsFromSnapshot(
+      createMockSnapshot([
+        { ref: 'e3', role: 'button', name: 'Submit button now', selector: '#submit' },
+      ]),
+      ['submit button'],
+      'click'
+    );
+    expect(longer?.confidence).toBe('medium');
   });
 
   it('includes disabled status in hints', () => {

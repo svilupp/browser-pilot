@@ -165,6 +165,11 @@ describe('evaluateCondition', () => {
       expect(result.detail).toContain('not found');
     });
 
+    it('reads the whole page for an empty selector list', async () => {
+      const condition: Condition = { kind: 'textAppears', selector: [], text: 'Hello' };
+      expect((await evaluateCondition(condition, createMockPage())).matched).toBe(true);
+    });
+
     it('reads only the requested selector', async () => {
       const page = createMockPage({ text: 'Order Paid' });
       page.text = async (selector) => (selector === '#status' ? 'Invoice Unpaid' : 'Order Paid');
@@ -477,6 +482,23 @@ describe('urlChanged and fieldChanged', () => {
     expect(result.matched).toBe(matched);
   });
 
+  it.each<[string, Field | null, Field | null, string | undefined, boolean | undefined]>([
+    ['disappeared', { value: '10' }, null, undefined, true],
+    ['appeared', null, { value: '20' }, undefined, true],
+    ['appeared with the wanted value', null, { value: '20' }, '20', true],
+    ['disappeared instead of reaching a value', { value: '10' }, null, '20', undefined],
+    ['was never there', null, null, undefined, undefined],
+  ])('a field that %s did not change', async (_name, before, after, to, incomplete) => {
+    const condition: Condition = { kind: 'fieldChanged', selector, to };
+    const beforeState = await captureBeforeState(createStatefulPage({ field: before }), [
+      condition,
+    ]);
+    const page = createStatefulPage({ field: after });
+    const result = await evaluateCondition(condition, page, { beforeState });
+    expect(result.matched).toBe(false);
+    expect(result.incomplete).toBe(incomplete);
+  });
+
   it('are incomplete without a captured state', async () => {
     const page = createStatefulPage({ field: { value: '20' } });
     for (const condition of [
@@ -494,6 +516,25 @@ describe('urlChanged and fieldChanged', () => {
 // ---------------------------------------------------------------------------
 
 describe('evaluateOutcome', () => {
+  it('does not trust a fallback whose earlier state could not be read', async () => {
+    const condition: Condition = { kind: 'textAppears', selector: ['#a', '#b'], text: 'Paid' };
+    const before = createMockPage();
+    before.text = async (selector) => {
+      if (selector === '#b') throw new Error('read failed');
+      return 'Pending';
+    };
+    const after = createMockPage();
+    after.text = async (selector) => (selector === '#b' ? 'Paid' : '');
+    const result = await evaluateOutcome(after, {
+      dangerous: true,
+      expectAny: [condition],
+      beforeState: await captureBeforeState(before, [condition]),
+      beforeMatches: new Map([[condition, false]]),
+    });
+    expect(result.matchedConditions[0]?.matched).toBe(true);
+    expect(result.outcomeStatus).toBe('unsafe_to_retry');
+  });
+
   it('returns failed when any failIf condition matches', async () => {
     const page = createMockPage({ url: 'https://example.com/error' });
     const result = await evaluateOutcome(page, {

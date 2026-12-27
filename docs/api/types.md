@@ -404,6 +404,8 @@ interface ReadinessDiagnostics {
 interface MatchedCondition {
   condition: Condition;
   matched: boolean;
+  incomplete?: boolean;
+  selectorUsed?: string; // set when the condition lists several selectors
   detail?: string;
 }
 ```
