@@ -169,6 +169,10 @@ Condition kinds:
 | `urlChanged` | optional `from`, `mode` | URL changed from the prior state |
 | `fieldChanged` | `selector`, optional `from`, `to` | Field value changed |
 
+`fieldChanged` needs a value before and after: a field that appears or disappears is inconclusive.
+Selector arrays read the first selector that finds an element, except `elementVisible` (any visible)
+and `elementHidden` (none visible).
+
 Result fields: `outcomeStatus`, `matchedConditions`, `retrySafe`.
 
 ### Page review and delta
@@ -181,7 +185,7 @@ Result fields: `outcomeStatus`, `matchedConditions`, `retrySafe`.
 ### Widget actions
 
 ```json
-{"action":"chooseOption","trigger":"#combo-trigger","value":"United States","match":"contains"}
+{"action":"chooseOption","trigger":"#combo-trigger","option":"#combo-list","value":"United States","match":"contains"}
 {"action":"upload","selector":"#file-input","files":["/path/to/doc.pdf"]}
 ```
 

@@ -2,13 +2,18 @@
  * Custom combobox interaction — handles searchable dropdowns, listboxes
  */
 
+import { VISIBLE_PREDICATE_SCRIPT } from '../wait/index.ts';
 import { getActionReceiptCapture, setActionReceiptCapture } from './action-dispatch.ts';
 import type { Page } from './page.ts';
+import {
+  buildSpecialSelectorLookupExpression,
+  SPECIAL_SELECTOR_SCRIPT,
+} from './special-selectors.ts';
 
 export interface ComboboxConfig {
   /** Trigger element (the combobox button/input) */
   trigger: string | string[];
-  /** Listbox/options container that appears after opening */
+  /** Listbox/options container that appears after opening. Only options inside it are chosen. */
   listbox?: string | string[];
   /** Individual option selector pattern */
   optionSelector?: string;
@@ -16,7 +21,7 @@ export interface ComboboxConfig {
   searchText?: string;
   /** Value to select (matched against option text) */
   value: string;
-  /** Match mode for option text */
+  /** Match mode for option text. An exact match wins over an earlier partial one. */
   match?: 'exact' | 'contains' | 'startsWith';
   /** Timeout for each sub-step */
   timeout?: number;
@@ -102,8 +107,7 @@ export async function chooseOption(page: Page, config: ComboboxConfig): Promise<
     // Step 3: Type search text if provided
     if (searchText) {
       try {
-        const triggerSel = Array.isArray(trigger) ? trigger[0]! : trigger;
-        await page.type(triggerSel, searchText, {
+        await page.type(trigger, searchText, {
           delay: 30,
           timeout: Math.min(timeout, 3000),
         });
@@ -117,27 +121,45 @@ export async function chooseOption(page: Page, config: ComboboxConfig): Promise<
     // Step 4: Find and click the matching option
     const optionSelectors = optionSelector ? [optionSelector] : DEFAULT_OPTION_SELECTORS;
 
-    const matchFn =
-      match === 'exact' ? 'exact' : match === 'startsWith' ? 'startsWith' : 'contains';
+    const listboxLookup = (sel: string) => {
+      const lookup = buildSpecialSelectorLookupExpression(sel);
+      return lookup && `[${lookup}]`;
+    };
+    // A named listbox limits the search. Its selector may also match the options themselves.
+    const roots = listbox
+      ? `[${listboxSelectors
+          .map(
+            (sel) =>
+              `() => ${
+                // The same element that waitFor accepted, so positions count visible lists.
+                listboxLookup(sel) ?? `bpQueryAll(document, ${JSON.stringify(sel)})`
+              }`
+          )
+          .join(', ')}]
+          .reduce((found, find) => found.length > 0 ? found : find().filter(bpElementVisible), [])`
+      : '[document]';
 
     const clickedOption = await page.evaluate(`(() => {
-      const selectors = ${JSON.stringify(optionSelectors)};
+      ${VISIBLE_PREDICATE_SCRIPT}
+      ${SPECIAL_SELECTOR_SCRIPT}
+      const roots = ${roots};
       const targetValue = ${JSON.stringify(value)};
-      const matchMode = ${JSON.stringify(matchFn)};
+      const matchMode = ${JSON.stringify(match)};
+      const textOf = (opt) => (opt.textContent || '').trim();
+      const matches = (text) =>
+        matchMode === 'exact' ? text === targetValue
+        : matchMode === 'startsWith' ? text.startsWith(targetValue)
+        : text.includes(targetValue);
 
-      for (const sel of selectors) {
-        const options = document.querySelectorAll(sel);
-        for (const opt of options) {
-          const text = (opt.textContent || '').trim();
-          let matches = false;
-          if (matchMode === 'exact') matches = text === targetValue;
-          else if (matchMode === 'startsWith') matches = text.startsWith(targetValue);
-          else matches = text.includes(targetValue);
-
-          if (matches) {
-            opt.click();
-            return text;
-          }
+      for (const sel of ${JSON.stringify(optionSelectors)}) {
+        const options = roots
+          .flatMap((root) => [...(root.matches?.(sel) ? [root] : []), ...bpQueryAll(root, sel)])
+          .filter((opt) => matches(textOf(opt)) && bpElementVisible(opt));
+        const option = options.find((opt) => textOf(opt) === targetValue) ?? options[0];
+        if (option) {
+          const text = textOf(option);
+          option.click();
+          return text;
         }
       }
       return null;

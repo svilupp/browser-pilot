@@ -101,10 +101,11 @@ function getHintType(selector: string): 'ref' | 'testid' | 'aria' | 'id' | 'css'
 }
 
 /**
- * Determine confidence level based on match score
+ * Determine confidence level based on match score. The name contributes at most
+ * 0.6 of a score, and only an exact name match reaches 0.6.
  */
 function getConfidence(score: number): 'high' | 'medium' | 'low' {
-  if (score >= 0.8) return 'high';
+  if (score >= 0.6) return 'high';
   if (score >= 0.5) return 'medium';
   return 'low';
 }

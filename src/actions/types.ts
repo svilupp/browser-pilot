@@ -109,6 +109,8 @@ export interface MatchedCondition {
   matched: boolean;
   /** The current state could not be established. Negation does not convert this to a match. */
   incomplete?: boolean;
+  /** The alternative that was read when the condition lists several selectors. */
+  selectorUsed?: string;
   detail?: string;
 }
 
