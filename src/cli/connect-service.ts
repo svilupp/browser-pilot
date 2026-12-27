@@ -23,7 +23,6 @@ import {
   createSession,
   deleteSession,
   generateSessionId,
-  getSessionFilePath,
   loadSession,
   type ProviderType,
   type SessionData,
@@ -159,7 +158,7 @@ export async function createLocalSession(
     metadata,
   });
 
-  let spawnedDaemonPid: number | undefined;
+  let spawnedDaemon: ReturnType<typeof spawnDaemon> | undefined;
   let browser: AutoSessionResult['browser'] | undefined;
   try {
     let daemonSession: SessionData;
@@ -177,13 +176,9 @@ export async function createLocalSession(
           ? options.daemonIdleMins * 60 * 1000
           : undefined;
         const spawned = spawnDaemon(sessionId, idleTimeoutMs);
-        spawnedDaemonPid = spawned.pid;
+        spawnedDaemon = spawned;
         const readinessBudget = options.cloudflareRequest ? 65000 : 3000;
-        const ready = await waitForDaemonReady(
-          getSessionFilePath(sessionId),
-          spawned.pid,
-          readinessBudget
-        );
+        const ready = await waitForDaemonReady(sessionId, spawned, readinessBudget);
         if (!ready) {
           throw new Error(
             `Daemon did not become ready within ${readinessBudget}ms (pid ${spawned.pid})`
@@ -267,8 +262,7 @@ export async function createLocalSession(
   } catch (error) {
     await browser?.disconnect().catch(() => {});
     const stopped =
-      spawnedDaemonPid === undefined ||
-      (await stopSpawnedDaemonIfIdle(sessionId, spawnedDaemonPid));
+      spawnedDaemon === undefined || (await stopSpawnedDaemonIfIdle(sessionId, spawnedDaemon));
     if (stopped && !options.cloudflareRequest) {
       await deleteSession(sessionId, { expected: provisional }).catch(() => {});
     }

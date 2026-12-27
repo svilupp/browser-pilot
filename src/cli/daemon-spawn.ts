@@ -5,7 +5,8 @@
  * by writing daemon info to the session file.
  */
 
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,8 +14,14 @@ import { stopDaemonForRecovery } from '../daemon/control.ts';
 import { isDaemonAlive } from '../daemon/lifecycle.ts';
 import { endpointFingerprint } from '../daemon/registry.ts';
 import { DAEMON_READY_TIMEOUT_MS } from '../daemon/types.ts';
+import { acquireFileLock } from '../runtime/file-lock.ts';
 import { isRecord } from '../utils/json.ts';
-import { loadSession } from './session.ts';
+import { getSessionFilePath, loadSession } from './session.ts';
+
+interface SpawnedDaemon {
+  pid: number;
+  child: ChildProcess;
+}
 
 /**
  * Spawn a daemon subprocess for a session.
@@ -22,9 +29,9 @@ import { loadSession } from './session.ts';
  * The daemon is spawned detached so it survives the parent process exiting.
  * Stdout/stderr are redirected to the daemon log.
  *
- * @returns The child process PID
+ * @returns The child process and its PID
  */
-export function spawnDaemon(sessionId: string, idleTimeoutMs?: number): { pid: number } {
+export function spawnDaemon(sessionId: string, idleTimeoutMs?: number): SpawnedDaemon {
   // Resolve the packaged daemon next to cli.mjs first. In source/dev mode the
   // TypeScript entry remains the fallback. The previous implementation always
   // looked for `daemon/index.ts`, which does not exist in npm/global installs.
@@ -54,7 +61,7 @@ export function spawnDaemon(sessionId: string, idleTimeoutMs?: number): { pid: n
     throw new Error('Failed to spawn daemon process');
   }
 
-  return { pid: child.pid };
+  return { pid: child.pid, child };
 }
 
 /**
@@ -64,25 +71,22 @@ export function spawnDaemon(sessionId: string, idleTimeoutMs?: number): { pid: n
  * @returns true if daemon is ready, false if timeout
  */
 export async function waitForDaemonReady(
-  sessionFilePath: string,
-  expectedPid: number,
+  sessionId: string,
+  spawned: SpawnedDaemon,
   timeoutMs: number = DAEMON_READY_TIMEOUT_MS
 ): Promise<boolean> {
+  const sessionFilePath = getSessionFilePath(sessionId);
   const deadline = Date.now() + timeoutMs;
   const pollInterval = 100;
 
   while (Date.now() < deadline) {
-    try {
-      process.kill(expectedPid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    }
+    if (spawned.child.exitCode !== null || spawned.child.signalCode !== null) return false;
     try {
       const raw = fs.readFileSync(sessionFilePath, 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) continue;
       const daemon = isRecord(parsed['daemon']) ? parsed['daemon'] : null;
-      if (daemon?.['pid'] === expectedPid && typeof daemon['socketPath'] === 'string') {
+      if (daemon?.['pid'] === spawned.pid && typeof daemon['socketPath'] === 'string') {
         return true;
       }
     } catch {
@@ -91,22 +95,42 @@ export async function waitForDaemonReady(
     await new Promise((r) => setTimeout(r, pollInterval));
   }
 
+  await stopSpawnedDaemonIfIdle(sessionId, spawned, true);
   return false;
 }
 
-/** A child without published and verified control identity cannot be stopped safely. */
-export async function stopSpawnedDaemonIfIdle(sessionId: string, pid: number): Promise<boolean> {
-  if (!isDaemonAlive(pid)) return true;
+/** Stop a failed startup before publishing, or ask a published daemon to shut down while idle. */
+export async function stopSpawnedDaemonIfIdle(
+  sessionId: string,
+  { pid, child }: SpawnedDaemon,
+  stopUnpublished = false
+): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true;
   try {
-    const session = await loadSession(sessionId);
-    if (session.daemon?.pid === pid)
+    const filePath = getSessionFilePath(sessionId);
+    const unlock = await acquireFileLock(`${filePath}.lock`);
+    let session: Awaited<ReturnType<typeof loadSession>> | undefined;
+    try {
+      session = fs.existsSync(filePath) ? await loadSession(sessionId) : undefined;
+      if (stopUnpublished && session?.daemon?.pid !== pid) {
+        // The child must take this lock to publish its control socket.
+        if (child.kill('SIGKILL')) {
+          child.ref();
+          await once(child, 'exit');
+        }
+        return !isDaemonAlive(pid);
+      }
+    } finally {
+      await unlock();
+    }
+    if (session?.daemon?.pid === pid)
       await stopDaemonForRecovery({
         ...session.daemon,
         daemonId: session.transport?.mode === 'daemon' ? session.transport.daemonId : undefined,
         endpointFingerprint: endpointFingerprint(session.wsUrl),
       });
   } catch {
-    // Retain the record when an owner is active, still starting or unresponsive.
+    // Retain the record when a published owner is active or unresponsive.
   }
   return !isDaemonAlive(pid);
 }

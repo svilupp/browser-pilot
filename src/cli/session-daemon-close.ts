@@ -1,10 +1,15 @@
-import { DaemonControlUnavailable, reserveDaemonClose } from '../daemon/control.ts';
+import {
+  DaemonControlUnavailable,
+  daemonControlMatches,
+  reserveDaemonClose,
+} from '../daemon/control.ts';
 import { isDaemonAlive } from '../daemon/lifecycle.ts';
 import {
   acquireDaemonLock,
   countSessionReferences,
   endpointFingerprint,
   readDaemonDescriptor,
+  removeDaemonDescriptor,
 } from '../daemon/registry.ts';
 import { loadSession, SessionCleanupDeferredError, type SessionData } from './session.ts';
 
@@ -15,7 +20,7 @@ export async function withSessionDaemonClose<T>(
   run: (closing: {
     current: SessionData;
     shared: boolean;
-    descriptor: Awaited<ReturnType<typeof readDaemonDescriptor>>;
+    runtime?: SessionData['daemon'];
     control?: Awaited<ReturnType<typeof reserveDaemonClose>>;
   }) => Promise<T>
 ): Promise<T> {
@@ -34,23 +39,43 @@ export async function withSessionDaemonClose<T>(
 
     const descriptor = daemonId ? await readDaemonDescriptor(daemonId) : null;
     const shared = daemonId !== undefined && (await countSessionReferences(daemonId)) > 1;
-    const owner = descriptor ?? current.daemon;
-    if (owner && isDaemonAlive(owner.pid)) {
-      const sid = current.daemon?.pid === owner.pid ? current.daemon.cdpSessionId : undefined;
+    const recorded = current.daemon;
+    const fingerprint = endpointFingerprint(current.wsUrl);
+    const useRecorded =
+      recorded &&
+      (!descriptor ||
+        !isDaemonAlive(descriptor.pid) ||
+        ((descriptor.pid !== recorded.pid || descriptor.socketPath !== recorded.socketPath) &&
+          isDaemonAlive(recorded.pid) &&
+          (await daemonControlMatches({
+            ...recorded,
+            daemonId,
+            endpointFingerprint: fingerprint,
+          }))));
+    let runtime = useRecorded ? recorded : (descriptor ?? recorded);
+    if (runtime && isDaemonAlive(runtime.pid)) {
+      const sid =
+        recorded?.pid === runtime.pid && recorded.socketPath === runtime.socketPath
+          ? recorded.cdpSessionId
+          : undefined;
       const sharedAttachment = daemonId && sid && (await countSessionReferences(daemonId, sid)) > 1;
       try {
         control = await reserveDaemonClose(
           {
-            socketPath: owner.socketPath,
-            pid: owner.pid,
+            socketPath: runtime.socketPath,
+            pid: runtime.pid,
             daemonId,
-            endpointFingerprint:
-              descriptor?.endpointFingerprint ?? endpointFingerprint(current.wsUrl),
+            endpointFingerprint: useRecorded
+              ? fingerprint
+              : (descriptor?.endpointFingerprint ?? fingerprint),
           },
           sharedAttachment ? undefined : sid
         );
       } catch (error) {
-        if (isDaemonAlive(owner.pid)) {
+        if (error instanceof DaemonControlUnavailable && error.socketGone) {
+          if (daemonId) await removeDaemonDescriptor(daemonId, runtime.pid);
+          runtime = undefined;
+        } else if (isDaemonAlive(runtime.pid)) {
           if (!(error instanceof DaemonControlUnavailable)) throw error;
           if (!force)
             throw new Error(`${error.message}. Use --force to remove only the local record.`, {
@@ -59,7 +84,7 @@ export async function withSessionDaemonClose<T>(
         }
       }
     }
-    return await run({ current, descriptor, shared, control });
+    return await run({ current, runtime, shared, control });
   } finally {
     await control?.close().catch(() => {});
     await unlock?.();

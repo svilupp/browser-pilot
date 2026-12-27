@@ -178,7 +178,7 @@ async function deleteSessionWithDaemonStop(
   force: boolean
 ): Promise<ProviderReleaseResult | undefined> {
   let releasePending: ProviderReleaseResult | undefined;
-  await withSessionDaemonClose(session, force, async ({ current, shared, descriptor, control }) => {
+  await withSessionDaemonClose(session, force, async ({ current, shared, runtime, control }) => {
     const daemonId = current.transport?.mode === 'daemon' ? current.transport.daemonId : undefined;
     await deleteSessionFull(current.id, {
       expected: current,
@@ -194,7 +194,6 @@ async function deleteSessionWithDaemonStop(
           return;
         }
         if (control) await control.shutdown('recovery');
-        const runtime = descriptor ?? current.daemon;
         const preserveRuntime = runtime !== undefined && isDaemonAlive(runtime.pid);
         if (runtime && !preserveRuntime) {
           await cleanupDeadRuntimeFiles(runtime, daemonId);

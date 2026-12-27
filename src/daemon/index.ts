@@ -38,6 +38,7 @@ import {
   installSignalHandlers,
   startHeartbeat,
 } from './lifecycle.ts';
+import type { OwnerJournalLocation } from './owner-journal.ts';
 import {
   endpointFingerprint,
   readDaemonDescriptor,
@@ -58,47 +59,40 @@ function daemonSocketPath(sessionDir: string, instanceId: string): string {
   );
 }
 
-async function ownerJournalPaths(sessionDir: string, fingerprint: string, daemonId?: string) {
+async function ownerJournalPaths(sessionId: string, wsUrl: string, daemonId?: string) {
   const { listSessions } = await import('../cli/session.ts');
-  const dirs = new Set([sessionDir]);
-  const addRuntimeDir = (heartbeatPath?: string) => {
+  const sessionDir = join(SESSION_DIR, sessionId);
+  const fingerprint = endpointFingerprint(wsUrl);
+  const shared = /\/devtools\/browser\/[^/]+\/?$/.test(new URL(wsUrl).pathname);
+  const dirs = new Map<string, OwnerJournalLocation['runtime']>([[sessionDir, undefined]]);
+  const addRuntimeDir = (runtime: DaemonInfo) => {
+    const { heartbeatPath } = runtime;
     if (heartbeatPath && dirname(dirname(heartbeatPath)) === SESSION_DIR)
-      dirs.add(dirname(heartbeatPath));
+      dirs.set(dirname(heartbeatPath), runtime);
   };
-  const descriptor = daemonId ? await readDaemonDescriptor(daemonId) : null;
-  if (descriptor?.endpointFingerprint === fingerprint) addRuntimeDir(descriptor.heartbeatPath);
+  const descriptor = shared && daemonId ? await readDaemonDescriptor(daemonId) : null;
+  if (descriptor?.endpointFingerprint === fingerprint) addRuntimeDir(descriptor);
   for (const session of await listSessions()) {
+    if (!shared && session.id !== sessionId) continue;
     if (endpointFingerprint(session.wsUrl) !== fingerprint) continue;
-    dirs.add(join(SESSION_DIR, session.id));
-    addRuntimeDir(session.daemon?.heartbeatPath);
+    const dir = join(SESSION_DIR, session.id);
+    if (!dirs.get(dir)) dirs.set(dir, session.daemon);
+    if (shared && session.daemon) addRuntimeDir(session.daemon);
   }
-  const legacyOwnerJournalPaths = [...dirs].flatMap((dir) => {
+  const legacyOwnerJournals = [...dirs].flatMap(([dir, runtime]) => {
     const hash = createHash('sha256').update(dir).digest('hex').slice(0, 16);
     return [
-      join(dir, 'daemon.sock.owner-pending'),
-      resolve(tmpdir(), `bp-${hash}.sock.owner-pending`),
+      { path: join(dir, 'daemon.sock.owner-pending'), runtime },
+      { path: resolve(tmpdir(), `bp-${hash}.sock.owner-pending`), runtime },
     ];
   });
   const journalDir = join(homedir(), '.browser-pilot', 'owner-journals');
   fs.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
-  const ownerJournalPath = join(journalDir, `${fingerprint}.json`);
-  const legacyPath = legacyOwnerJournalPaths.find(fs.existsSync);
-  if (legacyPath) {
-    // Preserve a legacy marker even if its logical session directory is cleaned.
-    try {
-      fs.writeFileSync(
-        ownerJournalPath,
-        JSON.stringify({ endpointFingerprint: fingerprint, legacyPath }),
-        {
-          flag: 'wx',
-          mode: 0o600,
-        }
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-  }
-  return { ownerJournalPath, legacyOwnerJournalPaths };
+  const ownerJournalPath = join(
+    journalDir,
+    shared ? `${fingerprint}.json` : `${fingerprint}-${sessionId}.json`
+  );
+  return { ownerJournalPath, legacyOwnerJournals };
 }
 
 function parseSessionRecord(raw: string): Record<string, unknown> | null {
@@ -389,11 +383,10 @@ async function main(): Promise<void> {
 
   // Shutdown procedure (defined early so it can be referenced)
   let isShuttingDown = false;
-  let requestShutdown: ((reason?: 'recovery') => void) | undefined;
 
   // Start the Unix socket server
   const fingerprint = endpointFingerprint(sessionData.wsUrl);
-  const journal = await ownerJournalPaths(sessionDir, fingerprint, sessionData.daemonId);
+  const journal = await ownerJournalPaths(sessionId, sessionData.wsUrl, sessionData.daemonId);
   const idleTimer = idleTimeoutMs
     ? createIdleTimer(() => {
         if (daemonServer.commandLeaseActive) {
@@ -410,7 +403,9 @@ async function main(): Promise<void> {
     () => {
       idleTimer.reset();
     },
-    (reason) => requestShutdown?.(reason),
+    (reason) => {
+      void shutdown(reason);
+    },
     {
       ...(sessionData.daemonId ? { daemonId: sessionData.daemonId } : {}),
       endpointFingerprint: fingerprint,
@@ -457,8 +452,6 @@ async function main(): Promise<void> {
     process.exit(1);
   });
 
-  daemonLog('info', `Unix socket server ready at ${socketPath}`);
-
   // Write daemon info to session file
   const heartbeatBase = join(sessionDir, `daemon-${instanceId}`);
   const heartbeatPath = `${heartbeatBase}.heartbeat`;
@@ -469,24 +462,6 @@ async function main(): Promise<void> {
     startedAt: new Date().toISOString(),
     heartbeatPath,
   };
-
-  try {
-    await updateDaemonSessionRecord(sessionFilePath, sessionData, (session) => {
-      if (session['targetId'] !== sessionData.targetId) daemonInfo.cdpSessionId = undefined;
-      session['schemaVersion'] = 1;
-      session['daemon'] = { ...daemonInfo };
-    });
-    daemonLog('info', 'Daemon info written to session file');
-  } catch (err) {
-    daemonLog('error', `Failed to update session file with daemon info: ${String(err)}`);
-    await daemonServer.close();
-    await cdp.close();
-    closeDaemonLog();
-    process.exitCode = 1;
-    clearTimeout(orphanTimer);
-    idleTimer.stop();
-    return;
-  }
 
   // Start heartbeat
   const heartbeat = startHeartbeat(heartbeatBase);
@@ -566,12 +541,34 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  requestShutdown = (reason) => {
-    void shutdown(reason);
-  };
-
   // Install signal handlers
   installSignalHandlers(() => shutdown());
+
+  try {
+    await updateDaemonSessionRecord(sessionFilePath, sessionData, (session) => {
+      if (isShuttingDown) throw new Error('Daemon stopped before publishing its control socket');
+      if (session['targetId'] !== sessionData.targetId) daemonInfo.cdpSessionId = undefined;
+      session['schemaVersion'] = 1;
+      session['daemon'] = { ...daemonInfo };
+    });
+    daemonLog(
+      'info',
+      `Unix socket server ready at ${socketPath}. Daemon info written to session file`
+    );
+  } catch (err) {
+    if (isShuttingDown) return;
+    daemonLog('error', `Failed to update session file with daemon info: ${String(err)}`);
+    clearTimeout(orphanTimer);
+    clearInterval(connectionCheckInterval);
+    idleTimer.stop();
+    heartbeat.stop();
+    await fs.promises.unlink(heartbeatPath).catch(() => {});
+    await daemonServer.close();
+    await cdp.close();
+    closeDaemonLog();
+    process.exitCode = 1;
+    return;
+  }
 
   daemonLog(
     'info',

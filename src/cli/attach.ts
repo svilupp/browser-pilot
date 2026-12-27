@@ -23,6 +23,7 @@ import {
   daemonIdForConnection,
   endpointFingerprint,
   readDaemonDescriptor,
+  removeDaemonDescriptor,
   writeDaemonDescriptor,
 } from '../daemon/registry.ts';
 import { DAEMON_LEASE_TIMEOUT_MS } from '../daemon/types.ts';
@@ -207,7 +208,7 @@ async function recoverDaemonAttachment(
     );
   }
 
-  let recoveryPid: number | undefined;
+  let spawnedDaemon: ReturnType<typeof spawnDaemon> | undefined;
   let recovered: SessionData;
   try {
     let resolvedSession = session;
@@ -295,6 +296,7 @@ async function recoverDaemonAttachment(
         } else {
           if (descriptor) {
             await stopDaemonForRecovery({ ...descriptor, daemonId: expectedDaemonId });
+            await removeDaemonDescriptor(expectedDaemonId, descriptor.pid);
             const fs = await import('node:fs/promises');
             await fs.unlink(descriptor.socketPath).catch(() => {});
             if (descriptor.heartbeatPath) await fs.unlink(descriptor.heartbeatPath).catch(() => {});
@@ -306,13 +308,9 @@ async function recoverDaemonAttachment(
             latest.daemon ? fresh : { ...fresh, daemon: undefined }
           );
           const spawned = spawnDaemon(recoverySession.id);
-          recoveryPid = spawned.pid;
+          spawnedDaemon = spawned;
           const readinessBudget = recoverySession.provider === 'cloudflare' ? 65000 : 3000;
-          const ready = await waitForDaemonReady(
-            getSessionFilePath(recoverySession.id),
-            spawned.pid,
-            readinessBudget
-          );
+          const ready = await waitForDaemonReady(recoverySession.id, spawned, readinessBudget);
           if (!ready) {
             throw new Error(
               `Daemon did not become ready within ${readinessBudget}ms (pid ${spawned.pid})`
@@ -320,26 +318,25 @@ async function recoverDaemonAttachment(
           }
 
           recovered = await loadSession(recoverySession.id);
-          if (!recovered.daemon) throw new Error('Recovered daemon did not publish metadata');
-          await writeDaemonDescriptor({
-            schemaVersion: 1,
-            id: expectedDaemonId,
-            connectionKey,
-            endpointFingerprint: endpointFingerprint(recovered.wsUrl),
-            pid: recovered.daemon.pid,
-            socketPath: recovered.daemon.socketPath,
-            startedAt: recovered.daemon.startedAt,
-            ...(recovered.daemon.heartbeatPath
-              ? { heartbeatPath: recovered.daemon.heartbeatPath }
-              : {}),
-          });
         }
       }
+      if (!recovered.daemon) throw new Error('Recovered daemon did not publish metadata');
+      const { pid, socketPath, startedAt, heartbeatPath } = recovered.daemon;
+      await writeDaemonDescriptor({
+        schemaVersion: 1,
+        id: expectedDaemonId,
+        connectionKey,
+        endpointFingerprint: endpointFingerprint(recovered.wsUrl),
+        pid,
+        socketPath,
+        startedAt,
+        heartbeatPath,
+      });
     } finally {
       await releaseLock();
     }
   } catch (error) {
-    if (recoveryPid) await stopSpawnedDaemonIfIdle(session.id, recoveryPid);
+    if (spawnedDaemon) await stopSpawnedDaemonIfIdle(session.id, spawnedDaemon);
     if (error instanceof SnapshotRefConflict) throw error;
     throw new Error(
       `Daemon for session "${session.id}" is unavailable (${reason}); recovery failed: ${error instanceof Error ? error.message : String(error)}. ` +

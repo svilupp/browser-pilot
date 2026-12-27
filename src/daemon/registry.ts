@@ -109,11 +109,17 @@ export async function findHealthyDaemon(connectionKey: string): Promise<DaemonDe
   const id = daemonIdForConnection(connectionKey);
   const descriptor = await readDaemonDescriptor(id);
   if (!descriptor) return null;
-  if (!isDaemonAlive(descriptor.pid)) return null;
+  if (!isDaemonAlive(descriptor.pid)) {
+    await removeDaemonDescriptor(id, descriptor.pid);
+    return null;
+  }
   try {
     await fs.access(descriptor.socketPath);
-  } catch {
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      await removeDaemonDescriptor(id, descriptor.pid);
+      return null;
+    }
   }
   return descriptor;
 }

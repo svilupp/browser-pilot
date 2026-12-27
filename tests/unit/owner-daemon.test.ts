@@ -58,6 +58,54 @@ test('all providers require an owner grant, same-grant reacquisition preserves r
   expect(calls).toBe(2);
 });
 
+test('failed observations and domain enables leave the owner able to release', async () => {
+  const f = fixture((async () => {
+    throw Object.assign(new Error('remote outcome unknown'), { dispatchState: 'unknown' });
+  }) as CDPClient['send']);
+  await open(f.path, f.cdp);
+  const owner = await client(f.path);
+  const next = await client(f.path);
+  await owner.send('daemon.acquireLease');
+  for (const method of [
+    'Page.getFrameTree',
+    'Browser.getVersion',
+    'Target.getTargets',
+    'DOM.enable',
+  ])
+    await expect(owner.send(method)).rejects.toThrow('remote outcome unknown');
+  await owner.send('daemon.releaseLease');
+  expect(existsSync(`${f.path}.owner-pending`)).toBe(false);
+  await expect(next.send('daemon.acquireLease')).resolves.toMatchObject({ ok: true });
+  await expect(next.send('Runtime.evaluate')).rejects.toThrow('remote outcome unknown');
+  await expect(next.send('daemon.releaseLease')).rejects.toThrow('session_busy');
+  expect(existsSync(`${f.path}.owner-pending`)).toBe(true);
+});
+
+test('disconnect abandons an in-flight frame read without leaving the journal pinned', async () => {
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const f = fixture((async () => {
+    entered.resolve();
+    await finish.promise;
+    return {};
+  }) as CDPClient['send']);
+  await open(f.path, f.cdp);
+  const owner = await client(f.path);
+  const next = await client(f.path);
+  await owner.send('daemon.acquireLease');
+  const pending = owner.send('Page.getFrameTree').catch(() => {});
+  try {
+    await entered.promise;
+    await owner.close();
+    await expect(next.send('daemon.acquireLease')).resolves.toMatchObject({ ok: true });
+    await next.send('daemon.releaseLease');
+    expect(existsSync(`${f.path}.owner-pending`)).toBe(false);
+  } finally {
+    finish.resolve();
+    await pending;
+  }
+});
+
 test('handback drains complete logical operation, freezes new work, and commits once', async () => {
   let writes = 0;
   const f = fixture((async () => ({
@@ -100,11 +148,25 @@ test('unknown remote result survives daemon restart and cannot silently reacquir
 test('unfinished owner work blocks a daemon on a replacement socket', async () => {
   const f = fixture((async () => ({})) as CDPClient['send']);
   const ownerJournalPath = `${f.path}.owner-pending`;
-  writeFileSync(ownerJournalPath, '{}', { mode: 0o600 });
+  writeFileSync(ownerJournalPath, JSON.stringify({ pid: process.pid, socketPath: f.path }), {
+    mode: 0o600,
+  });
   const replacement = join(dirname(f.path), 'replacement.sock');
   await open(replacement, f.cdp, { ownerJournalPath });
   const next = await client(replacement);
   await expect(next.send('daemon.acquireLease')).rejects.toThrow('reconciliation');
+});
+
+test('a legacy marker without runtime identity blocks acquisition without being copied', async () => {
+  const f = fixture((async () => ({})) as CDPClient['send']);
+  const legacy = join(dirname(f.path), 'legacy.sock.owner-pending');
+  writeFileSync(legacy, JSON.stringify({ ownerEpoch: 'legacy', grantId: 'legacy-grant' }));
+  await open(f.path, f.cdp, { legacyOwnerJournals: [{ path: legacy }] });
+  const next = await client(f.path);
+  const error = await next.send('daemon.acquireLease').catch((failure: unknown) => failure);
+  expect((error as Error).message).toMatch(/^session_busy: browser owner is busy/);
+  expect(existsSync(legacy)).toBe(true);
+  expect(existsSync(`${f.path}.owner-pending`)).toBe(false);
 });
 
 test('a competing daemon cannot clear another grant’s journal', async () => {
@@ -120,9 +182,10 @@ test('a competing daemon cannot clear another grant’s journal', async () => {
   await b.close();
   while (second.clientCount > 0) await Bun.sleep(5);
   expect(existsSync(ownerJournalPath)).toBe(true);
-  expect(error).toMatchObject({
-    message: expect.stringContaining(ownerJournalPath),
-  });
+  const message = (error as Error).message;
+  expect(message).toContain(ownerJournalPath);
+  expect(message).toMatch(/^session_busy:/);
+  expect(message).not.toContain('unfinished prior owner');
   await a.send('daemon.releaseLease');
   expect(existsSync(ownerJournalPath)).toBe(false);
   await (await client(replacement)).send('daemon.acquireLease');

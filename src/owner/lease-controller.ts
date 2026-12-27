@@ -9,6 +9,7 @@ export interface OwnerFence extends OwnerGrant {
 export interface OwnerAdmission {
   readonly fence: OwnerFence;
   readonly client: object;
+  readonly readOnly?: boolean;
 }
 export class OwnerLeaseError extends Error {
   readonly code = -32005;
@@ -32,6 +33,9 @@ export class LeaseController {
   }
   get hasHolder(): boolean {
     return this.lease?.disconnected === false;
+  }
+  get uncertain(): boolean {
+    return this.lease?.state === 'uncertain';
   }
   owns(client: object): boolean {
     return this.lease?.client === client;
@@ -68,7 +72,12 @@ export class LeaseController {
     return grant;
   }
   /** Called synchronously in socket message order, before any asynchronous work. */
-  admit(client: object, fence?: OwnerFence, continuation?: OwnerAdmission): OwnerAdmission {
+  admit(
+    client: object,
+    fence?: OwnerFence,
+    continuation?: OwnerAdmission,
+    readOnly = false
+  ): OwnerAdmission {
     const lease = this.lease;
     if (
       !lease ||
@@ -88,7 +97,7 @@ export class LeaseController {
     )
       throw new OwnerLeaseError('session_busy: stale, absent, or revoked owner fence');
     lease.sequence = fence.sequence;
-    const admitted = { client, fence };
+    const admitted = { client, fence, readOnly };
     lease.pending.add(admitted);
     return admitted;
   }
@@ -148,6 +157,9 @@ export class LeaseController {
     const lease = this.lease;
     if (!lease || lease.client !== client) return;
     lease.disconnected = true;
+    for (const admission of lease.pending) {
+      if (admission.readOnly) this.finish(admission);
+    }
     if (lease.pending.size === 0 && lease.state !== 'uncertain') this.lease = undefined;
   }
 }

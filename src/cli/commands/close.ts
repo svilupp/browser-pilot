@@ -88,7 +88,7 @@ export async function closeCommand(
       throw new Error('No session found. Specify a session ID or run "bp list" to see sessions.');
     }
   }
-  await withSessionDaemonClose(session, force, ({ current, shared, descriptor, control }) =>
+  await withSessionDaemonClose(session, force, ({ current, shared, runtime, control }) =>
     withStoppedSessionTrace(
       current.id,
       async () => {
@@ -124,13 +124,12 @@ export async function closeCommand(
           }
           daemonStopped = true;
         }
-        const owner = descriptor ?? current.daemon;
-        const runtimeAlive = owner !== undefined && isDaemonAlive(owner.pid);
-        if (shouldStop && owner && !runtimeAlive) {
+        const runtimeAlive = runtime !== undefined && isDaemonAlive(runtime.pid);
+        if (shouldStop && runtime && !runtimeAlive) {
           await import('node:fs/promises')
-            .then((fs) => fs.unlink(owner.socketPath))
+            .then((fs) => fs.unlink(runtime.socketPath))
             .catch(() => {});
-          if (daemonId) await removeDaemonDescriptor(daemonId, owner.pid);
+          if (daemonId) await removeDaemonDescriptor(daemonId, runtime.pid);
         }
         await deleteSession(current.id, { expected: current, preserveDaemonRuntime: runtimeAlive });
 

@@ -36,7 +36,6 @@ import {
   deleteSession,
   type EnvSettings,
   generateSessionId,
-  getSessionFilePath,
   loadSession,
   type ProviderType,
   type RecordSettings,
@@ -824,7 +823,7 @@ export async function connectCommand(
     let daemonResult: { pid: number; socketPath: string } | undefined;
 
     if (!options.noDaemon && !daemonDisabledByEnv && !useDaemon) {
-      let spawnedPid: number | undefined;
+      let spawnedDaemon: ReturnType<typeof spawnDaemon> | undefined;
       try {
         const idleTimeoutMs = options.daemonIdleMins
           ? options.daemonIdleMins * 60 * 1000
@@ -845,10 +844,10 @@ export async function connectCommand(
         const daemonId = daemonIdForConnection(connectionKey);
         await updateSession(sessionId, { transport: { mode: 'daemon', daemonId } });
         const spawned = spawnDaemon(sessionId, idleTimeoutMs);
-        spawnedPid = spawned.pid;
+        spawnedDaemon = spawned;
 
         // Wait for daemon to become ready (writes daemon info to session file)
-        const ready = await waitForDaemonReady(getSessionFilePath(sessionId), spawned.pid);
+        const ready = await waitForDaemonReady(sessionId, spawned);
         if (!ready) {
           throw new Error(`Daemon did not become ready within ${3000}ms (pid ${spawned.pid})`);
         }
@@ -878,7 +877,7 @@ export async function connectCommand(
         // prompts and makes lifecycle failures invisible.
         // Keep Browserbase's cleanup handle: keepAlive survives a failed daemon handoff.
         const stopped =
-          spawnedPid === undefined || (await stopSpawnedDaemonIfIdle(sessionId, spawnedPid));
+          spawnedDaemon === undefined || (await stopSpawnedDaemonIfIdle(sessionId, spawnedDaemon));
         if (stopped && provider !== 'browserbase') await deleteSession(sessionId).catch(() => {});
         throw new Error(
           `Could not start the session daemon: ${error instanceof Error ? error.message : String(error)}` +

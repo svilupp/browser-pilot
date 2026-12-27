@@ -23,7 +23,7 @@ import {
 } from '../owner/lease-controller.ts';
 import { PassiveEvents } from '../owner/passive-events.ts';
 import { daemonLog } from './lifecycle.ts';
-import { OwnerJournal } from './owner-journal.ts';
+import { OwnerJournal, type OwnerJournalLocation } from './owner-journal.ts';
 import type { DaemonEvent, DaemonRequest, DaemonResponse } from './types.ts';
 
 /**
@@ -97,6 +97,41 @@ function serializeError(error: unknown): CDPErrorData {
   };
 }
 
+// Observation and instrumentation commands cannot leave a mutation in flight.
+const READ_ONLY_CDP_METHODS = new Set([
+  'Accessibility.getFullAXTree',
+  'Accessibility.getPartialAXTree',
+  'Browser.getVersion',
+  'DOM.describeNode',
+  'DOM.enable',
+  'DOM.getAttributes',
+  'DOM.getBoxModel',
+  'DOM.getContentQuads',
+  'DOM.getDocument',
+  'DOM.getFrameOwner',
+  'DOM.getNodeForLocation',
+  'DOM.querySelector',
+  'DOM.querySelectorAll',
+  'DOM.resolveNode',
+  'Network.enable',
+  'Network.getAllCookies',
+  'Network.getCookies',
+  'Network.getResponseBody',
+  'Page.captureScreenshot',
+  'Page.enable',
+  'Page.getFrameTree',
+  'Page.getLayoutMetrics',
+  'Page.getNavigationHistory',
+  'Page.setLifecycleEventsEnabled',
+  'Runtime.enable',
+  'Runtime.getProperties',
+  'Runtime.queryObjects',
+  'Storage.getCookies',
+  'Target.getBrowserContexts',
+  'Target.getTargetInfo',
+  'Target.getTargets',
+]);
+
 export interface DaemonServer {
   /** Underlying net.Server */
   server: Server;
@@ -112,7 +147,7 @@ export interface DaemonIdentity {
   requireLease?: boolean;
   /** Location of unfinished owner work across socket replacements. */
   ownerJournalPath?: string;
-  legacyOwnerJournalPaths?: string[];
+  legacyOwnerJournals?: OwnerJournalLocation[];
   daemonId?: string;
   endpointFingerprint?: string;
   handback?: (
@@ -205,8 +240,9 @@ export async function startDaemonServer(
   const journal = identity?.requireLease
     ? new OwnerJournal(
         identity.ownerJournalPath ?? `${socketPath}.owner-pending`,
+        socketPath,
         identity.endpointFingerprint,
-        identity.legacyOwnerJournalPaths
+        identity.legacyOwnerJournals
       )
     : undefined;
   const leasedSessions = new WeakMap<Socket, string>();
@@ -338,12 +374,14 @@ export async function startDaemonServer(
             throw new OwnerLeaseError(
               'owner_policy: raw CDP is unavailable under the strict action profile'
             );
+          const readOnly = READ_ONLY_CDP_METHODS.has(method);
           let admission: OwnerAdmission | undefined;
           if (identity?.requireLease)
             admission = owner.admit(
               socket,
               request.ownerFence,
-              request.ownerOperationId ? operations.get(request.ownerOperationId) : undefined
+              request.ownerOperationId ? operations.get(request.ownerOperationId) : undefined,
+              readOnly
             );
           try {
             if (admission) owner.assertCurrent(admission);
@@ -358,7 +396,8 @@ export async function startDaemonServer(
           } catch (error) {
             if (admission) {
               const state = (error as { dispatchState?: string }).dispatchState;
-              const uncertain = state !== 'not_dispatched' && !(error instanceof CDPError);
+              const uncertain =
+                !readOnly && state !== 'not_dispatched' && !(error instanceof CDPError);
               owner.finish(admission, uncertain);
               if (uncertain) passive.revoke(socket, 'owner_uncertain');
               admission = undefined;
@@ -427,16 +466,24 @@ export async function startDaemonServer(
           if (disconnected) throw new OwnerLeaseError('session_busy: client disconnected');
           if (shuttingDown || closing)
             throw new OwnerLeaseError('session_busy: owner is closing or shutting down');
+          if (owner.uncertain && journal) throw journal.unfinished();
           const wasActive = owner.active;
           const grant = owner.acquire(socket);
           grants.set(socket, grant.grantId);
-          if (!wasActive) {
+          if (!wasActive && journal) {
+            let conflict: OwnerJournalLocation | undefined;
             try {
-              journal?.claim(grant.ownerEpoch, grant.grantId);
+              conflict = journal.claim(grant.ownerEpoch, grant.grantId);
             } catch (error) {
               owner.release(socket);
               throw error;
             }
+            if (conflict) {
+              owner.release(socket);
+              throw await journal.explainConflict(conflict);
+            }
+          }
+          if (!wasActive) {
             handbacks.clear(socket);
           }
           const logicalSession = request.params?.['session'];
@@ -595,6 +642,7 @@ export async function startDaemonServer(
             endpointFingerprint: identity?.endpointFingerprint,
             protocolVersion: 2,
             ownerEpoch: owner.ownerEpoch,
+            ownerUncertain: owner.uncertain,
             browserConnected: cdp.isConnected,
             closeSession: true,
           };

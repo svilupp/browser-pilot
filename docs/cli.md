@@ -588,21 +588,24 @@ even when the heartbeat is stale. Stop asks the daemon to shut down while idle.
 An active or unresponsive daemon stays running, including with `daemon stop --force`.
 Older CLIs can still send signals to a daemon. Use the 0.11 CLI for session management.
 
-`bp close` refuses with `session_busy` while a borrower holds the browser lease.
-`bp clean` reports busy sessions as retained. For an unresponsive daemon,
-`bp close --force` can remove the local record while preserving the daemon and
-provider allocation. Current daemons reserve admission throughout close and
-cleanup. Older daemons use their legacy detach command after an idle status check.
+Current daemons reserve admission throughout close and cleanup. `bp close` refuses
+with `session_busy` while a borrower holds the lease, including with `--force`.
+`bp clean` reports those sessions as retained. If a daemon is unresponsive or its
+detach times out, `--force` can remove the local record while preserving the daemon
+and provider allocation. For an older daemon that reports a busy lease, `--force`
+also removes only the local record.
 
 ### Recover quarantined browser work
 
-An unfinished owner can block every alias for the same browser. The
-`session_busy` error names its journal under `~/.browser-pilot/owner-journals/`
-or the legacy session or temporary directory. First make sure the earlier
-client has exited, then verify what reached the browser and reconcile any write
-whose outcome is uncertain. Preserve the journal for investigation and remove
-its marker manually only after reconciling the work. A legacy marker named by
-the error also needs to be cleared before reusing the browser.
+For a plain `session_busy`, wait for the current owner to release the lease.
+Leave its journal in place. An `unfinished prior owner` error names the journal
+under `~/.browser-pilot/owner-journals/` or the legacy session or temporary directory.
+Browser-specific endpoints share a journal across aliases. Endpoints that open
+a fresh browser on each connection use a journal per named session.
+
+Before clearing an unfinished journal, verify that its owning daemon has stopped
+and reconcile any write whose outcome is uncertain. Clear any legacy marker named
+by the error only after those checks.
 
 ### Live preview
 
