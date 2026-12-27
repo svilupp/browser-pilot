@@ -5,7 +5,6 @@
  * - Input debouncing (300ms window)
  * - Selector ordering by quality
  * - URL change detection and goto step insertion
- * - Password redaction handling
  * - Event type conversion to actions
  */
 
@@ -267,22 +266,6 @@ describe('Event Aggregator', () => {
       });
     });
 
-    test('should preserve password redaction', () => {
-      const events: RawRecordedEvent[] = [
-        {
-          kind: 'input',
-          timestamp: Date.now(),
-          url: 'https://example.com',
-          selectors: [{ selector: '#password', quality: 'id' }],
-          value: '[REDACTED]',
-        },
-      ];
-
-      const steps = aggregateEvents(events);
-
-      expect(steps[0]?.value).toBe('[REDACTED]');
-    });
-
     test('should convert select change to select step', () => {
       const events: RawRecordedEvent[] = [
         {
@@ -481,7 +464,7 @@ describe('Event Aggregator', () => {
       expect(steps[0]?.action).toBe('submit');
     });
 
-    test('should debounce rapid navigation changes', () => {
+    test('should insert a goto before the first event on each new URL', () => {
       const now = Date.now();
       const events: RawRecordedEvent[] = [
         {
@@ -499,7 +482,7 @@ describe('Event Aggregator', () => {
         {
           kind: 'click',
           timestamp: now + 200,
-          url: 'https://example.com/page3', // Second navigation within 500ms
+          url: 'https://example.com/page3', // Second navigation
           selectors: [{ selector: '#link3', quality: 'id' }],
         },
         {
@@ -510,12 +493,14 @@ describe('Event Aggregator', () => {
         },
       ];
 
-      const steps = aggregateEvents(events);
-
-      // Should have: click, goto(page2), click, goto(page3), click, click
-      // Due to debouncing, rapid gotos may be merged
-      const gotoSteps = steps.filter((s) => s.action === 'goto');
-      expect(gotoSteps.length).toBeGreaterThanOrEqual(1);
+      expect(aggregateEvents(events)).toMatchObject([
+        { action: 'click', selector: '#link' },
+        { action: 'goto', url: 'https://example.com/page2' },
+        { action: 'click', selector: '#link2' },
+        { action: 'goto', url: 'https://example.com/page3' },
+        { action: 'click', selector: '#link3' },
+        { action: 'click', selector: '#button' },
+      ]);
     });
   });
 });

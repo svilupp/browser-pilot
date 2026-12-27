@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { parseWavHeader } from '../../src/audio/encoding.ts';
 import { isTranscriptionAvailable, transcribe } from '../../src/audio/transcribe.ts';
 import type { CaptureResult } from '../../src/audio/types.ts';
 
@@ -27,9 +28,17 @@ function fakeCaptureResult(samples = 4800): CaptureResult {
 }
 
 describe('isTranscriptionAvailable', () => {
-  test('returns boolean based on OPENAI_API_KEY', () => {
-    const result = isTranscriptionAvailable();
-    expect(typeof result).toBe('boolean');
+  test('depends on OPENAI_API_KEY', () => {
+    const original = process.env['OPENAI_API_KEY'];
+    try {
+      process.env['OPENAI_API_KEY'] = 'test-key';
+      expect(isTranscriptionAvailable()).toBe(true);
+      Reflect.deleteProperty(process.env, 'OPENAI_API_KEY');
+      expect(isTranscriptionAvailable()).toBe(false);
+    } finally {
+      if (original === undefined) Reflect.deleteProperty(process.env, 'OPENAI_API_KEY');
+      else process.env['OPENAI_API_KEY'] = original;
+    }
   });
 });
 
@@ -59,7 +68,7 @@ describe('transcribe', () => {
       url: string;
       method: string;
       headers: Record<string, string>;
-      bodyLength: number;
+      form: FormData;
     } | null = null;
 
     // @ts-expect-error -- minimal mock, Bun's fetch has extra properties
@@ -70,7 +79,7 @@ describe('transcribe', () => {
         url,
         method: init?.method ?? 'GET',
         headers: Object.fromEntries(Object.entries(init?.headers ?? {})),
-        bodyLength: init?.body ? (init.body as Uint8Array).length : 0,
+        form: await new Response(init?.body, { headers: init?.headers }).formData(),
       };
       return new Response(JSON.stringify({ text: 'hello world' }), {
         status: 200,
@@ -94,7 +103,16 @@ describe('transcribe', () => {
       expect(capturedRequest!.method).toBe('POST');
       expect(capturedRequest!.headers['Authorization']).toBe('Bearer sk-test-key');
       expect(capturedRequest!.headers['Content-Type']).toContain('multipart/form-data');
-      expect(capturedRequest!.bodyLength).toBeGreaterThan(44); // At least WAV header
+      const { form } = capturedRequest!;
+      expect(form.get('language')).toBe('en');
+      const wav = await (form.get('file') as File).arrayBuffer();
+      // Stereo 16-bit PCM of the 4800 captured samples.
+      expect(parseWavHeader(wav)).toMatchObject({
+        sampleRate: 48000,
+        channels: 2,
+        bitsPerSample: 16,
+        dataLength: 4800 * 4,
+      });
     } finally {
       globalThis.fetch = originalFetch;
     }

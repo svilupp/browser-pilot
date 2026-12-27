@@ -48,12 +48,7 @@ describe('domainMatches', () => {
   test('domain cookie does not substring-match a sibling domain', () => {
     // notexample.com must NOT match example.com (no leading dot boundary)
     expect(domainMatches('notexample.com', 'example.com', false)).toBe(false);
-  });
-
-  test('domain cookie does not match a host that merely contains the domain as suffix without label boundary', () => {
-    expect(
-      domainMatches('pple.example.com'.replace('example.com', 'xexample.com'), 'example.com', false)
-    ).toBe(false);
+    expect(domainMatches('app.notexample.com', 'example.com', false)).toBe(false);
   });
 });
 

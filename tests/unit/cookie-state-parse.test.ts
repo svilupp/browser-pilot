@@ -219,10 +219,13 @@ describe('serializeCookieState', () => {
     const json = serializeCookieState({
       savedAt: '2026-01-01T00:00:00.000Z',
       sourceUrl: 'https://example.com/dashboard',
-      cookies: [baseCookie()],
+      cookies: [
+        { ...baseCookie(), size: 13, session: false, sameParty: false } as SerializedCookie,
+      ],
     });
+    expect(json).toContain('"name": "session"');
     expect(json).not.toContain('"size":');
     expect(json).not.toContain('"session":');
-    expect(json).not.toContain('"sameParty"');
+    expect(json).not.toContain('"sameParty":');
   });
 });
