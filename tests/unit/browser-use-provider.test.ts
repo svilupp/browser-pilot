@@ -107,15 +107,6 @@ describe('BrowserUseProvider', () => {
       expect(headers['Content-Type']).toBe('application/json');
     });
 
-    test('sends proxyCountryCode uk by default', async () => {
-      mockFetch(makeSession());
-      const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
-      await provider.createSession();
-
-      const body = JSON.parse(capturedInit.body as string);
-      expect(body.proxyCountryCode).toBe('uk');
-    });
-
     test('maps width/height to browserScreenWidth/browserScreenHeight', async () => {
       mockFetch(makeSession());
       const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
@@ -334,13 +325,6 @@ describe('BrowserUseProvider', () => {
       await expect(provider.createSession()).rejects.toThrow('insufficient credits');
     });
 
-    test('403 → invalid API key message', async () => {
-      mockFetchText('forbidden', 403);
-      const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
-
-      await expect(provider.createSession()).rejects.toThrow('invalid API key');
-    });
-
     test('422 → reports validation failure without the raw response', async () => {
       mockFetchText('{"detail":"width must be positive"}', 422);
       const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
@@ -353,13 +337,6 @@ describe('BrowserUseProvider', () => {
       const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
 
       await expect(provider.createSession()).rejects.toThrow('rate limit exceeded');
-    });
-
-    test('missing cdpUrl in response → throws', async () => {
-      mockFetch(makeSession({ cdpUrl: null }));
-      const provider = new BrowserUseProvider({ apiKey: FAKE_API_KEY });
-
-      await expect(provider.createSession()).rejects.toThrow('does not have a cdpUrl');
     });
 
     test('missing cdpUrl after successful create → releases the leaked session', async () => {

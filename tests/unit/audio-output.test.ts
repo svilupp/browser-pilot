@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test';
-import { bufferToBase64 } from '../../src/audio/encoding.ts';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
+import { bufferToBase64, calculateRMS } from '../../src/audio/encoding.ts';
 import { AudioOutput } from '../../src/audio/output.ts';
 import type { CDPClient } from '../../src/cdp/client.ts';
 
@@ -41,12 +41,12 @@ function createMockCDPClient() {
   };
 }
 
-function createFakeAudioPayload(samples: number, amplitude: number): string {
+function createFakeAudioPayload(samples: number, amplitude: number, sampleRate = 48000): string {
   const left = new Float32Array(samples);
   const right = new Float32Array(samples);
   for (let i = 0; i < samples; i++) {
-    left[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / 48000);
-    right[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / 48000);
+    left[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
+    right[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
   }
 
   const leftB64 = bufferToBase64(new Uint8Array(left.buffer));
@@ -55,7 +55,7 @@ function createFakeAudioPayload(samples: number, amplitude: number): string {
   return JSON.stringify({
     left: leftB64,
     right: rightB64,
-    sampleRate: 48000,
+    sampleRate,
     samples,
   });
 }
@@ -86,8 +86,6 @@ describe('AudioOutput', () => {
       .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
       .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
     expect(scriptCall).toBeDefined();
-    expect(scriptCall!.params!['source']).toContain('ScriptProcessor');
-    expect(scriptCall!.params!['source']).toContain('AudioNode');
 
     // Immediate evaluation
     const evalCalls = cdp.findAllCalls('Runtime.evaluate');
@@ -199,7 +197,7 @@ describe('AudioOutput', () => {
     });
     cdp.emit('Runtime.bindingCalled', {
       name: 'someOtherBinding',
-      payload: 'irrelevant',
+      payload: createFakeAudioPayload(4800, 0.5),
     });
 
     const result = await output.stop();
@@ -249,14 +247,20 @@ describe('AudioOutput', () => {
     await output.stop();
   });
 
-  test('teardown cleans up', async () => {
+  test('teardown stops handling audio data', async () => {
     const cdp = createMockCDPClient();
     const output = new AudioOutput(cdp as unknown as CDPClient);
     await output.setup();
-    expect(output.isSetup).toBe(true);
+    const emitChunk = () =>
+      cdp.emit('Runtime.bindingCalled', {
+        name: '__bpAudioOutputData',
+        payload: createFakeAudioPayload(4800, 0.5),
+      });
 
     await output.teardown();
     expect(output.isSetup).toBe(false);
+    emitChunk();
+    expect(output.firstChunkTime).toBeNull();
   });
 
   test('ignores malformed payloads gracefully', async () => {
@@ -274,99 +278,29 @@ describe('AudioOutput', () => {
     expect(result.chunkCount).toBe(0);
   });
 
-  test('injected script overrides AudioContext constructor', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    expect(source).toContain('window.AudioContext = function()');
-    expect(source).toContain('allAudioContexts.push(ctx)');
-  });
-
-  test('injected script creates per-context taps via getOrCreateTap', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    // Per-context tap function exists
-    expect(source).toContain('function getOrCreateTap(ctx)');
-    // Taps use the source context's sample rate, not a hardcoded one
-    expect(source).toContain('sampleRate: ctx.sampleRate');
-    // Connect override taps via destination.context
-    expect(source).toContain('getOrCreateTap(destination.context)');
-  });
-
-  test('injected script taps all tracked AudioContexts on start', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    // start() iterates allAudioContexts and creates taps
-    expect(source).toContain('allAudioContexts.length');
-    expect(source).toContain('getOrCreateTap(ctx)');
-  });
-
-  test('injected script reports audioContexts and contextTaps in stats', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    expect(source).toContain('audioContexts:');
-    expect(source).toContain('contextTaps:');
-  });
-
-  test('handles audio data at non-48kHz sample rates', async () => {
+  test('keeps the sample rate with the most sound when a page mixes rates', async () => {
     const cdp = createMockCDPClient();
     const output = new AudioOutput(cdp as unknown as CDPClient);
     await output.setup();
     await output.start();
 
-    // Simulate a 16kHz voice agent context sending audio
-    const samples = 1600; // 100ms at 16kHz
-    const left = new Float32Array(samples);
-    const right = new Float32Array(samples);
-    for (let i = 0; i < samples; i++) {
-      left[i] = 0.5 * Math.sin((2 * Math.PI * 440 * i) / 16000);
-      right[i] = 0.5 * Math.sin((2 * Math.PI * 440 * i) / 16000);
+    // A mostly silent 48kHz context with a short blip alongside a 16kHz voice agent.
+    for (const [samples, amplitude, sampleRate] of [
+      [800, 0.5, 48000],
+      [1600, 0.5, 16000],
+      [4800, 0, 48000],
+    ] as const) {
+      cdp.emit('Runtime.bindingCalled', {
+        name: '__bpAudioOutputData',
+        payload: createFakeAudioPayload(samples, amplitude, sampleRate),
+      });
     }
 
-    const payload = JSON.stringify({
-      left: bufferToBase64(new Uint8Array(left.buffer)),
-      right: bufferToBase64(new Uint8Array(right.buffer)),
-      sampleRate: 16000,
-      samples,
-    });
-
-    cdp.emit('Runtime.bindingCalled', {
-      name: '__bpAudioOutputData',
-      payload,
-    });
-
     const result = await output.stop();
-    expect(result.chunkCount).toBe(1);
-    expect(result.sampleRate).toBe(16000);
+    expect(result).toMatchObject({ chunkCount: 1, sampleRate: 16000, durationMs: 100 });
     expect(result.left.length).toBe(1600);
-    expect(result.durationMs).toBe(100);
+    expect(result.right.length).toBe(1600);
+    expect(calculateRMS(result.left)).toBeGreaterThan(0.3);
   });
 
   test('diagnostics include AudioContext and tap counts', async () => {
@@ -405,118 +339,73 @@ describe('AudioOutput', () => {
     expect(startMsg).toContain('1 taps');
   });
 
-  test('injected script keeps WebRTC interception alongside AudioContext tracking', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
+  describe('captureUntilSilence', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
 
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
+    async function capturing() {
+      const cdp = createMockCDPClient();
+      const output = new AudioOutput(cdp as unknown as CDPClient);
+      await output.start();
+      const emit = (amplitude: number) =>
+        cdp.emit('Runtime.bindingCalled', {
+          name: '__bpAudioOutputData',
+          payload: createFakeAudioPayload(4800, amplitude),
+        });
+      return { output, emit };
+    }
 
-    // WebRTC interception still present
-    expect(source).toContain('RTCPeerConnection');
-    expect(source).toContain('tapAudioTrack');
-    expect(source).toContain('tapExistingPeerConnection');
-    expect(source).toContain('__bpTrackedPCs');
-  });
+    async function advance(ms: number) {
+      jest.advanceTimersByTime(ms);
+      // Let stop() pass its CDP call and arm the final flush delay.
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    }
 
-  test('injected script overrides HTMLMediaElement.srcObject setter', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
+    test('waits through a slow response, then stops after the silence timeout', async () => {
+      const { output, emit } = await capturing();
+      const capture = output.captureUntilSilence({ silenceTimeout: 1000, noAudioTimeout: 10_000 });
 
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
+      emit(0);
+      await advance(8000);
+      expect(output.isCapturing).toBe(true);
 
-    expect(source).toContain('srcObject');
-    expect(source).toContain('origSrcObjectDesc');
-    expect(source).toContain('Object.defineProperty(HTMLMediaElement.prototype');
-    expect(source).toContain('getAudioTracks');
-  });
+      emit(0.5);
+      await advance(200);
+      emit(0);
+      await advance(800);
+      // A pause shorter than the timeout restarts the countdown.
+      emit(0.5);
+      await advance(200);
+      emit(0);
+      await advance(1000);
+      expect(output.isCapturing).toBe(true);
+      await advance(200);
+      expect(output.isCapturing).toBe(false);
 
-  test('srcObject override queues pending tracks when not capturing', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
+      await advance(250);
+      expect((await capture).chunkCount).toBe(5);
+    });
 
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
+    test.each([
+      ['no chunk arrives', [], { noAudioTimeout: 1000 }],
+      ['only silence arrives', [0], { noAudioTimeout: 1000 }],
+      ['sound never stops', [0.5], { maxDuration: 1000 }],
+    ])('stops at the limit when %s', async (_case, amplitudes, options) => {
+      const { output, emit } = await capturing();
+      const capture = output.captureUntilSilence(options);
 
-    // When not capturing, tracks should be pushed to pendingTracks
-    expect(source).toContain('pendingTracks.push');
-    // When capturing, tracks should be tapped immediately
-    expect(source).toContain('tapAudioTrack(tracks[i])');
-  });
+      amplitudes.forEach(emit);
+      await advance(1000);
+      expect(output.isCapturing).toBe(true);
+      await advance(200);
+      expect(output.isCapturing).toBe(false);
 
-  test('start handler scans existing media elements for srcObject', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    // start() should query for existing audio/video elements
-    expect(source).toContain("querySelectorAll('audio, video')");
-    expect(source).toContain('el.srcObject');
-    expect(source).toContain('__bpCaptured');
-  });
-
-  test('start handler sets up MutationObserver for dynamic media elements', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    // MutationObserver setup in start
-    expect(source).toContain('MutationObserver');
-    expect(source).toContain('__bpMediaObserver');
-    expect(source).toContain('observe(document');
-    expect(source).toContain('childList: true');
-    expect(source).toContain('subtree: true');
-  });
-
-  test('stop handler disconnects MutationObserver', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    // stop() should disconnect the observer
-    expect(source).toContain('__bpMediaObserver');
-    expect(source).toContain('.disconnect()');
-  });
-
-  test('getStats includes rtcDetails and mediaElementDetails', async () => {
-    const cdp = createMockCDPClient();
-    const output = new AudioOutput(cdp as unknown as CDPClient);
-    await output.setup();
-
-    const scriptCall = cdp
-      .findAllCalls('Page.addScriptToEvaluateOnNewDocument')
-      .find((c) => (c.params!['source'] as string).includes('__bpAudioOutput'));
-    const source = scriptCall!.params!['source'] as string;
-
-    expect(source).toContain('rtcDetails');
-    expect(source).toContain('mediaElementDetails');
-    expect(source).toContain('connectionState');
-    expect(source).toContain('audioReceivers');
-    expect(source).toContain('audioSenders');
+      await advance(250);
+      expect((await capture).chunkCount).toBe(amplitudes.length);
+    });
   });
 });

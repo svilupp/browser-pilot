@@ -3,8 +3,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { BrowserBaseProvider } from '../../src/providers/browserbase.ts';
-import { BrowserlessProvider } from '../../src/providers/browserless.ts';
 import { createProvider } from '../../src/providers/index.ts';
 import { clearEnvOverrides, setEnvOverrides } from '../../src/runtime/env.ts';
 
@@ -24,52 +22,73 @@ describe('createProvider', () => {
     clearEnvOverrides();
   });
 
-  describe('browserbase', () => {
-    test('falls back to BROWSERBASE_API_KEY / BROWSERBASE_PROJECT_ID env vars', () => {
-      setEnvOverrides({
-        BROWSERBASE_API_KEY: 'env-api-key',
-        BROWSERBASE_PROJECT_ID: 'env-project-id',
-      });
+  /** Create a session and return the credentials that left the process. */
+  async function sentCredentials(options: Parameters<typeof createProvider>[0]) {
+    const originalFetch = globalThis.fetch;
+    let request: RequestInit | undefined;
+    // @ts-expect-error minimal mock
+    globalThis.fetch = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/projects')) {
+        const authorized = new Headers(init?.headers).get('X-BB-API-Key') === 'env-key';
+        return authorized
+          ? Response.json([{ id: 'only-project' }])
+          : new Response(null, { status: 401 });
+      }
+      request = init;
+      return Response.json({ id: 'session', status: 'RUNNING', connectUrl: 'wss://bb.test/' });
+    };
+    try {
+      const { wsUrl } = await createProvider(options).createSession();
+      if (!request) return { key: new URL(wsUrl).searchParams.get('token') };
+      return {
+        key: new Headers(request.headers).get('X-BB-API-Key'),
+        projectId: JSON.parse(String(request.body)).projectId,
+      };
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
 
-      const provider = createProvider({ provider: 'browserbase' });
-      expect(provider).toBeInstanceOf(BrowserBaseProvider);
-    });
-
-    test('explicit apiKey wins over the env var', () => {
-      setEnvOverrides({ BROWSERBASE_API_KEY: 'env-api-key' });
-
-      // Should not throw even though env has a value too — explicit wins.
-      expect(() =>
-        createProvider({ provider: 'browserbase', apiKey: 'explicit-api-key' })
-      ).not.toThrow();
-    });
-
-    test('projectId is not required', () => {
-      setEnvOverrides({ BROWSERBASE_API_KEY: 'env-api-key' });
-      expect(() => createProvider({ provider: 'browserbase' })).not.toThrow();
-    });
-
-    test('throws an actionable error mentioning BROWSERBASE_API_KEY when apiKey is missing', () => {
-      expect(() => createProvider({ provider: 'browserbase' })).toThrow(/BROWSERBASE_API_KEY/);
-    });
+  test.each([
+    [
+      'browserbase reads its key and project from env',
+      { provider: 'browserbase' },
+      { BROWSERBASE_API_KEY: 'env-key', BROWSERBASE_PROJECT_ID: 'env-project' },
+      { key: 'env-key', projectId: 'env-project' },
+    ],
+    [
+      'browserbase prefers explicit options over env',
+      { provider: 'browserbase', apiKey: 'explicit-key', projectId: 'explicit-project' },
+      { BROWSERBASE_API_KEY: 'env-key', BROWSERBASE_PROJECT_ID: 'env-project' },
+      { key: 'explicit-key', projectId: 'explicit-project' },
+    ],
+    [
+      'browserbase needs only a key and looks up the project',
+      { provider: 'browserbase' },
+      { BROWSERBASE_API_KEY: 'env-key' },
+      { key: 'env-key', projectId: 'only-project' },
+    ],
+    [
+      'browserless reads its token from env',
+      { provider: 'browserless' },
+      { BROWSERLESS_API_KEY: 'env-token' },
+      { key: 'env-token' },
+    ],
+    [
+      'browserless prefers the explicit token over env',
+      { provider: 'browserless', apiKey: 'explicit-token' },
+      { BROWSERLESS_API_KEY: 'env-token' },
+      { key: 'explicit-token' },
+    ],
+  ] as const)('%s', async (_case, options, env, expected) => {
+    setEnvOverrides(env);
+    expect(await sentCredentials(options)).toEqual(expected);
   });
 
-  describe('browserless', () => {
-    test('falls back to BROWSERLESS_API_KEY env var', () => {
-      setEnvOverrides({ BROWSERLESS_API_KEY: 'env-token' });
-      const provider = createProvider({ provider: 'browserless' });
-      expect(provider).toBeInstanceOf(BrowserlessProvider);
-    });
-
-    test('explicit apiKey wins over the env var', () => {
-      setEnvOverrides({ BROWSERLESS_API_KEY: 'env-token' });
-      expect(() =>
-        createProvider({ provider: 'browserless', apiKey: 'explicit-token' })
-      ).not.toThrow();
-    });
-
-    test('throws when neither apiKey nor env var is set', () => {
-      expect(() => createProvider({ provider: 'browserless' })).toThrow(/BROWSERLESS_API_KEY/);
-    });
+  test.each([
+    ['browserbase', /BROWSERBASE_API_KEY/],
+    ['browserless', /BROWSERLESS_API_KEY/],
+  ] as const)('%s without a key names the missing variable', (provider, message) => {
+    expect(() => createProvider({ provider })).toThrow(message);
   });
 });

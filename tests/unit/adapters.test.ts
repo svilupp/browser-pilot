@@ -3,7 +3,7 @@
  * InProcessSessionOwner lifecycle + generation fencing, FakeClock semantics,
  * MemorySessionOwner scripting, and nodeClock abort handling.
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import {
   createTestContext,
   FakeClock,
@@ -145,6 +145,23 @@ describe('InProcessSessionOwner', () => {
     expect(owner.size).toBe(0);
   });
 
+  test('touch extends the lease and fences the previous handle', async () => {
+    const clock = new FakeClock(100);
+    const owner = new InProcessSessionOwner({ clock, leaseMs: 10 });
+    const context = createTestContext({ generation: 'gen-1', clock });
+    const handle = await owner.open({ provider: 'generic', wsUrl: WS_URL }, context);
+
+    clock.advance(9);
+    const extended = await owner.touch(handle, context);
+    expect(extended).toEqual({ ...handle, leaseExpiresAt: 119 });
+
+    clock.advance(9);
+    expect(await owner.resolve(extended, context)).toEqual({ wsUrl: WS_URL });
+    await expect(owner.resolve(handle, context)).rejects.toMatchObject({
+      capability: 'stale_handle',
+    });
+  });
+
   test('resolve of an unknown handle → CapabilityError("stale_handle")', async () => {
     const owner = new InProcessSessionOwner();
     const context = ctx();
@@ -203,7 +220,20 @@ describe('InProcessSessionOwner', () => {
 
 describe('nodeClock', () => {
   test('sleep resolves after the timeout', async () => {
-    await nodeClock.sleep(5);
+    jest.useFakeTimers();
+    try {
+      let resolved = false;
+      const sleep = nodeClock.sleep(50).then(() => {
+        resolved = true;
+      });
+      jest.advanceTimersByTime(49);
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(resolved).toBe(false);
+      jest.advanceTimersByTime(1);
+      await sleep;
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('sleep rejects when the signal aborts', async () => {

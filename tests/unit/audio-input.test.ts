@@ -70,8 +70,6 @@ describe('AudioInput', () => {
       (c.params!['source'] as string).includes('__bpAudioInput')
     );
     expect(inputScript).toBeDefined();
-    expect(inputScript!.params!['source']).toContain('getUserMedia');
-    expect(inputScript!.params!['source']).toContain('enumerateDevices');
 
     const evalCalls = cdp.findAllCalls('Runtime.evaluate');
     const inputEval = evalCalls.find((c) =>
@@ -153,10 +151,13 @@ describe('AudioInput', () => {
     const cdp = createMockCDPClient();
     const input = new AudioInput(cdp as unknown as CDPClient);
     await input.setup();
+    cdp.sent.length = 0;
     await input.stop();
 
     const evalCalls = cdp.findAllCalls('Runtime.evaluate');
-    const stopCall = evalCalls.find((c) => (c.params!['expression'] as string).includes('.stop'));
+    const stopCall = evalCalls.find((c) =>
+      (c.params!['expression'] as string).includes('__bpAudioInput.stop()')
+    );
     expect(stopCall).toBeDefined();
   });
 

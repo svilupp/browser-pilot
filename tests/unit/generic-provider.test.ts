@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import { getBrowserWebSocketUrl } from '../../src/providers/generic.ts';
 
 describe('getBrowserWebSocketUrl', () => {
@@ -44,12 +44,20 @@ describe('getBrowserWebSocketUrl', () => {
       return new Response('Chrome error', { status: 500 });
     };
 
+    jest.useFakeTimers();
     try {
-      await expect(getBrowserWebSocketUrl('localhost:9222')).rejects.toThrow(
-        'Failed to get browser info: 500'
-      );
+      let failure: unknown;
+      void getBrowserWebSocketUrl('localhost:9222').catch((error: unknown) => {
+        failure = error;
+      });
+      for (let i = 0; i < 100 && !failure; i++) {
+        await Promise.resolve();
+        jest.runOnlyPendingTimers();
+      }
+      expect(failure).toMatchObject({ message: 'Failed to get browser info: 500' });
       expect(callCount).toBe(10);
     } finally {
+      jest.useRealTimers();
       globalThis.fetch = originalFetch;
     }
   });

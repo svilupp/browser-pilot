@@ -7,7 +7,6 @@ import { describe, expect, test } from 'bun:test';
 import { MemorySecrets } from '../../src/adapters/memory/index.ts';
 import { connectCore } from '../../src/core/index.ts';
 import { CapabilityError } from '../../src/core/ports.ts';
-import { BrowserBaseProvider } from '../../src/providers/browserbase.ts';
 import { createProvider } from '../../src/providers/factory.ts';
 import { GenericProvider } from '../../src/providers/generic.ts';
 
@@ -38,18 +37,34 @@ describe('portable createProvider', () => {
     }
   });
 
-  test('resolves the apiKey through an injected MemorySecrets port', () => {
+  test('sends the credentials from an injected MemorySecrets port', async () => {
     const secrets = new MemorySecrets({
       BROWSERBASE_API_KEY: 'secret-key',
       BROWSERBASE_PROJECT_ID: 'project-1',
     });
-    const provider = createProvider({ provider: 'browserbase' }, { secrets });
-    expect(provider).toBeInstanceOf(BrowserBaseProvider);
+    const originalFetch = globalThis.fetch;
+    let request: RequestInit | undefined;
+    // @ts-expect-error minimal mock
+    globalThis.fetch = async (_url: string, init?: RequestInit) => {
+      request = init;
+      return Response.json({ id: 'session', status: 'RUNNING', connectUrl: 'wss://bb.test/' });
+    };
+    try {
+      await createProvider({ provider: 'browserbase' }, { secrets }).createSession();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    expect(new Headers(request?.headers).get('X-BB-API-Key')).toBe('secret-key');
+    expect(JSON.parse(String(request?.body))).toMatchObject({ projectId: 'project-1' });
   });
 
-  test('explicit apiKey wins and requires no secrets port', () => {
-    const provider = createProvider({ provider: 'browserless', apiKey: 'explicit' });
-    expect(provider.name).toBe('browserless');
+  test('explicit apiKey wins and requires no secrets port', async () => {
+    const options = { provider: 'browserless', apiKey: 'explicit' } as const;
+    const secrets = new MemorySecrets({ BROWSERLESS_API_KEY: 'secret-token' });
+    for (const ports of [undefined, { secrets }]) {
+      const { wsUrl } = await createProvider(options, ports).createSession();
+      expect(new URL(wsUrl).searchParams.get('token')).toBe('explicit');
+    }
   });
 
   test('generic provider needs only wsUrl', () => {
