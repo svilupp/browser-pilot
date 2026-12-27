@@ -14,7 +14,9 @@ afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(pause?: 'grant' | 'handback' | 'release' | 'navigation' | 'selector') {
+async function fixture(
+  pause?: 'grant' | 'handback' | 'release' | 'navigation' | 'selector' | 'quiet-cleanup'
+) {
   const dir = mkdtempSync(join(tmpdir(), 'bp-borrow-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const dirSessions = join(dir, '.browser-pilot', 'sessions');
@@ -42,7 +44,7 @@ async function fixture(pause?: 'grant' | 'handback' | 'release' | 'navigation' |
     entered.resolve();
     await finish.promise;
   };
-  const send = (async (method, params) => {
+  const send = (async (method, params, _sessionId, options) => {
     if (method === 'Target.getTargets') return { targetInfos: [target] };
     if (method === 'Page.getFrameTree') {
       if (existsSync(join(dir, 'navigation-wait'))) await checkpoint('navigation');
@@ -52,6 +54,10 @@ async function fixture(pause?: 'grant' | 'handback' | 'release' | 'navigation' |
       if (String(params?.['expression']).includes('borrow-wait-fixture')) {
         await checkpoint('selector');
         return { result: { type: 'boolean', value: false } };
+      }
+      if (String(params?.['expression']).includes('delete globalThis[key]')) {
+        await checkpoint('quiet-cleanup');
+        if ((options?.timeout ?? Infinity) < 300) throw new Error('timed out; outcome unknown');
       }
       if (params?.['expression'] === 'held') {
         entered.resolve();
@@ -180,6 +186,70 @@ for (const [kind, checkpoint, wait, end] of [
     await expect(f.nextBorrow()).resolves.toMatchObject({ ok: true });
   }, 10000);
 }
+
+test('standalone waits reject once the lease is revoked', async () => {
+  const f = await fixture();
+  const child = f.run(`
+    ${raw}
+    const loan = await borrowNamedSession({ session: 'test', targetPolicy: 'selected' });
+    const cdp = loan.page.cdpClient;
+    const { operationId } = await cdp.send('daemon.beginOperation', undefined, null);
+    await cdp.send('daemon.endOperation', { operationId, uncertain: true }, null);
+    const errors = [];
+    for (const wait of ['waitForNetworkIdle', 'waitForNavigation', 'waitForReady'])
+      errors.push(await loan.page[wait]({ timeout: 900, idleTime: 50 }).then(String, e => e.message));
+    await loan.detach().catch(() => {});
+    console.log(JSON.stringify(errors));
+  `);
+  const revoked = expect.stringContaining('session_busy');
+  expect(await child.result).toEqual([revoked, revoked, revoked]);
+}, 10000);
+
+test('a signal shared by the borrow and a wait keeps its abort reason', async () => {
+  const f = await fixture('navigation');
+  const child = f.run(`
+    ${raw}
+    import { writeFileSync } from 'node:fs';
+    const cancel = new AbortController();
+    const loan = await borrowNamedSession({
+      session: 'test', targetPolicy: 'selected', signal: cancel.signal,
+    });
+    process.once('SIGINT', () => cancel.abort());
+    writeFileSync(process.env.HOME + '/navigation-wait', '');
+    const name = await loan.page
+      .waitForNavigation({ timeout: 4000, signal: cancel.signal })
+      .then(String, error => error.name);
+    await loan.detach();
+    console.log(JSON.stringify(name));
+  `);
+  await f.entered;
+  child.proc.kill('SIGINT');
+  await Bun.sleep(60);
+  f.finish();
+  expect(await child.result).toBe('AbortError');
+}, 10000);
+
+test('DOM-quiet cleanup outlasts a busy page without quarantining the session', async () => {
+  const f = await fixture('quiet-cleanup');
+  const child = f.run(`
+    ${raw}
+    const cancel = new AbortController();
+    const loan = await borrowNamedSession({
+      session: 'test', targetPolicy: 'selected', signal: cancel.signal,
+    });
+    setTimeout(() => cancel.abort(), 100);
+    const ready = await loan.page
+      .waitForReady({ domQuietForMs: 3000, optional: true, timeout: 4000 })
+      .catch(() => false);
+    const cleaned = await loan.detach().then(() => true, () => false);
+    console.log(JSON.stringify({ ready, cleaned }));
+  `);
+  await f.entered;
+  await Bun.sleep(300);
+  f.finish();
+  expect(await child.result).toEqual({ ready: false, cleaned: true });
+  await expect(f.nextBorrow()).resolves.toMatchObject({ ok: true });
+}, 10000);
 
 test('abort keeps a click with a nested navigation wait fenced', async () => {
   const f = await fixture('navigation');

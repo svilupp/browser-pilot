@@ -51,11 +51,12 @@ async function withObservationSignal(
   observationSignal: AbortSignal,
   wait: (signal: AbortSignal) => unknown
 ): Promise<unknown> {
+  // One signal may end both the borrow and the wait. Keep the caller's reason.
+  if (signal?.aborted) return wait(signal);
   if (!signal || observationSignal.aborted) return wait(observationSignal);
-  if (signal.aborted) return wait(signal);
 
   const combined = new AbortController();
-  const endObservation = () => combined.abort(observationSignal.reason);
+  const endObservation = () => combined.abort((signal.aborted ? signal : observationSignal).reason);
   const cancelWait = () => combined.abort(signal.reason);
   observationSignal.addEventListener('abort', endObservation, { once: true });
   signal.addEventListener('abort', cancelWait, { once: true });
@@ -97,6 +98,13 @@ export function withOwnerOperations<T extends object>(
           if (observationSignal && optionIndex !== undefined) {
             const options = args[optionIndex] as WaitForReadyOptions | undefined;
             if (key !== 'waitForReady' || !hasReadinessPredicate(options)) {
+              // Confirm the lease first: these waits treat failed reads as an unmet condition.
+              const { operationId } = await cdp.send<{ operationId: string }>(
+                'daemon.beginOperation',
+                undefined,
+                null
+              );
+              await cdp.send('daemon.endOperation', { operationId, uncertain: false }, null);
               // Standalone waits stop locally. The daemon still drains each admitted CDP read.
               // Calls within an action use the original Page and keep the action's fence.
               return withObservationSignal(options?.signal, observationSignal, (signal) => {

@@ -880,7 +880,8 @@ async function clearDomQuietState(cdp: CDPClient, key: string, contextId?: numbe
   };
   if (contextId !== undefined) params['contextId'] = contextId;
   try {
-    await cdp.send('Runtime.evaluate', params, undefined, { timeout: DEFAULT_POLL_INTERVAL_MS });
+    // Nothing awaits this. A short timeout on a busy page would quarantine a borrowed session.
+    await cdp.send('Runtime.evaluate', params);
   } catch {}
 }
 
