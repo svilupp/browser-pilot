@@ -113,12 +113,12 @@ Options:
   --version             Print CLI version
 
 Environment (flags win; switches accept 1 or true; *_MS is milliseconds):
-  Variable                         Default   Purpose
-  BROWSER_PILOT_AUTH               unset     Saved login for connect, like --auth
-  BROWSER_PILOT_DAEMON_TIMEOUT_MS  500/1000/30000  Wait for daemon connection/lease/health ping; set 15000 on
-                                             loaded machines if either times out
-  BROWSER_PILOT_NO_DAEMON          off       Connect directly, like --no-daemon (CI)
-  BROWSER_PILOT_NO_DOTENV          off       Skip .env loading (Node only; Bun loads its own)
+  Variable                         Default         Purpose
+  BROWSER_PILOT_AUTH               unset           Saved login for connect, like --auth
+  BROWSER_PILOT_DAEMON_TIMEOUT_MS  500/1000/30000  Daemon connection, lease and health ping waits
+                                                   Try 15000 on loaded machines
+  BROWSER_PILOT_NO_DAEMON          off             Connect directly, like --no-daemon (CI)
+  BROWSER_PILOT_NO_DOTENV          off             Skip .env loading (Node only; Bun loads its own)
 
   Credentials keep their provider's names:
   BROWSERBASE_API_KEY, BROWSERBASE_PROJECT_ID, BROWSER_USE_API_KEY,

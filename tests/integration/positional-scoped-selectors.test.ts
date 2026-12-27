@@ -119,6 +119,49 @@ describe('positional + scoped special selectors (real Chrome)', () => {
     expect(await page.click('role:button:Save', { timeout: 1000 })).toBe(true);
   });
 
+  for (const selector of ['role:button:', 'text:']) {
+    test(`${selector} can match a visible substring when the full name is hidden`, async () => {
+      const { page, baseUrl } = ctx.get();
+      await page.goto(`${baseUrl}/basic.html`);
+      await page.evaluate(`document.body.innerHTML = '<div id="names"><button hidden>Save</button>' +
+        '<button id="visible">Save changes</button></div>';
+        document.body.onclick = event => document.body.dataset.clicked = event.target.id`);
+      const query = `within(#names) ${selector}Save`;
+      expect(await page.elementState(query)).toMatchObject({ count: 1, visible: false });
+      const visible = await page.waitFor(query, { optional: true, timeout: 500 });
+      const clicked = await page.click(query, { optional: true, timeout: 1000 });
+      const target = await page.evaluate<string | null>('document.body.dataset.clicked ?? null');
+      expect({ visible, clicked, target }).toEqual({
+        visible: true,
+        clicked: true,
+        target: 'visible',
+      });
+    });
+
+    test(`${selector} non-exact positional queries count substrings in DOM order`, async () => {
+      const { page, baseUrl } = ctx.get();
+      await page.goto(`${baseUrl}/basic.html`);
+      await page.evaluate(`document.body.innerHTML = '<div id="names"><button>Save changes</button>' +
+        '<button id="second">Save draft</button><button>Save</button><button id="last">Save</button></div>';
+        document.body.onclick = event => document.body.dataset.clicked = event.target.id`);
+      const query = `within(#names) ${selector}Save[2]`;
+      const inspected = await page.elementState(query);
+      const text = await page.text(query);
+      const clicked = await page.click(query, { timeout: 1000 });
+      const target = await page.evaluate<string>('document.body.dataset.clicked');
+
+      expect(await page.click(`within(#names) ${selector}=Save[2]`, { timeout: 1000 })).toBe(true);
+      expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('last');
+      expect({ count: inspected.count, inspected: inspected.text, text, clicked, target }).toEqual({
+        count: 1,
+        inspected: 'Save draft',
+        text: 'Save draft',
+        clicked: true,
+        target: 'second',
+      });
+    });
+  }
+
   test('resolveAll with testIdAttributes emits a unique [data-cmd] candidate that resolves', async () => {
     const { page, baseUrl } = ctx.get();
     await withRetry(async () => {

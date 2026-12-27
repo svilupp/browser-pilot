@@ -14,7 +14,7 @@ afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(pause?: 'grant' | 'release') {
+async function fixture(pause?: 'grant' | 'handback' | 'release') {
   const dir = mkdtempSync(join(tmpdir(), 'bp-borrow-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const dirSessions = join(dir, '.browser-pilot', 'sessions');
@@ -68,7 +68,10 @@ async function fixture(pause?: 'grant' | 'release') {
       await checkpoint('grant');
       return 0;
     },
-    handback: async () => 1,
+    async handback() {
+      await checkpoint('handback');
+      return 1;
+    },
     ownerActions: {
       rawAllowed: true,
       async revoke() {
@@ -163,22 +166,87 @@ test('signal, handback and detach share cleanup and drain the admitted page oper
   await expect(f.nextBorrow()).resolves.toMatchObject({ ok: true });
 }, 10000);
 
-test('detach hard-disconnects a hung operation within the cleanup grace period', async () => {
+test('voluntary handback allows a daemon reply after 1.5 seconds', async () => {
+  const f = await fixture('handback');
+  const child = f.run(`
+    ${raw}
+    const loan = await borrowNamedSession({ session: 'test', targetPolicy: 'selected' });
+    try {
+      const receipt = await loan.handback({ targetId: 'tab' });
+      console.log(JSON.stringify({ confirmed: receipt.confirmed, revision: receipt.bindingRevision }));
+    } finally {
+      await loan.detach();
+    }
+  `);
+  await f.entered;
+  await Bun.sleep(1500);
+  f.finish();
+  expect(await child.result).toEqual({ confirmed: true, revision: 1 });
+  await expect(f.nextBorrow()).resolves.toMatchObject({ ok: true });
+}, 10000);
+
+for (const trigger of ['abort', 'deadline'] as const) {
+  test(`${trigger} starts the grace period during a voluntary handback`, async () => {
+    const f = await fixture('handback');
+    const child = f.run(`
+      ${raw}
+      const cancel = new AbortController();
+      const grace = 100;
+      const deadline = ${trigger === 'deadline' ? 'Date.now() + 2000' : 'undefined'};
+      let cancelledAt = deadline;
+      process.once('SIGINT', () => {
+        cancelledAt = Date.now();
+        cancel.abort();
+      });
+      const loan = await borrowNamedSession({
+        session: 'test', targetPolicy: 'selected', signal: cancel.signal, deadline, cleanupGraceMs: grace,
+      });
+      const confirmed = await loan.handback({ targetId: 'tab' }).then(() => true, () => false);
+      await loan.detach();
+      const elapsed = Date.now() - cancelledAt;
+      console.log(JSON.stringify({
+        confirmed,
+        disconnected: !loan.browser.isConnected,
+        withinGrace: elapsed >= grace - 20 && elapsed < grace + 500,
+      }));
+    `);
+    await f.entered;
+    await Bun.sleep(250);
+    expect(child.proc.exitCode).toBeNull();
+    if (trigger === 'abort') child.proc.kill('SIGINT');
+    expect(
+      await Promise.race([
+        child.result,
+        Bun.sleep(trigger === 'abort' ? 800 : 2700).then(() => 'unsettled'),
+      ])
+    ).toEqual({ confirmed: false, disconnected: true, withinGrace: true });
+  }, 10000);
+}
+
+test('cancelled detach hard-disconnects a hung operation within the cleanup grace period', async () => {
   const f = await fixture();
   const child = f.run(`
     ${raw}
-    const loan = await borrowNamedSession({ session: 'test', targetPolicy: 'selected', cleanupGraceMs: 100 });
+    const cancel = new AbortController();
+    const loan = await borrowNamedSession({
+      session: 'test', targetPolicy: 'selected', signal: cancel.signal, cleanupGraceMs: 100,
+    });
+    const interrupted = Promise.withResolvers();
+    process.once('SIGINT', () => interrupted.resolve());
     loan.page.evaluate('held').catch(() => {});
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await interrupted.promise;
     const started = Date.now();
+    const detached = loan.detach();
+    cancel.abort();
     const settled = await Promise.race([
-      loan.detach().then(() => true),
+      detached.then(() => true),
       new Promise(resolve => setTimeout(() => resolve(false), 500)),
     ]);
     console.log(JSON.stringify({ settled, disconnected: !loan.browser.isConnected, elapsed: Date.now() - started }));
     process.exit(0);
   `);
   await f.entered;
+  child.proc.kill('SIGINT');
   expect(await child.result).toMatchObject({
     settled: true,
     disconnected: true,
@@ -212,11 +280,16 @@ test('the hard disconnect remains armed while release is pending', async () => {
   const f = await fixture('release');
   const child = f.run(`
     ${raw}
-    const loan = await borrowNamedSession({ session: 'test', targetPolicy: 'selected', cleanupGraceMs: 100 });
+    const cancel = new AbortController();
+    process.once('SIGINT', () => cancel.abort());
+    const loan = await borrowNamedSession({
+      session: 'test', targetPolicy: 'selected', signal: cancel.signal, cleanupGraceMs: 100,
+    });
     await loan.detach();
     console.log(JSON.stringify({ disconnected: !loan.browser.isConnected }));
   `);
   await f.entered;
+  child.proc.kill('SIGINT');
   expect(await Promise.race([child.result, Bun.sleep(500).then(() => 'unsettled')])).toEqual({
     disconnected: true,
   });

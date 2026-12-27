@@ -427,25 +427,28 @@ function bpContains(parent, node) {
   return false;
 }
 
-function bpPreferredNameMatches(elements, query, exact) {
+function bpNameMatches(elements, query, exact, preferFullName) {
   const needle = bpNormalizeSpace(query).toLowerCase();
   if (!needle && !exact) return elements;
   const full = [];
-  const partial = [];
+  const matches = [];
   for (const element of elements) {
     const name = bpNormalizeSpace(bpAccessibleName(element)).toLowerCase();
-    if (name === needle) full.push(element);
-    else if (!exact && name.includes(needle)) partial.push(element);
+    const fullName = name === needle;
+    if (preferFullName && fullName) full.push(element);
+    if (fullName || (!exact && name.includes(needle))) matches.push(element);
   }
-  return exact || full.length ? full : partial;
+  return full.length ? full : matches;
 }
 
 function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacityZero) {
   const elements = bpCollectDescendants(root).filter(element =>
-    !locator.role || bpInferRole(element) === locator.role
+    (!locator.role || bpInferRole(element) === locator.role) &&
+    (includeHidden || bpIsVisible(element, allowOpacityZero))
   );
-  const candidates = bpPreferredNameMatches(elements, locator.name || locator.query, locator.exact)
-    .filter(element => includeHidden || bpIsVisible(element, allowOpacityZero));
+  const candidates = bpNameMatches(
+    elements, locator.name || locator.query, locator.exact, locator.index === undefined
+  );
   if (!locator.query || !controlsOnly || locator.index !== undefined) return candidates;
   const controls = candidates.filter(element => bpIsInteractive(bpInferRole(element), element));
   if (controls.length) return controls;
@@ -460,8 +463,8 @@ function bpMatchSpecial(root, locator, includeHidden, controlsOnly, allowOpacity
 function bpFindByText(query, exact, includeHidden, index, scopeSelector) {
   var elements = bpCandidateElements(scopeSelector);
   if (!elements || !bpNormalizeSpace(query)) return null;
-  const matches = bpPreferredNameMatches(elements, query, exact)
-    .filter(element => includeHidden || bpIsVisible(element));
+  const eligible = elements.filter(element => includeHidden || bpIsVisible(element));
+  const matches = bpNameMatches(eligible, query, exact, !index);
 
   // Positional query (1-based): return the Nth match in DOM order, no scoring.
   if (index) return matches[index - 1] || null;
@@ -490,8 +493,10 @@ function bpFindByRole(role, name, includeHidden, index, scopeSelector, exact) {
   var elements = bpCandidateElements(scopeSelector);
   if (!elements) return null;
 
-  const matches = bpPreferredNameMatches(elements.filter(el => bpInferRole(el) === targetRole), name, exact)
-    .filter(element => includeHidden || bpIsVisible(element));
+  const eligible = elements.filter(el =>
+    bpInferRole(el) === targetRole && (includeHidden || bpIsVisible(el))
+  );
+  const matches = bpNameMatches(eligible, name, exact, !index);
   if (index) return matches[index - 1] || null;
   return matches.find(el => bpAccessibleName(el)) || matches[0] || null;
 }

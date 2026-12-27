@@ -12,7 +12,7 @@ export interface NamedSessionOptions {
   recovery?: 'never';
   signal?: AbortSignal;
   deadline?: number;
-  /** Time to drain and release the lease before disconnecting. Defaults to 1000 ms. */
+  /** Time to drain and release after abort or deadline expiry. Defaults to 1000 ms. */
   cleanupGraceMs?: number;
 }
 export interface NamedSessionHandback {

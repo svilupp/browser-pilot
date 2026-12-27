@@ -1,4 +1,4 @@
-import type { CDPClient } from '../../cdp/client.ts';
+import { type CDPClient, DEFAULT_CDP_COMMAND_TIMEOUT_MS } from '../../cdp/client.ts';
 import { MAX_TIMER_MS, now, scheduleDeadline } from '../../runtime/clock.ts';
 import type { NamedSessionHandback, NamedSessionOptions } from './named-session.ts';
 
@@ -22,10 +22,20 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
   let returnedTarget: string | undefined;
   let receipt: Promise<NamedSessionHandback> | undefined;
   let releasing = false;
+  let cleanupDeadline: number | undefined;
+  let rearmCleanup: (() => void) | undefined;
 
   const expire = () => {
-    if (!cdp) acquisition.abort();
-    else void detach().catch(() => {});
+    if (!cdp) {
+      acquisition.abort();
+      return;
+    }
+    const graceDeadline = Math.min(now(), options.deadline ?? Infinity) + grace;
+    if (cleanupDeadline === undefined || graceDeadline < cleanupDeadline) {
+      cleanupDeadline = graceDeadline;
+      rearmCleanup?.();
+    }
+    void detach().catch(() => {});
   };
   const stopDeadline = scheduleDeadline(options.deadline, expire);
   options.signal?.addEventListener('abort', expire, { once: true });
@@ -38,12 +48,17 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
   function detach(): Promise<void> {
     cleanup ??= (async () => {
       let forced = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let stopCleanupTimer: (() => void) | undefined;
+      cleanupDeadline ??= now() + DEFAULT_CDP_COMMAND_TIMEOUT_MS;
       const limit = new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          forced = true;
-          resolve();
-        }, grace);
+        rearmCleanup = () => {
+          stopCleanupTimer?.();
+          stopCleanupTimer = scheduleDeadline(cleanupDeadline, () => {
+            forced = true;
+            resolve();
+          });
+        };
+        rearmCleanup();
       });
       async function release() {
         await ready;
@@ -63,7 +78,8 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
       try {
         await Promise.race([release(), limit]);
       } finally {
-        clearTimeout(timer);
+        rearmCleanup = undefined;
+        stopCleanupTimer?.();
         stopWatching();
         if (disconnect) await disconnect();
         else await cdp?.close();
@@ -77,7 +93,7 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
     graceMs: grace,
     acquired(client: CDPClient) {
       cdp = client;
-      if (acquisition.signal.aborted) void detach().catch(() => {});
+      if (acquisition.signal.aborted) expire();
     },
     initialized(close?: () => Promise<void>) {
       if (close) disconnect = close;
@@ -106,7 +122,7 @@ export function createBorrowLifetime(options: NamedSessionOptions) {
         await receipt;
         throw error;
       }
-      if (!receipt) throw new Error('Owner handback did not complete within cleanup grace');
+      if (!receipt) throw new Error('Owner handback did not complete before cleanup timed out');
       return await receipt;
     },
     detach,
