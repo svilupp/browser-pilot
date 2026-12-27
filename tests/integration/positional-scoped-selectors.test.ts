@@ -70,6 +70,55 @@ describe('positional + scoped special selectors (real Chrome)', () => {
     });
   }, 30000);
 
+  for (const name of ['Save', 'Remove', 'Paid', 'Item 10']) {
+    test(`role name ${name} resolves to the full match`, async () => {
+      const { page, baseUrl } = ctx.get();
+      await page.goto(`${baseUrl}/basic.html`);
+      const longer = name === 'Item 10' ? 'Item 100' : `${name} as draft`;
+      await page.evaluate(
+        `document.body.innerHTML = ${JSON.stringify(
+          `<button id="partial">${longer}</button><button id="exact">${name}</button>`
+        )}; document.body.onclick = event => document.body.dataset.clicked = event.target.id`
+      );
+      expect(await page.click(`role:button:${name}`, { timeout: 1000 })).toBe(true);
+      expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('exact');
+      expect(await page.elementState(`role:button:${name}`)).toMatchObject({
+        count: 1,
+        text: name,
+      });
+    });
+  }
+
+  test('duplicate exact names remain ambiguous', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/basic.html`);
+    await page.evaluate(
+      `document.body.innerHTML = '<button>Save as draft</button><button>Save</button><button>Save</button>'`
+    );
+    await expect(page.click('role:button:Save', { timeout: 1000 })).rejects.toThrow(
+      /more than one/
+    );
+  });
+
+  test('a disabled exact name never falls through to an enabled substring', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/basic.html`);
+    await page.evaluate(`document.body.innerHTML = '<button>Save as draft</button><button disabled>Save</button>';
+      document.body.onclick = () => document.body.dataset.clicked = 'true'`);
+    await expect(page.click('role:button:Save', { timeout: 1000 })).rejects.toThrow(/disabled/i);
+    expect(await page.evaluate('document.body.dataset.clicked ?? null')).toBeNull();
+  });
+
+  test('the exact role form refuses substrings, while the plain form still accepts a unique substring', async () => {
+    const { page, baseUrl } = ctx.get();
+    await page.goto(`${baseUrl}/basic.html`);
+    await page.evaluate(`document.body.innerHTML = '<button>Save and send</button>'`);
+    expect(await page.click('role:button:=Save', { optional: true, timeout: 300 })).toBe(false);
+    expect(await page.elementState('role:button:=Save')).toMatchObject({ count: 0 });
+    expect(await page.click('role:button:="Save  and send"', { timeout: 1000 })).toBe(true);
+    expect(await page.click('role:button:Save', { timeout: 1000 })).toBe(true);
+  });
+
   test('resolveAll with testIdAttributes emits a unique [data-cmd] candidate that resolves', async () => {
     const { page, baseUrl } = ctx.get();
     await withRetry(async () => {

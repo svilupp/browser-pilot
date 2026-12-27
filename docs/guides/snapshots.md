@@ -34,6 +34,7 @@ interface PageSnapshot {
   interactiveElements: InteractiveElement[];
   refRevision?: number;
   removedRefs?: string[];
+  structuralRefsTruncated?: boolean;
   text: string;
 }
 
@@ -143,6 +144,17 @@ Use `ref:e9` only in the session and document that issued it. A snapshot can omi
 Start a fresh named session when upgrading from an older allocator or rolling back. Discard old snapshot output. A matching URL alone cannot establish that the document and node are still the same. Reconcile any uncertain write before continuing.
 
 Check `node.ref` before indexing a structural tree node. Use `refRevision` to identify the published capture and `removedRefs` to discard retired entries. When Chrome reports an active modal, the default snapshot limits choices to that dialog.
+
+Snapshots allocate up to 65,536 interactive refs and a separate 4,096 structural refs.
+`structuralRefsTruncated` is `true` when structural nodes remain in the tree without
+refs because their budget was reached. Interactive overflow rejects the capture
+before publishing a new revision. Navigation in an unrelated child frame leaves
+main-page refs usable. Navigation in the selected frame or an ancestor invalidates
+refs, including same-document navigation.
+
+When a saved map exceeds 4,096 refs, a 0.10 CLI can read the allocator's high-water
+mark. To use refs with that CLI, take a fresh snapshot with it. Keep snapshot
+output paired with the CLI that produced it when switching versions.
 
 For a strict action, pair the ref with a unique CSS scope keyed to the intended record. The scope is required even when a ref appears alongside CSS alternatives. Browser Pilot checks that the ref belongs to that scope when resolving the target and again before input. This protects writes when a virtualized list reuses the same control for another record.
 

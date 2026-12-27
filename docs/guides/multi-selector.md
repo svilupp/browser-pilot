@@ -60,6 +60,12 @@ The CSS container must be unique. Scope by a record key that still identifies th
 
 A page can change the target between mouse press and release. If Browser Pilot cancels a press, `mouseCanceled` in the action receipt records pointer cleanup. A handler for `pointerdown` or `mousedown` may already have run. Check the record before deciding whether to try again.
 
+Named `role:` and `text:` selectors prefer full names after collapsing whitespace and
+ignoring case. When a full match exists, it takes precedence before actionability
+checks. For example, `role:button:Save` reports that an exact Save button is disabled
+even if Save as draft is enabled. Multiple eligible full matches remain ambiguous.
+Use `role:button:=Save` or `text:=Save` to require the full name.
+
 ## Best Practices
 
 ### 1. Order by Specificity

@@ -511,23 +511,28 @@ export async function ensureActionable(
   const timeout = options?.timeout ?? 30000;
   const start = clockNow();
   let attempt = 0;
+  let result = await runChecks(cdp, objectId, checks, options);
 
-  while (true) {
-    const result = await runChecks(cdp, objectId, checks, options);
-    if (result.actionable) return;
-
-    if (clockNow() - start >= timeout) {
-      throw new ActionabilityError(
-        `Element not actionable: ${result.reason}`,
-        result.failureType,
-        result.coveringElement,
-        result.hitElement,
-        result.pointerEvents
-      );
-    }
-
+  while (!result.actionable && clockNow() - start < timeout) {
     const delay = attempt < BACKOFF.length ? (BACKOFF[attempt] ?? 0) : 500;
     if (delay > 0) await sleep(delay);
     attempt++;
+    if (clockNow() - start >= timeout) break;
+    try {
+      result = await runChecks(cdp, objectId, checks, options);
+    } catch (error) {
+      // Page budgets include target resolution, which precedes these checks.
+      if (!(error instanceof Error) || error.message !== 'Action deadline exceeded before dispatch')
+        throw error;
+      break;
+    }
   }
+  if (result.actionable) return;
+  throw new ActionabilityError(
+    `Element not actionable: ${result.reason}`,
+    result.failureType,
+    result.coveringElement,
+    result.hitElement,
+    result.pointerEvents
+  );
 }

@@ -1,6 +1,8 @@
 import { isRecord } from '../utils/json.ts';
 
-const MAX_SNAPSHOT_REFS = 4096;
+const MAX_STRUCTURAL_REFS = 4096;
+const MAX_INTERACTIVE_REFS = 65_536;
+const LEGACY_REF_LIMIT = 4096;
 
 export interface RefBinding {
   backendNodeId: number;
@@ -23,12 +25,14 @@ export interface SnapshotRefCapture {
   discardPrevious: boolean;
   retiredRefs?: ReadonlySet<string>;
   nodes: Array<RefBinding & { nodeId: string }>;
+  structuralNodes?: SnapshotRefCapture['nodes'];
 }
 
 export interface SnapshotRefPublication {
   state: SnapshotRefState;
   refs: Map<string, string>;
   removedRefs: string[];
+  structuralRefsTruncated: boolean;
 }
 
 export interface SnapshotRefStore {
@@ -72,7 +76,7 @@ export function isSnapshotRefState(value: unknown): value is SnapshotRefState {
   }
   const bindings = Object.entries(entries);
   return (
-    bindings.length <= MAX_SNAPSHOT_REFS &&
+    bindings.length <= MAX_INTERACTIVE_REFS + MAX_STRUCTURAL_REFS &&
     (bindings.length === 0 || typeof document === 'string') &&
     bindings.every(([ref, entry]) => {
       const id = refNumber(ref);
@@ -88,6 +92,25 @@ export function isSnapshotRefState(value: unknown): value is SnapshotRefState {
       );
     })
   );
+}
+
+export function encodeSnapshotRefState(state: SnapshotRefState | undefined) {
+  if (!state || Object.keys(state.entries).length <= LEGACY_REF_LIMIT) return state;
+  // Keep the allocator header readable by 0.10 so it never starts renumbering at e1.
+  return { ...state, entries: {}, extendedEntries: state.entries };
+}
+
+export function decodeSnapshotRefState(value: unknown): SnapshotRefState | undefined {
+  if (!isRecord(value)) return undefined;
+  const { extendedEntries, ...state } = value;
+  if (!isSnapshotRefState(state)) return undefined;
+  // Old clients invalidate the document or replace entries whenever they change refs.
+  if (state.document && Object.keys(state.entries).length === 0 && extendedEntries !== undefined) {
+    const extended = { ...state, entries: extendedEntries };
+    if (!isSnapshotRefState(extended)) return invalidateSnapshotRefState(state);
+    return extended;
+  }
+  return state;
 }
 
 function bindingKey({ backendNodeId, role, name }: RefBinding): string {
@@ -113,23 +136,34 @@ export function allocateSnapshotRefs(
   const refs = new Map<string, string>();
   const assigned = new Map<string, string>();
   const entries: SnapshotRefState['entries'] = {};
-  for (const { nodeId, ...binding } of capture.nodes) {
-    const key = bindingKey(binding);
-    let ref = assigned.get(key);
-    if (ref === undefined) {
-      if (assigned.size === MAX_SNAPSHOT_REFS) continue;
-      ref = reusable.get(key);
+  function allocate(nodes: SnapshotRefCapture['nodes'], limit: number): boolean {
+    let truncated = false;
+    const start = assigned.size;
+    for (const { nodeId, ...binding } of nodes) {
+      const key = bindingKey(binding);
+      let ref = assigned.get(key);
       if (ref === undefined) {
-        if (highWater === Number.MAX_SAFE_INTEGER) {
-          throw new Error('Snapshot ref allocator exhausted. Start a fresh session.');
+        if (assigned.size - start === limit) {
+          truncated = true;
+          continue;
         }
-        ref = `e${++highWater}`;
+        ref = reusable.get(key);
+        if (ref === undefined) {
+          if (highWater === Number.MAX_SAFE_INTEGER) {
+            throw new Error('Snapshot ref allocator exhausted. Start a fresh session.');
+          }
+          ref = `e${++highWater}`;
+        }
+        entries[ref] = binding;
+        assigned.set(key, ref);
       }
-      entries[ref] = binding;
-      assigned.set(key, ref);
+      refs.set(nodeId, ref);
     }
-    refs.set(nodeId, ref);
+    return truncated;
   }
+  if (allocate(capture.nodes, MAX_INTERACTIVE_REFS))
+    throw new Error('Snapshot exceeds the limit of 65,536 interactive refs.');
+  const structuralRefsTruncated = allocate(capture.structuralNodes ?? [], MAX_STRUCTURAL_REFS);
 
   return {
     state: {
@@ -141,5 +175,6 @@ export function allocateSnapshotRefs(
     },
     refs,
     removedRefs: Object.keys(previous.entries).filter((ref) => !Object.hasOwn(entries, ref)),
+    structuralRefsTruncated,
   };
 }

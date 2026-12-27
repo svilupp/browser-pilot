@@ -3,6 +3,7 @@ import {
   allocateSnapshotRefs,
   emptySnapshotRefState,
   invalidateSnapshotRefState,
+  isSnapshotRefState,
   type SnapshotRefCapture,
 } from '../../src/browser/refs.ts';
 
@@ -37,23 +38,56 @@ test('refs are only reused for the same document, backend node and semantics', (
   expect(recaptured.refs.get('ax-1')).toBe('e4');
 });
 
-test('an evicted node gets a new ref when it returns to the active map', () => {
-  const nodes = Array.from({ length: 4097 }, (_, i) => ({
-    nodeId: String(i),
-    backendNodeId: i + 1,
-    role: 'button',
-    name: String(i),
+function refNodes(count: number, role: string, offset = 0): SnapshotRefCapture['nodes'] {
+  return Array.from({ length: count }, (_, i) => ({
+    nodeId: String(i + offset),
+    backendNodeId: i + offset + 1,
+    role,
+    name: String(i + offset),
   }));
-  const first = allocateSnapshotRefs(emptySnapshotRefState(), capture(nodes));
-  expect(Object.keys(first.state.entries)).toHaveLength(4096);
+}
+
+test('structural refs have their own budget and evicted refs are never reused', () => {
+  const nodes = refNodes(4097, 'heading');
+  const controls = refNodes(5000, 'button', 4097);
+  const first = allocateSnapshotRefs(emptySnapshotRefState(), {
+    ...capture(controls),
+    structuralNodes: nodes,
+  });
+  expect(isSnapshotRefState(first.state)).toBe(true);
+  expect(first.structuralRefsTruncated).toBe(true);
+  expect(Object.keys(first.state.entries)).toHaveLength(9096);
+  expect(first.refs.get('9096')).toBe('e5000');
   expect(first.refs.get('4096')).toBeUndefined();
 
-  const shifted = allocateSnapshotRefs(first.state, capture(nodes.slice(1)));
-  expect(shifted.removedRefs).toEqual(['e1']);
-  expect(shifted.refs.get('1')).toBe('e2');
-  expect(shifted.refs.get('4096')).toBe('e4097');
+  const shifted = allocateSnapshotRefs(first.state, {
+    ...capture(controls),
+    structuralNodes: nodes.slice(1),
+  });
+  expect(shifted.structuralRefsTruncated).toBe(false);
+  expect(shifted.removedRefs).toEqual(['e5001']);
+  expect(shifted.refs.get('1')).toBe('e5002');
+  expect(shifted.refs.get('4096')).toBe('e9097');
 
-  const returned = allocateSnapshotRefs(shifted.state, capture(nodes.slice(0, 1)));
-  expect(returned.refs.get('0')).toBe('e4098');
+  const returned = allocateSnapshotRefs(shifted.state, {
+    ...capture(controls),
+    structuralNodes: nodes.slice(0, 1),
+  });
+  expect(returned.refs.get('0')).toBe('e9098');
   expect(returned.removedRefs).toHaveLength(4096);
+});
+
+test('65,536 interactive refs and 4,096 structural refs fit, and overflow preserves the previous state', () => {
+  const nodes = refNodes(65_537, 'button');
+  const structuralNodes = refNodes(4096, 'heading', nodes.length);
+  const first = allocateSnapshotRefs(emptySnapshotRefState(), {
+    ...capture(nodes.slice(0, -1)),
+    structuralNodes,
+  });
+  expect(first.refs.size).toBe(69_632);
+  expect(isSnapshotRefState(first.state)).toBe(true);
+  expect(() => allocateSnapshotRefs(first.state, capture(nodes))).toThrow(/65,536 interactive/);
+  expect(first.state.highWater).toBe(69_632);
+  expect(first.state.revision).toBe(1);
+  expect(Object.keys(first.state.entries)).toHaveLength(69_632);
 });

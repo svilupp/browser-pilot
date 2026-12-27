@@ -244,6 +244,7 @@ function decodeSnapshot(value: unknown): PageSnapshot {
     timestamp: jsonString,
     refRevision: optionalJson(jsonNumber),
     removedRefs: optionalJson(jsonArray(jsonString)),
+    structuralRefsTruncated: optionalJson(jsonBoolean),
     text: jsonString,
     accessibilityTree: jsonArray(decodeSnapshotNode),
     interactiveElements: jsonArray((item) =>

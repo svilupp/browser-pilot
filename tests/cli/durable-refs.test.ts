@@ -69,7 +69,15 @@ beforeAll(async () => {
   await mkdir(profile);
   harness = await createTestHarness({ userDataDir: profile });
   cleanup.push(() => destroyHarness(harness));
-  fixtures = reliabilityFixtures(new Map(scopes.map((scope) => [`/${scope}`, pageHtml(scope)])));
+  const pages = new Map(scopes.map((scope) => [`/${scope}`, pageHtml(scope)]));
+  pages.set(
+    '/large',
+    Array.from(
+      { length: 5000 },
+      (_, i) => `<button onclick="log.push(${i})">Item ${i + 1}</button>`
+    ).join('')
+  );
+  fixtures = reliabilityFixtures(pages);
   cleanup.push(() => fixtures.server.stop(true));
   fixtures.response.delay = 0;
   const version = await fetch(`http://localhost:${harness.chrome.port}/json/version`);
@@ -79,6 +87,32 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const dispose of cleanup.reverse()) await dispose();
 });
+
+test('a 5,000-button snapshot keeps the last ref clickable across CLI processes', async () => {
+  const dir = join(scratch, 'large');
+  await mkdir(dir);
+  const env = { HOME: dir, TMPDIR: dir, BROWSER_PILOT_NO_DAEMON: '1' };
+  const cli = (command: string, ...args: string[]) =>
+    runCLI([command, '-s', 'large', '--json', ...args], { env });
+  const connected = await runCLI(
+    ['connect', '--provider', 'generic', '--browser-url', wsUrl, '--name', 'large', '--json'],
+    { env }
+  );
+  expect(json(connected)).toMatchObject({ success: true });
+  expect(
+    json<BatchResult>(
+      await cli('exec', JSON.stringify([{ action: 'goto', url: `${fixtures.base}/large` }]))
+    ).success
+  ).toBe(true);
+  const snapshot = json<PageSnapshot>(await cli('snapshot'));
+  expect(snapshot.interactiveElements).toHaveLength(5000);
+  const first = refFor(snapshot, 'Item 1');
+  const last = refFor(snapshot, 'Item 5000');
+  expect(
+    json<BatchResult>(await cli('exec', JSON.stringify([click(first), click(last)]))).success
+  ).toBe(true);
+  expect(json(await cli('eval', 'log'))).toMatchObject({ result: [0, 4999] });
+}, 30000);
 
 test('Page keeps refs through filtered, enriched, delta and diagnostic captures', async () => {
   const page = await harness.browser.newPage(`${fixtures.base}/library`, { background: true });
