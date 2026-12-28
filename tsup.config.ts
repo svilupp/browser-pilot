@@ -63,6 +63,8 @@ export default defineConfig([
     format: ['esm', 'cjs'],
     // Keep module state shared across library subpaths in both module formats.
     splitting: true,
+    // Shim `import.meta.url` in CJS outputs so `require()` can load every subpath.
+    shims: true,
     dts: true,
     target: 'node18',
     define: provenanceDefine,
