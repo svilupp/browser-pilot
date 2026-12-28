@@ -16,6 +16,7 @@
 - `chooseOption` picks only visible options in the named listbox and prefers exact matches.
 - Selecting an option no longer runs inline `onchange` and `oninput` handlers twice in the last fallback.
 - CDP connections no longer break under `bun test` when a test awaits `expect(...).rejects`. An unreadable CDP message now fails the connection.
+- A daemon that fails to start reports the reason instead of a timeout.
 - Stopping a recording or trace keeps the last events.
 - Finding a local browser no longer waits forever when it accepts a request and does not answer.
 - Audio capture records AudioContexts wired between audio setup and the start of a capture, and files played with `new Audio(url).play()`, mixes simultaneous sounds that share a sample rate, and reports media Chrome will not let it record.

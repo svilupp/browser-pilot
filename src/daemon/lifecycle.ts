@@ -20,7 +20,7 @@ function parseSessionRecord(raw: string): Record<string, unknown> | null {
   return isRecord(parsed) ? parsed : null;
 }
 
-let logStream: fs.WriteStream | null = null;
+let logFd: number | null = null;
 
 /**
  * Initialize the daemon log file at ~/.browser-pilot/sessions/{sessionId}/daemon.log
@@ -31,7 +31,8 @@ export function initDaemonLog(sessionDir: string): void {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  logStream = fs.createWriteStream(logPath, { flags: 'a' });
+  // Written synchronously, so the reason for a failed start survives process.exit().
+  logFd = fs.openSync(logPath, 'a');
 }
 
 /**
@@ -41,8 +42,12 @@ export function initDaemonLog(sessionDir: string): void {
 export function daemonLog(level: DaemonLogLevel, message: string): void {
   const entry = `${new Date().toISOString()} [${level.toUpperCase()}] ${message}\n`;
 
-  if (logStream?.writable) {
-    logStream.write(entry);
+  if (logFd !== null) {
+    try {
+      fs.writeSync(logFd, entry);
+    } catch {
+      // A full disk must not stop the daemon.
+    }
   }
 
   // Also write to stderr for development / process manager capture
@@ -55,9 +60,9 @@ export function daemonLog(level: DaemonLogLevel, message: string): void {
  * Close the daemon log stream.
  */
 export function closeDaemonLog(): void {
-  if (logStream) {
-    logStream.end();
-    logStream = null;
+  if (logFd !== null) {
+    fs.closeSync(logFd);
+    logFd = null;
   }
 }
 

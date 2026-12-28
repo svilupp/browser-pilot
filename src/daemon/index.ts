@@ -577,4 +577,7 @@ async function main(): Promise<void> {
 }
 
 // Run
-void main();
+main().catch((error: unknown) => {
+  daemonLog('error', `Daemon failed to start: ${String(error)}`);
+  process.exit(1);
+});

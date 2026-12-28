@@ -25,7 +25,9 @@ describe('CLI provider lifecycle', () => {
         mock.module('./src/cli/daemon-spawn.ts', () => ({
           ...daemonSpawn,
           spawnDaemon: () => { throw new Error('scripted daemon failure'); },
-          waitForDaemonReady: async () => false,
+          waitForDaemonReady: async () => {
+            throw new Error('Daemon did not become ready');
+          },
         }));
         if (scenario === 'setup-pending-record-failed') {
           const sessionModule = await import('./src/cli/session.ts');
