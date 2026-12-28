@@ -214,6 +214,13 @@ describe('outcome conditions', () => {
       'unsafe_to_retry',
     ],
     [
+      'changed text revealed by removing the first match in a scope',
+      `<div id="order">${rows}</div>`,
+      "document.querySelector('#first').remove()",
+      { kind: 'textChanges', scope: { selector: '#order' }, selector: 'p' },
+      'unsafe_to_retry',
+    ],
+    [
       'cleared inline text',
       '<span id="status">Pending</span>',
       "document.querySelector('#status').textContent = ''",
@@ -302,6 +309,12 @@ describe('outcome conditions', () => {
     [
       'selected tab',
       { kind: 'selectedTab', selector: ['#missing', '#tab'], name: 'Billing' },
+      'success',
+      '#tab',
+    ],
+    [
+      'selected tab after an unreadable selector',
+      { kind: 'selectedTab', selector: ['ref:e999', '#tab'], name: 'Billing' },
       'success',
       '#tab',
     ],

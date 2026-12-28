@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { evaluateOutcome } from '../../src/actions/conditions.ts';
+import { type NetworkWindow, pageObservation } from '../../src/actions/network-tracker.ts';
 import { prepareObservation } from '../../src/actions/observation.ts';
 import type { Page } from '../../src/browser/page.ts';
 
@@ -127,6 +128,78 @@ describe('observation with a failure guard', () => {
     const result = await observation.observe(Infinity, true);
     expect(checks).toBe(2);
     expect(result.outcome?.outcomeStatus).toBe('ambiguous');
+  });
+
+  it('a completed read without an answer wins over a success when another read is cut off', async () => {
+    let value: string | null = '1';
+    let checks = 0;
+    const page = createMockPage();
+    // The field answers and disappears in the second sample; then the status read hangs.
+    page.evaluate = (async () =>
+      value === null ? null : { value, count: 1, text: '', disabled: false }) as Page['evaluate'];
+    page.url = async () => {
+      if (++checks === 3) value = null;
+      return 'https://example.com/';
+    };
+    let reads = 0;
+    // The baseline and the first sample complete.
+    page.text = () => (++reads <= 2 ? Promise.resolve('Saved') : new Promise(() => {}));
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 200,
+        pollInterval: 5,
+        expectAll: [
+          { kind: 'fieldChanged', selector: '#total' },
+          { kind: 'textAppears', selector: '#status', text: 'Saved' },
+        ],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    await observation.observer.capture();
+    value = '2';
+    checks = 1;
+    const result = await observation.observe(Infinity, true);
+    expect(reads).toBe(3);
+    expect(result.outcome?.outcomeStatus).toBe('ambiguous');
+  });
+
+  it('a second matching write after the last sample makes a dangerous success unsafe', async () => {
+    const page = createMockPage();
+    const write = { url: 'https://example.com/orders', method: 'POST', status: 201 };
+    const responses = [write];
+    const window = {
+      incomplete: false,
+      arm: () => {},
+      getResponses: () => responses,
+      hasPending: () => false,
+      diagnostics: () => ({ incomplete: false, overflow: false }),
+    } as unknown as NetworkWindow;
+    pageObservation.set(page, {
+      tracker: { open: () => window, close: () => {} },
+      frame: () => undefined,
+    } as unknown as Parameters<typeof pageObservation.set>[1]);
+    const observation = prepareObservation(
+      page,
+      {
+        dangerous: true,
+        observeTimeoutMs: 150,
+        // One sample; the second write arrives before the deadline.
+        pollInterval: 1000,
+        expectAll: [
+          { kind: 'networkResponse', method: 'POST', urlPattern: 'https://example.com/orders' },
+        ],
+        failIf: [{ kind: 'networkResponse', urlPattern: '*', status: 500 }],
+      },
+      Infinity
+    )!;
+    const pending = observation.observe(Infinity, true);
+    await Bun.sleep(50);
+    responses.push(write);
+    const result = await pending;
+    expect(result.observation.samples).toBe(1);
+    expect(result.outcome?.outcomeStatus).toBe('unsafe_to_retry');
   });
 
   it('a later explicit rejection still wins over a successful sample', async () => {

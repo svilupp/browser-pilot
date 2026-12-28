@@ -212,7 +212,9 @@ const LOGGED_HEADERS = new Set(
   x-content-type-options x-frame-options`.split(/\s+/)
 );
 
-const URL_USERINFO = /(\/\/|%2f%2f)[^\s/?#@"'`<>]{1,512}?(@|%40)/gi;
+/** Up to the last literal "@" of a URL, or the encoded "@" of a URL-encoded URL. */
+const URL_USERINFO =
+  /(\/\/)[^\s/?#"'`<>]{1,512}(@)|(%2f%2f)(?:(?!%2f|%3f|%23)[^\s/?#@"'`<>]){1,512}?(@|%40)/gi;
 /** A query or fragment parameter name, also inside a URL-encoded URL. */
 const URL_PARAM_NAME = /(?:[?&#]|%3f|%26|%23)([^=&#?\s"'`<>\\]{1,200}?)(?:=|%3d)/gi;
 const URL_PARAM_VALUE = /[^&#\s"'`<>\\]*/y;
@@ -239,7 +241,7 @@ function redactUrlSecrets(text: string): string {
     out += text.slice(copied, valueStart) + REDACTED_VALUE;
     copied = URL_PARAM_VALUE.lastIndex;
   }
-  return (out + text.slice(copied)).replace(URL_USERINFO, `$1${REDACTED_VALUE}$2`);
+  return (out + text.slice(copied)).replace(URL_USERINFO, `$1$3${REDACTED_VALUE}$2$4`);
 }
 
 function redactHeader(name: unknown, value: unknown, maskAll: boolean): unknown {

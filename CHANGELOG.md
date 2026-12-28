@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.11.1] - 2026-12-28
 
 ### Fixed
 
@@ -18,7 +18,7 @@
 - CDP connections no longer break under `bun test` when a test awaits `expect(...).rejects`. An unreadable CDP message now fails the connection.
 - Stopping a recording or trace keeps the last events.
 - Finding a local browser no longer waits forever when it accepts a request and does not answer.
-- Audio capture records AudioContexts wired before it starts and files played with `new Audio(url).play()`, mixes simultaneous sounds, and reports media Chrome will not let it record.
+- Audio capture records AudioContexts wired before it starts and files played with `new Audio(url).play()`, mixes simultaneous sounds that share a sample rate, and reports media Chrome will not let it record.
 - Mocked responses and rewritten POST bodies accept any text and are sent as UTF-8.
 
 ## [0.11.0] - 2026-12-25

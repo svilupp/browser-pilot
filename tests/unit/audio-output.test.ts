@@ -378,7 +378,7 @@ describe('AudioOutput', () => {
           name: '__bpAudioOutputData',
           payload: createFakeAudioPayload(4800, amplitude),
         });
-      return { output, emit };
+      return { cdp, output, emit };
     }
 
     async function advance(ms: number) {
@@ -410,6 +410,18 @@ describe('AudioOutput', () => {
 
       await advance(250);
       expect((await capture).chunkCount).toBe(5);
+    });
+
+    test('rejects when the connection fails before the capture ends', async () => {
+      const { cdp, output } = await capturing();
+      const capture = output.captureUntilSilence({ noAudioTimeout: 1000 });
+      const failed = capture.catch((error: Error) => error.message);
+      cdp.send = async () => {
+        throw new Error('connection lost');
+      };
+      await advance(1200);
+      expect(await failed).toBe('connection lost');
+      expect(output.isCapturing).toBe(false);
     });
 
     test.each([

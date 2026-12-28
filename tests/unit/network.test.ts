@@ -378,6 +378,21 @@ describe('RequestInterceptor', () => {
       expect(mockCdp.findCall('Fetch.fulfillRequest')?.params?.['body']).toBe(utf8);
       expect(mockCdp.findCall('Fetch.continueRequest')?.params?.['postData']).toBe(utf8);
     });
+
+    test('should replace a POST body with an empty one', async () => {
+      await interceptor.enable();
+      interceptor.addHandler({ urlPattern: '*' }, (_request, actions) =>
+        actions.continue({ postData: '' })
+      );
+      await mockCdp.emitAsync('Fetch.requestPaused', {
+        requestId: 'post',
+        request: { url: 'https://example.com', method: 'POST', headers: {}, postData: 'old' },
+        resourceType: 'XHR',
+        frameId: 'frame1',
+        isNavigationRequest: false,
+      });
+      expect(mockCdp.findCall('Fetch.continueRequest')?.params?.['postData']).toBe('');
+    });
   });
 
   describe('actions.fail()', () => {

@@ -1144,6 +1144,14 @@ test('a failed cleanup status update does not interrupt collector cleanup', asyn
   });
 }, 90000);
 
+test('an event that arrives during cleanup is kept', async () => {
+  await withFixture(async (fixture) => {
+    json(await fixture.cli('first', 'start', 'work', 'late-event').result);
+    expect(json(await fixture.cli('stop', 'stop').result)).toMatchObject({ status: 'stopped' });
+    expect(readFileSync(fixture.path('trace.jsonl'), 'utf8')).toContain('sent before cleanup');
+  });
+}, 90000);
+
 test('stop during collector setup takes precedence over publishing running', async () => {
   await withFixture(async (fixture) => {
     const start = fixture.cli('first', 'start', 'work', 'install');

@@ -280,6 +280,8 @@ async function runLiveTrace(
     throw error;
   });
   const liveEvents: CanonicalTraceEvent[] = [];
+  // Events the page sent before the stop still arrive during cleanup, so the sink closes later.
+  let sinkClosed = false;
   const outputIsTracePath = resolve(sinkPath) === resolve(tracePath);
   let bytesWritten = 0;
   const outcome: { stopReason: TraceStopReason; stopped: boolean; revoked: boolean } = {
@@ -298,6 +300,7 @@ async function runLiveTrace(
     resolveStop();
   };
   const removeRevocationListener = connection.onRevoked(() => {
+    sinkClosed = true;
     if (!outcome.stopped) {
       outcome.revoked = true;
       stop('signal');
@@ -326,8 +329,9 @@ async function runLiveTrace(
     match: options.match,
     maxPayload: options.maxPayload ?? 256,
     onEvent: (event) => {
-      if (outcome.stopped) return;
+      if (sinkClosed) return;
       if (ownsCapture && !ownsCapture()) {
+        sinkClosed = true;
         stop('signal');
         return;
       }
@@ -337,7 +341,9 @@ async function runLiveTrace(
         (mode !== 'tail' ? 1 : 0) + (options.output && !outputIsTracePath ? 1 : 0);
       const physicalBytes = lineBytes * writeCopies;
       if (options.maxBytes && bytesWritten + physicalBytes > options.maxBytes) {
+        sinkClosed = true;
         stop('size_limit');
+        outcome.stopReason = 'size_limit';
         return;
       }
       liveEvents.push(event);
@@ -361,6 +367,7 @@ async function runLiveTrace(
         return;
       } catch (error) {
         if (!(error instanceof TraceCleanupPendingError)) throw error;
+        sinkClosed = true;
         await background?.onCleanupPending().catch(() => {
           // Publishing progress must not interrupt instrumentation cleanup.
         });
@@ -391,6 +398,7 @@ async function runLiveTrace(
     try {
       await cleanupCollector();
     } finally {
+      sinkClosed = true;
       await browser.disconnect();
     }
   }

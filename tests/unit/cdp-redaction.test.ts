@@ -338,6 +338,7 @@ const cases: Array<{ name: string; input: Record<string, unknown>; output: objec
 describe('redactCdpMessage', () => {
   test.each([
     [`//user:${SECRET}@example.com/`, `//${R}@example.com/`],
+    [`//a%40b.example:${SECRET}@example.com/`, `//${R}@example.com/`],
     [`/?next=https%3A%2F%2Fuser%3A${SECRET}%40a.example`, `/?next=https%3A%2F%2F${R}%40a.example`],
     [`/?token==${SECRET}`, `/?token=${R}`],
     [`/?next=%2F%23%2Fcb%3Fcode%3D${SECRET}`, `/?next=%2F%23%2Fcb%3Fcode%3D${R}`],

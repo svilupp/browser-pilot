@@ -11,9 +11,12 @@ import {
   evaluateOutcome,
   hasOutcomeConditions,
   hasScopedState,
+  INTERRUPTED,
   networkConditionMatcher,
   type OutcomeConditions,
   readStructureSignature,
+  type SampledCondition,
+  sampleNetworkCondition,
 } from './conditions.ts';
 import { pageObservation } from './network-tracker.ts';
 import type { Condition, StepObservation } from './types.ts';
@@ -184,15 +187,16 @@ export function prepareObservation(
         const readMs = Math.max(1, clockNow() - sampleStart);
         // A page read cut off by the deadline says nothing against the last complete proof.
         // A completed contradiction or ambiguous network evidence in this sample still does.
+        const unread = result.matchedConditions.filter((match) => match.incomplete);
         const unmet = result.matchedConditions
           .slice(failIf.length)
           .filter((match) => !match.matched);
         if (
           outcome?.outcomeStatus === 'success' &&
           result.outcomeStatus !== 'failed' &&
-          result.matchedConditions.some((match) => match.incomplete) &&
-          unmet.every((match) => match.incomplete && match.condition.kind !== 'networkResponse') &&
-          remainingTime(deadline) === 0 &&
+          unread.length > 0 &&
+          unread.every((match) => (match as SampledCondition)[INTERRUPTED]) &&
+          unmet.every((match) => match.incomplete) &&
           !signal?.aborted
         ) {
           cutOff = true;
@@ -246,6 +250,22 @@ export function prepareObservation(
             };
             break;
           }
+        }
+        // A second matching request makes it unclear which one the action caused.
+        const repeated =
+          options.dangerous && outcome?.outcomeStatus === 'success'
+            ? outcome.matchedConditions.flatMap(({ condition, matched }) => {
+                if (condition.kind !== 'networkResponse' || !matched) return [];
+                const verdict = sampleNetworkCondition(condition, context, true);
+                return verdict.incomplete ? [verdict] : [];
+              })
+            : [];
+        if (repeated.length > 0) {
+          outcome = {
+            outcomeStatus: ambiguous,
+            matchedConditions: repeated,
+            retrySafe: false,
+          };
         }
       }
 

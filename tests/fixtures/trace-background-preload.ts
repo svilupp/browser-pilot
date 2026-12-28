@@ -331,6 +331,12 @@ await mock.module('../../src/cli/attach.ts', () => ({
         const cleaning =
           (hold === 'publish' || hold === 'startup-timeout') &&
           method === 'Page.removeScriptToEvaluateOnNewDocument';
+        if (hold === 'late-event' && method === 'Page.removeScriptToEvaluateOnNewDocument') {
+          cdp.emit('Runtime.consoleAPICalled', {
+            type: 'error',
+            args: [{ type: 'string', value: 'sent before cleanup' }],
+          });
+        }
         if (hold === 'fail-drain' && method === 'Page.removeScriptToEvaluateOnNewDocument') {
           throw new Error('Fixture target closed during trace cleanup');
         }

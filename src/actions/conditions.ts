@@ -8,7 +8,7 @@ import { buildSpecialSelectorLookupExpression } from '../browser/special-selecto
 import type { DispatchState, SnapshotNode } from '../browser/types.ts';
 import type { CDPSendOptions } from '../cdp/client.ts';
 import type { AXNode, TargetInfo } from '../cdp/protocol.ts';
-import { readWithinDeadline } from '../core/budget.ts';
+import { readWithinDeadline, remainingTime } from '../core/budget.ts';
 import { CapabilityError } from '../core/ports.ts';
 import { globToRegex } from '../utils/strings.ts';
 import { DEEP_QUERY_SCRIPT, VISIBLE_PREDICATE_SCRIPT } from '../wait/index.ts';
@@ -386,7 +386,7 @@ async function readTextAt(
         .map((element) => element.innerText || element.textContent || '').join('\\n');
       return ${
         scoped
-          ? 'text.trim()'
+          ? '{ text: text.trim(), count: readable.length }'
           : !targetSelector || special
             ? 'text'
             : '{ text, count: Math.max(1, document.querySelectorAll(targetSelector).length) }'
@@ -537,8 +537,12 @@ function countKey(kind: 'text' | 'field', target: ReadTarget, landmark?: string)
 /** Marks a match that the action may only have revealed. Never serialized. */
 const REVEALED = Symbol('revealed');
 
-interface SampledCondition extends MatchedCondition {
+/** The deadline cut this read off, so it says nothing about the page. */
+export const INTERRUPTED = Symbol('interrupted');
+
+export interface SampledCondition extends MatchedCondition {
   [REVEALED]?: true;
+  [INTERRUPTED]?: true;
 }
 
 /** The selector that answered before is gone and one that already had an element took over. */
@@ -668,8 +672,17 @@ export async function evaluateCondition(
   try {
     context.budget?.signal?.throwIfAborted();
     return await sampleCondition(condition, page, context);
-  } catch {
-    return incomplete(condition, 'Could not read condition state');
+  } catch (error) {
+    const result: SampledCondition = incomplete(condition, 'Could not read condition state');
+    const { budget } = context;
+    if (
+      budget &&
+      !budget.signal?.aborted &&
+      (remainingTime(budget.deadline) === 0 ||
+        (error instanceof CapabilityError && error.capability === 'deadline'))
+    )
+      result[INTERRUPTED] = true;
+    return result;
   }
 }
 
@@ -681,17 +694,27 @@ async function isVisible(page: Page, selectors: string[], budget?: ReadBudget): 
   if (pageObservation.has(page)) {
     const predicates = selectors.map((selector) => {
       const special = buildSpecialSelectorLookupExpression(selector, { includeHidden: true });
-      return `bpElementVisible(${special ?? `deepQuery(${JSON.stringify(selector)})`})`;
+      return `() => bpElementVisible(${special ?? `deepQuery(${JSON.stringify(selector)})`})`;
     });
     const visible = await evaluate<unknown>(
       page,
       `(() => {
       ${DEEP_QUERY_SCRIPT}
       ${VISIBLE_PREDICATE_SCRIPT}
-      return ${predicates.join(' || ') || 'false'};
+      let invalid;
+      for (const visible of [${predicates.join(', ')}]) {
+        try {
+          if (visible()) return true;
+        } catch (error) {
+          if (error?.name !== 'SyntaxError') throw error;
+          invalid ??= { invalidSelector: String(error.message) };
+        }
+      }
+      return invalid ?? false;
     })()`,
       budget
     );
+    rejectInvalidSelector(visible);
     if (typeof visible !== 'boolean') throw new Error('Could not read visibility');
     return visible;
   }
@@ -722,7 +745,7 @@ export function networkConditionMatcher(
     (!method || method === request.method) && url.test(request.url);
 }
 
-function sampleNetworkCondition(
+export function sampleNetworkCondition(
   condition: Extract<Condition, { kind: 'networkResponse' }>,
   context: ConditionContext,
   requireUnique = false

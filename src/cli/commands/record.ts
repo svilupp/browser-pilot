@@ -689,6 +689,11 @@ async function runRecordCapture(
     state.stopReason = stopReason;
     writeRecordingState(state);
     const recording = await recorder.stop();
+    // Events that arrive while stopping can still exceed the limit.
+    if (recorder.limitReached) {
+      stopReason = 'size_limit';
+      state.stopReason = stopReason;
+    }
     const endUrl =
       args.privacy === 'metadata'
         ? redactRecordingURL(await page.url().catch(() => recording.startUrl))

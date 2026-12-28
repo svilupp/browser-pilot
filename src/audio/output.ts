@@ -779,12 +779,14 @@ export class AudioOutput {
       return emptyCaptureResult();
     }
 
-    await this.cdp.send('Runtime.evaluate', {
-      expression: 'window.__bpAudioOutput && window.__bpAudioOutput.stop()',
-      awaitPromise: false,
-    });
-
-    this.capturing = false;
+    try {
+      await this.cdp.send('Runtime.evaluate', {
+        expression: 'window.__bpAudioOutput && window.__bpAudioOutput.stop()',
+        awaitPromise: false,
+      });
+    } finally {
+      this.capturing = false;
+    }
 
     // Small delay to ensure the final flush arrives via binding
     await sleep(250);
@@ -818,43 +820,41 @@ export class AudioOutput {
       const startTime = clockNow();
 
       const checkInterval = setInterval(() => {
-        void (async () => {
-          const elapsed = clockNow() - startTime;
+        const elapsed = clockNow() - startTime;
 
-          // Check max duration (applies to both phases)
-          if (elapsed > maxDuration) {
-            clearInterval(checkInterval);
-            this.onDiagHandler?.(`max duration reached (${maxDuration}ms), stopping`);
-            resolve(await this.stop());
-            return;
-          }
+        // Check max duration (applies to both phases)
+        if (elapsed > maxDuration) {
+          clearInterval(checkInterval);
+          this.onDiagHandler?.(`max duration reached (${maxDuration}ms), stopping`);
+          resolve(this.stop());
+          return;
+        }
 
-          // Check latest chunk for sound
-          const latest = this.chunks[this.chunks.length - 1];
-          if (latest) {
-            if (chunkLevel(latest) > silenceThreshold) {
-              if (!heardAudio) {
-                heardAudio = true;
-                this.onDiagHandler?.('first audio detected — silence countdown begins');
-              }
-              lastSoundTime = clockNow();
+        // Check latest chunk for sound
+        const latest = this.chunks[this.chunks.length - 1];
+        if (latest) {
+          if (chunkLevel(latest) > silenceThreshold) {
+            if (!heardAudio) {
+              heardAudio = true;
+              this.onDiagHandler?.('first audio detected — silence countdown begins');
             }
+            lastSoundTime = clockNow();
           }
+        }
 
-          // Early exit if no audio arrives within noAudioTimeout
-          if (!heardAudio && elapsed > noAudioTimeout) {
-            clearInterval(checkInterval);
-            this.onDiagHandler?.(`no audio detected after ${noAudioTimeout}ms, stopping early`);
-            resolve(await this.stop());
-            return;
-          }
+        // Early exit if no audio arrives within noAudioTimeout
+        if (!heardAudio && elapsed > noAudioTimeout) {
+          clearInterval(checkInterval);
+          this.onDiagHandler?.(`no audio detected after ${noAudioTimeout}ms, stopping early`);
+          resolve(this.stop());
+          return;
+        }
 
-          // Only apply silence timeout AFTER first audio detected
-          if (heardAudio && clockNow() - lastSoundTime > silenceTimeout) {
-            clearInterval(checkInterval);
-            resolve(await this.stop());
-          }
-        })();
+        // Only apply silence timeout AFTER first audio detected
+        if (heardAudio && clockNow() - lastSoundTime > silenceTimeout) {
+          clearInterval(checkInterval);
+          resolve(this.stop());
+        }
       }, 200);
     });
   }
