@@ -167,8 +167,11 @@ describe('bp live', () => {
     expect(rootHelp.stdout).toContain(
       'Private viewer link on request for supported cloud sessions'
     );
-    for (const args of [['quickstart'], ['list', '--help'], ['connect', '--help']]) {
-      const result = await cli(...args);
+    for (const result of await Promise.all([
+      cli('quickstart'),
+      cli('list', '--help'),
+      cli('connect', '--help'),
+    ])) {
       expect(result.code).toBe(0);
       expect(result.stdout).not.toContain('bp live');
     }
@@ -176,15 +179,18 @@ describe('bp live', () => {
       provider: 'browser-use',
       metadata: { liveUrl: 'https://old.invalid', debugUrl: 'https://old.invalid' },
     });
-    for (const args of [
-      ['list'],
-      ['list', '--json'],
-      ['list', '--info'],
-      ['list', '--info', '--json'],
-      ['connect', '--resume', 'shop'],
-      ['connect', '--resume', 'shop', '--json'],
-    ]) {
-      const result = await cli(...args);
+    const listings = await Promise.all([
+      cli('list'),
+      cli('list', '--json'),
+      cli('list', '--info'),
+      cli('list', '--info', '--json'),
+    ]);
+    // Resuming writes the session record, so these run one at a time.
+    const resumed = [
+      await cli('connect', '--resume', 'shop'),
+      await cli('connect', '--resume', 'shop', '--json'),
+    ];
+    for (const result of [...listings, ...resumed]) {
       expect(result.code).toBe(0);
       expect(result.stdout).not.toContain('bp live');
       expect(result.stdout).not.toContain('liveViewCommand');

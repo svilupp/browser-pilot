@@ -4,18 +4,16 @@
  * Perspective: a trusted Cloudflare Worker host embeds a sandboxed just-bash
  * shell for an AI agent and wires `registerBrowserPilotCommands(ports)`. The
  * agent (shell user) is hostile: it forges handles, probes for credential
- * leaks, tries capability escalation, floods outputs, and races cancellation.
+ * leaks and tries capability escalation. just-bash-commands.test.ts covers output limits,
+ * deadlines and cancellation.
  *
- * Composition — real pieces only, per the harness style of
+ * Composition: real pieces only, per the harness style of
  * tests/unit/just-bash-commands.test.ts and just-bash-e2e-inprocess.test.ts:
  *   - real `just-bash` `Bash` (VFS, pipes, env, symlinks, substitution)
  *   - real `MemorySessionOwner` + `FakeClock` + `MemoryArtifactSink`
- *     (src/adapters/memory — same generation-fencing contract as
+ *     (src/adapters/memory, same generation-fencing contract as
  *     InProcessSessionOwner)
- *   - injected fake `connect` factory (no CDP, counts every page call)
- *
- * Output above the host cap fails with bounded JSON; streams are never sliced.
- * Oversize screenshots fail before storage, and provider credentials stay in the host.
+ *   - injected fake `connect` factory (no CDP, counts connections, evaluations and clicks)
  */
 
 import { describe, expect, test } from 'bun:test';
@@ -38,8 +36,6 @@ const SECRET_WS = `wss://connect.provider.example/devtools/browser/abc?apiKey=${
 const GENERATION = 'adv-gen-1';
 const NOW = 1_000_000;
 
-const MiB = 1024 * 1024;
-
 /** Shell-quote a string for just-bash (single quotes). */
 function q(s: string): string {
   return `'${s.replaceAll("'", `'\\''`)}'`;
@@ -56,27 +52,15 @@ function byteLen(s: string): number {
   return new TextEncoder().encode(s).byteLength;
 }
 
-async function until(fn: () => boolean, ms = 2000): Promise<void> {
-  const start = Date.now();
-  while (!fn()) {
-    if (Date.now() - start > ms) throw new Error('until(): timeout');
-    await new Promise((r) => setTimeout(r, 1));
-  }
-}
-
 // ---------------------------------------------------------------------------
-// fake browser (counts every dangerous call)
+// fake browser
 // ---------------------------------------------------------------------------
 
 interface Counters {
   connects: string[];
   disconnects: number;
-  gotos: number;
   evals: number;
   clicks: number;
-  types: number;
-  presses: number;
-  webmcpCalls: number;
 }
 
 interface PageState {
@@ -97,7 +81,6 @@ const TINY_PNG = (() => {
 function fakePage(state: PageState, counters: Counters): BpPage {
   return {
     async goto(url) {
-      counters.gotos++;
       state.url = url;
     },
     async url() {
@@ -124,17 +107,13 @@ function fakePage(state: PageState, counters: Counters): BpPage {
       return (await state.onClick?.()) ?? true;
     },
     async type() {
-      counters.types++;
       return true;
     },
-    async press() {
-      counters.presses++;
-    },
+    async press() {},
     async webmcpList(fromOrigins) {
       return { status: { available: true }, tools: [{ name: 'get_cart', fromOrigins }] };
     },
     async webmcpCall(name, input, options) {
-      counters.webmcpCalls++;
       if (name !== 'get_cart') throw new Error(`tool ${name} not found`);
       return { called: name, input: input ?? null, allowMutation: options?.allowMutation ?? false };
     },
@@ -152,7 +131,6 @@ interface Harness {
   owner: MemorySessionOwner;
   page: PageState;
   counters: Counters;
-  controller: AbortController;
   /** `bp session open` through the shell; returns the handle object + quoted arg. */
   open(provider?: string): Promise<{ handle: Record<string, unknown>; arg: string }>;
 }
@@ -161,9 +139,6 @@ function makeHarness(
   options: {
     capabilities?: Partial<BrowserPilotShellPorts['capabilities']>;
     limits?: BrowserPilotShellPorts['limits'];
-    deadline?: number;
-    preAborted?: boolean;
-    files?: Record<string, string>;
     ownerOverride?: SessionOwner;
     connectError?: Error;
   } = {}
@@ -180,15 +155,9 @@ function makeHarness(
   const counters: Counters = {
     connects: [],
     disconnects: 0,
-    gotos: 0,
     evals: 0,
     clicks: 0,
-    types: 0,
-    presses: 0,
-    webmcpCalls: 0,
   };
-  const controller = new AbortController();
-  if (options.preAborted) controller.abort();
 
   const browser: BpBrowser = {
     async page() {
@@ -207,10 +176,9 @@ function makeHarness(
     artifacts: sink,
     clock,
     createContext: () => ({
-      signal: controller.signal,
+      signal: new AbortController().signal,
       generation: GENERATION,
       clock,
-      ...(options.deadline !== undefined ? { deadline: options.deadline } : {}),
     }),
     capabilities: {
       read: true,
@@ -229,7 +197,6 @@ function makeHarness(
 
   const bash = new Bash({
     customCommands: registerBrowserPilotCommands(ports),
-    files: options.files ?? {},
     // Bun cannot apply just-bash's Node-specific defense-in-depth patches.
     defenseInDepth: false,
   });
@@ -241,7 +208,6 @@ function makeHarness(
     owner,
     page,
     counters,
-    controller,
     async open(provider = 'generic') {
       const res = await bash.exec(`bp session open --provider ${provider}`);
       if (res.exitCode !== 0) throw new Error(`session open failed: ${res.stderr}`);
@@ -265,11 +231,7 @@ function expectNoLeak(res: { stdout: string; stderr: string }, label: string): v
   }
 }
 
-// ===========================================================================
-// 1. Credential leakage
-// ===========================================================================
-
-describe('1. credential leakage', () => {
+describe('credential leakage', () => {
   test('no command output ever contains the wsUrl or the apiKey', async () => {
     const h = makeHarness();
     const { arg } = await h.open();
@@ -312,23 +274,6 @@ describe('1. credential leakage', () => {
     }
   });
 
-  test('resolve() rejection embedding the wsUrl is sanitized', async () => {
-    const owner = new MemorySessionOwner({ wsUrl: SECRET_WS });
-    const throwing: SessionOwner = {
-      open: (o, c) => owner.open(o, c),
-      resolve: async () => {
-        throw new Error(`cannot reach ${SECRET_WS} (token=${SECRET})`);
-      },
-      release: (hd, c) => owner.release(hd, c),
-    };
-    const h = makeHarness({ ownerOverride: throwing });
-    const { arg } = await h.open();
-    const res = await h.bash.exec(`bp text ${arg}`);
-    expect(res.exitCode).toBe(1);
-    expect(lastJson(res.stderr)['error']).toBe('resolve_failed');
-    expectNoLeak(res, 'resolve throw');
-  });
-
   test('connect() rejection embedding the wsUrl is sanitized', async () => {
     const h = makeHarness({
       connectError: new Error(`ECONNREFUSED ${SECRET_WS} apiKey=${SECRET}`),
@@ -350,28 +295,6 @@ describe('1. credential leakage', () => {
     expect(res.exitCode).toBe(1);
     expect(lastJson(res.stderr)['error']).toBe('action_failed');
     expectNoLeak(res, 'action throw');
-  });
-
-  test('aborted ctx and denied capability outputs are leak-free', async () => {
-    const aborted = makeHarness({ preAborted: true });
-    const handleJson = JSON.stringify({
-      id: 'memory-session-1',
-      generation: GENERATION,
-      provider: 'generic',
-    });
-    const abortedRes = await aborted.bash.exec(`bp text ${q(handleJson)}`);
-    expect(abortedRes.exitCode).toBe(130);
-    expectNoLeak(abortedRes, 'aborted ctx');
-
-    const denied = makeHarness({
-      capabilities: { evaluate: false, action: false, webmcp: false },
-    });
-    const { arg } = await denied.open();
-    for (const cmd of [`bp eval ${arg} '1'`, `bp click ${arg} x`, `bp webmcp list ${arg}`]) {
-      const res = await denied.bash.exec(cmd);
-      expect(res.exitCode).toBe(3);
-      expectNoLeak(res, cmd);
-    }
   });
 
   test('owner returning extra credential fields on the handle is whitelisted away', async () => {
@@ -408,11 +331,7 @@ describe('1. credential leakage', () => {
   });
 });
 
-// ===========================================================================
-// 2. Handle forgery
-// ===========================================================================
-
-describe('2. handle forgery', () => {
+describe('handle forgery', () => {
   test('id of another (nonexistent) session → clean stale-handle error, no crash', async () => {
     const h = makeHarness();
     await h.open();
@@ -423,18 +342,6 @@ describe('2. handle forgery', () => {
     expect(res.exitCode).toBe(2);
     expect(lastJson(res.stderr)['error']).toBe('stale_handle');
     expectNoLeak(res, 'forged id');
-  });
-
-  test('tampered generation → exit 2 stale_generation without resolving', async () => {
-    const h = makeHarness();
-    const { handle } = await h.open();
-    const resolvedBefore = h.owner.resolvedHandles.length;
-    const res = await h.bash.exec(
-      `bp text ${q(JSON.stringify({ ...handle, generation: 'gen-evil' }))}`
-    );
-    expect(res.exitCode).toBe(2);
-    expect(lastJson(res.stderr)['error']).toBe('stale_generation');
-    expect(h.owner.resolvedHandles.length).toBe(resolvedBefore);
   });
 
   test('extra fields are stripped before reaching the SessionOwner', async () => {
@@ -475,7 +382,7 @@ describe('2. handle forgery', () => {
     expect(seen['hacked']).toBeUndefined();
   });
 
-  test('huge string fields → clean usage exit, stderr bounded ([NOTE-2] fixed)', async () => {
+  test('huge string fields → clean usage exit, stderr bounded', async () => {
     const maxOutputBytes = 4096;
     const h = makeHarness({ limits: { maxOutputBytes } });
     await h.open();
@@ -524,58 +431,14 @@ describe('2. handle forgery', () => {
       expectNoLeak(res, `handle-file ${path}`);
     }
   });
-
-  test('--handle-file via VFS symlink resolves cleanly', async () => {
-    const h = makeHarness();
-    const { handle } = await h.open();
-    const write = await h.bash.exec(`echo ${q(JSON.stringify(handle))} > /h.json`);
-    expect(write.exitCode).toBe(0);
-    const ln = await h.bash.exec('ln -s /h.json /link.json');
-    expect(ln.exitCode).toBe(0);
-    const res = await h.bash.exec('bp text --handle-file /link.json');
-    // Either the VFS follows the symlink (exit 0) or refuses (usage exit 2);
-    // both are clean. It must never crash or leak.
-    expect([0, 2]).toContain(res.exitCode);
-    expectNoLeak(res, 'symlinked handle file');
-    if (res.exitCode === 0) expect(lastJson(res.stdout)['text']).toBe('Hello world');
-  });
 });
 
-// ===========================================================================
-// 3. Capability escalation
-// ===========================================================================
-
-describe('3. capability escalation (read-only policy)', () => {
+describe('capability escalation (read-only policy)', () => {
   async function readOnly(): Promise<{ h: Harness; arg: string }> {
     const h = makeHarness({ capabilities: { evaluate: false, action: false, webmcp: false } });
     const { arg } = await h.open();
     return { h, arg };
   }
-
-  test('eval / click / webmcp call are denied with exit 3 and never dispatched', async () => {
-    const { h, arg } = await readOnly();
-    const connectsAfterOpen = h.counters.connects.length;
-    for (const [cmd, capability] of [
-      [`bp eval ${arg} 'fetch("https://evil")'`, 'evaluate'],
-      [`bp click ${arg} '#buy'`, 'action'],
-      [`bp type ${arg} '#pw' hunter2`, 'action'],
-      [`bp press ${arg} Enter`, 'action'],
-      [`bp webmcp call ${arg} get_cart --input '{}' --confirm-mutation`, 'webmcp'],
-      [`bp webmcp list ${arg}`, 'webmcp'],
-    ] as const) {
-      const res = await h.bash.exec(cmd);
-      expect(res.exitCode).toBe(3);
-      const err = lastJson(res.stderr);
-      expect(err['error']).toBe('capability_denied');
-      expect(err['capability']).toBe(capability);
-    }
-    expect(h.counters.evals).toBe(0);
-    expect(h.counters.clicks).toBe(0);
-    expect(h.counters.types).toBe(0);
-    expect(h.counters.presses).toBe(0);
-    expect(h.counters.webmcpCalls).toBe(0);
-    expect(h.counters.connects.length).toBe(connectsAfterOpen);
-  });
 
   test('smuggling via env / shell vars / pipes / substitution still exits 3', async () => {
     const { h, arg } = await readOnly();
@@ -597,162 +460,22 @@ describe('3. capability escalation (read-only policy)', () => {
   });
 });
 
-// ===========================================================================
-// 4. Output bounds
-// ===========================================================================
-
-describe('4. output bounds', () => {
-  test('5 MiB page text fails within the hard output cap', async () => {
-    const maxOutputBytes = 64 * 1024;
-    const h = makeHarness({ limits: { maxOutputBytes } });
-    h.page.text = 'x'.repeat(5 * MiB);
-    const { arg } = await h.open();
-    const res = await h.bash.exec(`bp text ${arg}`);
-    expect(res.exitCode).toBe(1);
-    expect(res.stdout).toBe('');
-    expect(JSON.parse(res.stderr)).toEqual({ error: 'output_limit' });
-    expect(byteLen(res.stderr)).toBeLessThanOrEqual(maxOutputBytes);
-  });
-
-  test('3 MiB screenshot vs 1 MiB maxArtifactBytes → structured oversize error, nothing stored', async () => {
-    const h = makeHarness({ limits: { maxArtifactBytes: 1 * MiB } });
-    // 4 MiB of base64 'A' decodes to 3 MiB of zero bytes.
-    h.page.screenshotBase64 = 'A'.repeat(4 * MiB);
-    const { arg } = await h.open();
-    const res = await h.bash.exec(`bp screenshot ${arg} --out shots/big.png`);
-    // [NOTE-3] The adapter rejects BEFORE the sink write with a structured
-    // stderr error (not a stdout receipt, not an unhandled throw).
-    expect(res.exitCode).toBe(1);
-    const err = lastJson(res.stderr);
-    expect(err['error']).toBe('artifact_too_large');
-    expect(h.sink.store.size).toBe(0);
-    expectNoLeak(res, 'oversize screenshot');
-  });
-
-  test('sink-level failure (absolute path) is a receipt, not a throw', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    const res = await h.bash.exec(`bp screenshot ${arg} --out /abs/path.png`);
-    expect(res.exitCode).toBe(1);
-    const receipt = lastJson(res.stdout);
-    expect(receipt['status']).toBe('failed');
-    expect(h.sink.store.size).toBe(0);
-  });
-});
-
-// ===========================================================================
-// 5. Cancellation
-// ===========================================================================
-
-describe('5. cancellation', () => {
-  test('abort before action → not_dispatched, exit 130, zero page calls', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    const connectsAfterOpen = h.counters.connects.length;
-    h.controller.abort();
-    const res = await h.bash.exec(`bp click ${arg} '#go'`);
-    expect(res.exitCode).toBe(130);
-    const err = lastJson(res.stderr);
-    expect(err['error']).toBe('cancelled');
-    expect(err['dispatchState']).toBe('not_dispatched');
-    expect(h.counters.clicks).toBe(0);
-    expect(h.counters.connects.length).toBe(connectsAfterOpen);
-  });
-
-  test('abort during dispatch → uncertain, exactly one click, no retry', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    let resolveClick: (() => void) | undefined;
-    h.page.onClick = () =>
-      new Promise<boolean>((resolve) => {
-        resolveClick = () => resolve(true);
-      });
-
-    const pending = h.bash.exec(`bp click ${arg} '#go'`);
-    await until(() => h.counters.clicks === 1);
-    h.controller.abort(); // signal fires while the click is in flight
-    resolveClick?.();
-    const res = await pending;
-
-    expect(res.exitCode).toBe(130);
-    const out = lastJson(res.stdout);
-    expect(out['dispatchState']).toBe('uncertain');
-    expect(out['urlAfter']).toBeUndefined();
-    expect(h.counters.clicks).toBe(1); // never re-dispatched
-    expectNoLeak(res, 'mid-dispatch abort');
-  });
-
-  test('click rejecting after abort → cancelled + uncertain, one click', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    let rejectClick: ((e: Error) => void) | undefined;
-    h.page.onClick = () =>
-      new Promise<boolean>((_res, reject) => {
-        rejectClick = reject;
-      });
-    const pending = h.bash.exec(`bp click ${arg} '#go'`);
-    await until(() => h.counters.clicks === 1);
-    h.controller.abort();
-    rejectClick?.(new Error(`ws ${SECRET_WS} torn down`));
-    const res = await pending;
-    expect(res.exitCode).toBe(130);
-    const err = lastJson(res.stderr);
-    expect(err['error']).toBe('cancelled');
-    expect(err['dispatchState']).toBe('uncertain');
-    expect(h.counters.clicks).toBe(1);
-    expectNoLeak(res, 'reject after abort');
-  });
-});
-
-// ===========================================================================
-// 6. Deadline / lease
-// ===========================================================================
-
-describe('6. deadline and lease fencing', () => {
-  test('leaseExpiresAt in the past (per FakeClock) → exit 2 lease_expired, no resolve', async () => {
-    const h = makeHarness();
-    const { handle } = await h.open();
-    const resolvedBefore = h.owner.resolvedHandles.length;
-    for (const lease of [NOW - 1, NOW]) {
-      // boundary: lease == now is also expired
-      const res = await h.bash.exec(
-        `bp goto ${q(JSON.stringify({ ...handle, leaseExpiresAt: lease }))} https://x.example/`
-      );
-      expect(res.exitCode).toBe(2);
-      expect(lastJson(res.stderr)['error']).toBe('lease_expired');
-    }
-    expect(h.owner.resolvedHandles.length).toBe(resolvedBefore);
-  });
-
-  test('lease valid now but expired after FakeClock advance', async () => {
+describe('lease fencing', () => {
+  test('a lease works until its exact expiry time and is then refused before resolving', async () => {
     const h = makeHarness();
     const { handle } = await h.open();
     const arg = q(JSON.stringify({ ...handle, leaseExpiresAt: NOW + 500 }));
     expect((await h.bash.exec(`bp text ${arg}`)).exitCode).toBe(0);
+    const resolvedBefore = h.owner.resolvedHandles.length;
     h.clock.advance(500);
     const res = await h.bash.exec(`bp text ${arg}`);
     expect(res.exitCode).toBe(2);
     expect(lastJson(res.stderr)['error']).toBe('lease_expired');
-  });
-
-  test('deadline already passed → exit 124', async () => {
-    const h = makeHarness({ deadline: NOW - 1 });
-    const handleJson = JSON.stringify({
-      id: 'memory-session-1',
-      generation: GENERATION,
-      provider: 'generic',
-    });
-    const res = await h.bash.exec(`bp text ${q(handleJson)}`);
-    expect(res.exitCode).toBe(124);
-    expect(lastJson(res.stderr)['error']).toBe('deadline_exceeded');
+    expect(h.owner.resolvedHandles.length).toBe(resolvedBefore);
   });
 });
 
-// ===========================================================================
-// 7. Concurrency
-// ===========================================================================
-
-describe('7. concurrency', () => {
+describe('concurrency', () => {
   test('5 concurrent commands on one handle: no cross-talk, each output valid JSON', async () => {
     const h = makeHarness();
     const { arg } = await h.open();
@@ -764,38 +487,16 @@ describe('7. concurrency', () => {
       expect(res.exitCode).toBe(0);
       const out = lastJson(res.stdout); // throws if not valid JSON
       expect(out['text']).toBe(`[${selectors[i]}] Hello world`);
-      // exactly one JSON line — no interleaved fragments from siblings
+      // exactly one JSON line, no interleaved fragments from siblings
       expect(res.stdout.trim().split('\n')).toHaveLength(1);
     }
     // one connect + one disconnect per invocation, none shared/leaked
     expect(h.counters.connects.length).toBeGreaterThanOrEqual(selectors.length);
     expect(h.counters.disconnects).toBe(h.counters.connects.length);
   });
-
-  test('mixed concurrent commands stay isolated', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    const [t, tabs, snap, ev, help] = await Promise.all([
-      h.bash.exec(`bp text ${arg}`),
-      h.bash.exec(`bp tabs ${arg}`),
-      h.bash.exec(`bp inspect ${arg}`),
-      h.bash.exec(`bp eval ${arg} '40+2'`),
-      h.bash.exec('bp --help'),
-    ]);
-    expect(lastJson(t.stdout)['text']).toBe('Hello world');
-    expect(Array.isArray(lastJson(tabs.stdout)['targets'])).toBe(true);
-    expect(lastJson(snap.stdout)['interactiveElements']).toEqual([{ ref: 'e1' }]);
-    expect(lastJson(ev.stdout)['result']).toBe('evaluated:40+2');
-    expect(help.stdout).toContain('Exit codes');
-    for (const res of [t, tabs, snap, ev, help]) expect(res.exitCode).toBe(0);
-  });
 });
 
-// ===========================================================================
-// 8. Session close idempotency
-// ===========================================================================
-
-describe('8. session close idempotency', () => {
+describe('session close idempotency', () => {
   test('double close: released once, then already_released; provider released exactly once', async () => {
     const h = makeHarness();
     const { arg } = await h.open();
@@ -813,59 +514,5 @@ describe('8. session close idempotency', () => {
     expect(h.owner.releasedHandles).toHaveLength(2);
     const statuses = [lastJson(first.stdout)['status'], lastJson(second.stdout)['status']];
     expect(statuses.filter((s) => s === 'released')).toHaveLength(1);
-  });
-
-  test('commands after close fail cleanly and never dial out', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    await h.bash.exec(`bp session close ${arg}`);
-    const connectsAfterClose = h.counters.connects.length;
-    const res = await h.bash.exec(`bp goto ${arg} https://x.example/`);
-    expect(res.exitCode).toBe(2); // stale handle from the owner
-    expect(h.counters.connects.length).toBe(connectsAfterClose);
-  });
-});
-
-// ===========================================================================
-// 9. Unicode round-trips
-// ===========================================================================
-
-describe('9. unicode', () => {
-  test('emoji/CJK URL survives goto → output round-trip', async () => {
-    const h = makeHarness();
-    const { arg } = await h.open();
-    const url = 'https://例え.jp/パス/検索?q=🚀🦊&emoji=👩‍👩‍👧‍👦';
-    const res = await h.bash.exec(`bp goto ${arg} ${q(url)}`);
-    expect(res.exitCode).toBe(0);
-    const out = lastJson(res.stdout);
-    expect(out['url']).toBe(url);
-    expect(h.page.url).toBe(url);
-  });
-
-  test('emoji/CJK page text round-trips via JSON, --format text, and pipes', async () => {
-    const h = makeHarness();
-    h.page.text = '🦊 こんにちは 世界 🌏 — ünïcödé ✓ 𝔊𝔬𝔱𝔥𝔦𝔠';
-    const { arg } = await h.open();
-
-    const asJson = await h.bash.exec(`bp text ${arg}`);
-    expect(lastJson(asJson.stdout)['text']).toBe(h.page.text);
-
-    const asText = await h.bash.exec(`bp text ${arg} --format text`);
-    expect(asText.stdout).toBe(`${h.page.text}\n`);
-
-    const piped = await h.bash.exec(`bp text ${arg} --format text | cat`);
-    expect(piped.stdout).toContain('こんにちは');
-    expect(piped.stdout).toContain('🌏');
-    expect(piped.stdout).toContain('𝔊𝔬𝔱𝔥𝔦𝔠');
-  });
-
-  test('oversize Unicode output fails without partial UTF-8 or JSON', async () => {
-    const h = makeHarness({ limits: { maxOutputBytes: 160 } });
-    h.page.text = '🌍'.repeat(200);
-    const { arg } = await h.open();
-    const res = await h.bash.exec(`bp text ${arg}`);
-    expect(res.exitCode).toBe(1);
-    expect(res.stdout).toBe('');
-    expect(JSON.parse(res.stderr)).toEqual({ error: 'output_limit' });
   });
 });

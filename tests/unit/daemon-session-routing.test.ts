@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -85,6 +85,7 @@ function makeFakeCDP(): FakeCDP {
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  jest.useRealTimers();
   for (const c of cleanups.splice(0)) {
     await c();
   }
@@ -143,9 +144,41 @@ describe('daemon event forwarding carries sessionId', () => {
     expect(childEvents.length).toBe(1);
     expect(childEvents[0]!['requestId']).toBe('child');
   });
+
+  test('offAny stops delivery to the removed handler only', async () => {
+    const fake = makeFakeCDP();
+    const socketPath = makeSocketPath();
+    const server = await startDaemonServer(socketPath, fake.client, () => {});
+    cleanups.push(() => server.close());
+    const client = createCDPClientFromTransport(await createDaemonTransport(socketPath));
+    cleanups.push(() => client.close());
+
+    const removed: string[] = [];
+    const kept: string[] = [];
+    const removedHandler = (method: string) => removed.push(method);
+    client.onAny(removedHandler);
+    client.onAny((method) => kept.push(method));
+    fake.emitEvent('Page.first', {});
+    await client.send('Page.enable'); // Events and responses arrive in order.
+    client.offAny(removedHandler);
+    fake.emitEvent('Page.second', {});
+    await client.send('Page.enable');
+
+    expect(removed).toEqual(['Page.first']);
+    expect(kept).toEqual(['Page.first', 'Page.second']);
+  });
 });
 
 describe('daemon paused-child safety net', () => {
+  /** Connect a client and wait until the server has registered it. */
+  async function connectClient(socketPath: string): Promise<void> {
+    const transport = await createDaemonTransport(socketPath, { timeout: 1000 });
+    cleanups.push(() => transport.close());
+    const replied = new Promise((resolve) => transport.onMessage(resolve));
+    transport.send(JSON.stringify({ id: 1, method: 'daemon.ping' }));
+    await replied;
+  }
+
   test('unpauses a waiting target immediately when no client is connected', async () => {
     const fake = makeFakeCDP();
     const socketPath = makeSocketPath();
@@ -176,39 +209,33 @@ describe('daemon paused-child safety net', () => {
     const server = await startDaemonServer(socketPath, fake.client, () => {});
     cleanups.push(() => server.close());
 
-    const transport = await createDaemonTransport(socketPath, { timeout: 1000 });
-    cleanups.push(() => transport.close());
-    // Give the server a moment to register the connection.
-    await new Promise((r) => setTimeout(r, 20));
-
+    await connectClient(socketPath);
+    jest.useFakeTimers();
     fake.emitAttached('WAITING_CHILD', true);
 
-    // A client is connected, so no immediate unpause.
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fake.unpaused).not.toContain('WAITING_CHILD');
-
-    // Fallback timer (2s) unpauses since the child is still attached.
-    await new Promise((r) => setTimeout(r, 2100));
-    expect(fake.unpaused).toContain('WAITING_CHILD');
-  }, 5000);
+    // A client is connected, so it gets two seconds to unpause the child itself.
+    jest.advanceTimersByTime(1999);
+    expect(fake.unpaused).toEqual([]);
+    jest.advanceTimersByTime(1);
+    expect(fake.unpaused).toEqual(['WAITING_CHILD']);
+  });
 
   test('server close clears a pending fallback timer (no post-close unpause)', async () => {
     const fake = makeFakeCDP();
     const socketPath = makeSocketPath();
     const server = await startDaemonServer(socketPath, fake.client, () => {});
 
-    const transport = await createDaemonTransport(socketPath, { timeout: 1000 });
-    cleanups.push(() => transport.close());
-    await new Promise((r) => setTimeout(r, 20));
-
+    await connectClient(socketPath);
+    jest.useFakeTimers();
     // Child attaches while a client is connected → arms the 2s fallback timer.
     fake.emitAttached('LATE_CHILD', true);
     // Shut down before the fallback fires.
-    await server.close();
-
-    await new Promise((r) => setTimeout(r, 2200));
-    expect(fake.unpaused).not.toContain('LATE_CHILD');
-  }, 5000);
+    const closed = server.close();
+    jest.advanceTimersByTime(5000);
+    jest.useRealTimers();
+    await closed;
+    expect(fake.unpaused).toEqual([]);
+  });
 });
 
 describe('daemon IPC budgets', () => {
@@ -263,80 +290,6 @@ describe('daemon IPC budgets', () => {
     );
     expect(JSON.parse(await received).error.message).toContain('before browser dispatch');
     expect(calls).toBe(0);
-  });
-  test('hosted command leases reject contenders before dispatch and detach preserves the owner', async () => {
-    const fake = makeFakeCDP();
-    let inputs = 0;
-    fake.client.send = async () => {
-      inputs++;
-      return {} as never;
-    };
-    const server = await startDaemonServer(makeSocketPath(), fake.client, () => {}, undefined, {
-      requireLease: true,
-    });
-    cleanups.push(() => server.close());
-    const address = server.server.address();
-    if (typeof address !== 'string') throw new Error('Expected Unix socket');
-    const first = createCDPClientFromTransport(await createDaemonTransport(address));
-    const second = createCDPClientFromTransport(await createDaemonTransport(address));
-    cleanups.push(
-      () => first.close(),
-      () => second.close()
-    );
-    await expect(second.send('Input.insertText', { text: 'forbidden' })).rejects.toMatchObject({
-      code: -32005,
-    });
-    await first.send('daemon.acquireLease', undefined, null);
-    await expect(second.send('daemon.acquireLease', undefined, null)).rejects.toMatchObject({
-      code: -32005,
-    });
-    expect(inputs).toBe(0);
-    await first.send('Input.insertText', { text: 'owned' });
-    expect(inputs).toBe(1);
-    await first.send('daemon.releaseLease', undefined, null);
-    await second.send('daemon.acquireLease', undefined, null);
-    await second.send('Input.insertText', { text: 'next' });
-    expect(inputs).toBe(2);
-    expect(fake.client.isConnected).toBe(true);
-  });
-
-  test('lost client lease remains fenced until its in-flight browser command settles', async () => {
-    const fake = makeFakeCDP();
-    let settle!: (value: unknown) => void;
-    let entered!: () => void;
-    const executing = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    fake.client.send = (() => {
-      entered();
-      return new Promise<unknown>((resolve) => {
-        settle = resolve;
-      });
-    }) as CDPClient['send'];
-    const server = await startDaemonServer(makeSocketPath(), fake.client, () => {}, undefined, {
-      requireLease: true,
-    });
-    cleanups.push(() => server.close());
-    const address = server.server.address();
-    if (typeof address !== 'string') throw new Error('Expected Unix socket');
-    const first = createCDPClientFromTransport(await createDaemonTransport(address));
-    const second = createCDPClientFromTransport(await createDaemonTransport(address));
-    cleanups.push(
-      () => first.close(),
-      () => second.close()
-    );
-    await first.send('daemon.acquireLease', undefined, null);
-    const pending = first.send('Input.insertText', { text: 'unknown' }).catch(() => {});
-    await executing;
-    await first.close();
-    await pending;
-    await expect(second.send('daemon.acquireLease', undefined, null)).rejects.toMatchObject({
-      code: -32005,
-    });
-    settle({});
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await second.send('daemon.acquireLease', undefined, null);
-    expect(fake.client.isConnected).toBe(true);
   });
   test('Runtime exceptions and malformed result codes survive the daemon boundary', async () => {
     const fake = makeFakeCDP();

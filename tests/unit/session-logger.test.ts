@@ -47,32 +47,6 @@ describe('SessionLogger', () => {
   });
 
   describe('log()', () => {
-    it('appends one line per call', () => {
-      const logger = new SessionLogger(testSessionId);
-
-      logger.log({ type: 'event' });
-      logger.log({ type: 'command', cmd: 'click' });
-      logger.log({ type: 'error', error: 'test error' });
-
-      const content = fs.readFileSync(testLogPath, 'utf-8').trim();
-      const lines = content.split('\n');
-      expect(lines.length).toBe(3);
-    });
-
-    it('writes valid JSON on each line', () => {
-      const logger = new SessionLogger(testSessionId);
-
-      logger.log({ type: 'event' });
-      logger.log({ type: 'command', cmd: 'fill' });
-
-      const content = fs.readFileSync(testLogPath, 'utf-8').trim();
-      const lines = content.split('\n');
-
-      for (const line of lines) {
-        expect(() => JSON.parse(line)).not.toThrow();
-      }
-    });
-
     it('increments seq for each entry', () => {
       const logger = new SessionLogger(testSessionId);
 

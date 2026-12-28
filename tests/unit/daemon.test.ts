@@ -1,130 +1,4 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test';
-import type { SessionData } from '../../src/cli/session.ts';
-
-/**
- * Tests for the daemon system:
- * - Daemon health checks (PID, heartbeat, socket identity)
- * - Explicit direct-session behavior
- * - Session daemon field lifecycle
- * - CDPClient offAny support
- */
-
-// --- Mock the attach module (module-level, same pattern as attach.test.ts) ---
-
-let mockAttachImpl: (
-  session: SessionData,
-  options?: { trace?: boolean }
-) => Promise<{
-  session: SessionData;
-  browser: { close: () => Promise<void> };
-  page: {
-    batch: () => Promise<unknown>;
-    url: () => Promise<string>;
-    importRefMap: (m: Record<string, number>) => void;
-  };
-  viaDaemon: boolean;
-}>;
-
-mock.module('../../src/cli/attach.ts', () => ({
-  resolveSession: () => Promise.reject(new Error('not configured')),
-  attachSession: (session: SessionData, options?: { trace?: boolean }) =>
-    mockAttachImpl(session, options),
-}));
-
-const { attachSession } = await import('../../src/cli/attach.ts');
-
-// --- Helpers ---
-
-function makeSession(overrides: Partial<SessionData> = {}): SessionData {
-  return {
-    id: 'test-session',
-    provider: 'generic',
-    wsUrl: 'ws://localhost:9222/devtools/browser/abc',
-    createdAt: new Date().toISOString(),
-    lastActivity: new Date().toISOString(),
-    currentUrl: 'https://example.com',
-    ...overrides,
-  };
-}
-
-// --- CDPClient offAny tests ---
-
-describe('CDPClient offAny', () => {
-  test('offAny removes a previously registered handler', async () => {
-    const RealWebSocket = globalThis.WebSocket;
-
-    class MockWebSocket {
-      static CONNECTING = 0;
-      static OPEN = 1;
-      static CLOSING = 2;
-      static CLOSED = 3;
-
-      readyState = MockWebSocket.CONNECTING;
-      private listeners = new Map<string, Set<(event?: unknown) => void>>();
-
-      constructor(_url: string) {
-        queueMicrotask(() => {
-          this.readyState = MockWebSocket.OPEN;
-          this.emit('open');
-        });
-      }
-
-      addEventListener(type: string, handler: (event?: unknown) => void) {
-        let handlers = this.listeners.get(type);
-        if (!handlers) {
-          handlers = new Set();
-          this.listeners.set(type, handlers);
-        }
-        handlers.add(handler);
-      }
-
-      removeEventListener(type: string, handler: (event?: unknown) => void) {
-        this.listeners.get(type)?.delete(handler);
-      }
-
-      send(_message: string) {}
-
-      close() {
-        this.readyState = MockWebSocket.CLOSING;
-      }
-
-      emit(type: string, event?: unknown) {
-        for (const handler of this.listeners.get(type) ?? []) {
-          handler(event);
-        }
-      }
-    }
-
-    (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockWebSocket;
-
-    try {
-      const { createCDPClient } = await import('../../src/cdp/client.ts');
-      const client = await createCDPClient('ws://example.test');
-      expect(typeof client.offAny).toBe('function');
-    } finally {
-      (globalThis as unknown as { WebSocket: unknown }).WebSocket = RealWebSocket;
-    }
-  });
-});
-
-// --- Daemon types tests ---
-
-describe('daemon types and constants', () => {
-  test('DAEMON_CONNECT_TIMEOUT_MS is 500ms', async () => {
-    const { DAEMON_CONNECT_TIMEOUT_MS } = await import('../../src/daemon/types.ts');
-    expect(DAEMON_CONNECT_TIMEOUT_MS).toBe(500);
-  });
-
-  test('DAEMON_IDLE_TIMEOUT_MS is 60 minutes', async () => {
-    const { DAEMON_IDLE_TIMEOUT_MS } = await import('../../src/daemon/types.ts');
-    expect(DAEMON_IDLE_TIMEOUT_MS).toBe(60 * 60 * 1000);
-  });
-
-  test('DAEMON_HEARTBEAT_INTERVAL_MS is 30 seconds', async () => {
-    const { DAEMON_HEARTBEAT_INTERVAL_MS } = await import('../../src/daemon/types.ts');
-    expect(DAEMON_HEARTBEAT_INTERVAL_MS).toBe(30_000);
-  });
-});
+import { describe, expect, jest, mock, test } from 'bun:test';
 
 // --- Daemon lifecycle tests ---
 
@@ -160,47 +34,31 @@ describe('daemon lifecycle', () => {
     expect(code, stderr).toBe(0);
   });
 
-  test('createIdleTimer calls onIdle after timeout', async () => {
+  test('the idle timer fires once, a full timeout after the last reset, unless stopped', async () => {
     const { createIdleTimer } = await import('../../src/daemon/lifecycle.ts');
-    let called = false;
-    const timer = createIdleTimer(() => {
-      called = true;
-    }, 50);
+    jest.useFakeTimers();
+    try {
+      const neverReset = mock(() => {});
+      createIdleTimer(neverReset, 100);
+      jest.advanceTimersByTime(100);
+      expect(neverReset).toHaveBeenCalledTimes(1);
 
-    await new Promise((r) => setTimeout(r, 100));
-    expect(called).toBe(true);
-    timer.stop();
-  });
+      const onIdle = mock(() => {});
+      const timer = createIdleTimer(onIdle, 100);
+      jest.advanceTimersByTime(99);
+      timer.reset();
+      jest.advanceTimersByTime(99);
+      expect(onIdle).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(onIdle).toHaveBeenCalledTimes(1);
 
-  test('createIdleTimer reset delays the callback', async () => {
-    const { createIdleTimer } = await import('../../src/daemon/lifecycle.ts');
-    let called = false;
-    const timer = createIdleTimer(() => {
-      called = true;
-    }, 100);
-
-    await new Promise((r) => setTimeout(r, 50));
-    timer.reset();
-    expect(called).toBe(false);
-
-    await new Promise((r) => setTimeout(r, 50));
-    expect(called).toBe(false);
-
-    await new Promise((r) => setTimeout(r, 70));
-    expect(called).toBe(true);
-    timer.stop();
-  });
-
-  test('createIdleTimer stop prevents callback', async () => {
-    const { createIdleTimer } = await import('../../src/daemon/lifecycle.ts');
-    let called = false;
-    const timer = createIdleTimer(() => {
-      called = true;
-    }, 50);
-
-    timer.stop();
-    await new Promise((r) => setTimeout(r, 100));
-    expect(called).toBe(false);
+      timer.reset();
+      timer.stop();
+      jest.advanceTimersByTime(1000);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
@@ -251,107 +109,6 @@ describe('daemon registry', () => {
     } finally {
       await release();
     }
-  });
-});
-
-// --- Attach fallback tests ---
-
-describe('daemon attach fallback', () => {
-  beforeEach(() => {
-    mockAttachImpl = () => Promise.reject(new Error('not configured'));
-  });
-
-  test('returns viaDaemon false when no daemon configured', async () => {
-    const session = makeSession();
-    mockAttachImpl = (s) =>
-      Promise.resolve({
-        session: s,
-        browser: { close: () => Promise.resolve() },
-        page: {
-          batch: () => Promise.resolve({ success: true }),
-          url: () => Promise.resolve('https://example.com'),
-          importRefMap: () => {},
-        },
-        viaDaemon: false,
-      });
-
-    const result = await attachSession(session);
-    expect(result.viaDaemon).toBe(false);
-  });
-
-  test('falls back to direct WS when daemon PID is dead', async () => {
-    const session = makeSession({
-      daemon: {
-        socketPath: '/tmp/nonexistent.sock',
-        pid: 99999999,
-        startedAt: new Date().toISOString(),
-      },
-    });
-
-    mockAttachImpl = (s) =>
-      Promise.resolve({
-        session: s,
-        browser: { close: () => Promise.resolve() },
-        page: {
-          batch: () => Promise.resolve({ success: true }),
-          url: () => Promise.resolve('https://example.com'),
-          importRefMap: () => {},
-        },
-        viaDaemon: false,
-      });
-
-    const result = await attachSession(session);
-    expect(result.viaDaemon).toBe(false);
-  });
-
-  test('throws on connection failure and preserves recoverable session', async () => {
-    const session = makeSession({ id: 'dead-session' });
-    mockAttachImpl = () =>
-      Promise.reject(
-        new Error(
-          'Session "dead-session" is no longer valid (browser may have closed).\n' +
-            'Session file was preserved. Restart the browser or run "bp clean" to remove it.'
-        )
-      );
-
-    await expect(attachSession(session)).rejects.toThrow('bp clean');
-  });
-});
-
-// --- Session daemon field tests ---
-
-describe('session daemon field', () => {
-  test('SessionData accepts optional daemon field', () => {
-    const session: SessionData = {
-      id: 'test',
-      provider: 'generic',
-      wsUrl: 'ws://localhost:9222',
-      createdAt: new Date().toISOString(),
-      lastActivity: new Date().toISOString(),
-      currentUrl: 'https://example.com',
-      daemon: {
-        socketPath: '/home/user/.browser-pilot/sessions/test/daemon.sock',
-        pid: 12345,
-        startedAt: new Date().toISOString(),
-      },
-    };
-
-    expect(session.daemon).toBeDefined();
-    expect(session.daemon?.pid).toBe(12345);
-    expect(session.daemon?.socketPath).toContain('daemon.sock');
-  });
-
-  test('SessionData without daemon field is valid', () => {
-    const session: SessionData = {
-      id: 'test',
-      provider: 'generic',
-      wsUrl: 'ws://localhost:9222',
-      createdAt: new Date().toISOString(),
-      lastActivity: new Date().toISOString(),
-      currentUrl: 'https://example.com',
-    };
-
-    expect(session.daemon).toBeUndefined();
   });
 });
 

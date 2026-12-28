@@ -1,17 +1,21 @@
-import { afterAll, test as baseTest, beforeAll, describe, expect } from 'bun:test';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { homedir, networkInterfaces } from 'node:os';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { existsSync, readFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { parseJsonRecord } from '../../src/utils/json.ts';
-import { withRetry } from '../utils/retry.ts';
-import { generateSessionName, getWebSocketUrl, runCLI, setup, teardown } from './setup.ts';
+import {
+  generateSessionName,
+  getSessionDir,
+  getWebSocketUrl,
+  runCLI,
+  setup,
+  teardown,
+} from './setup.ts';
 
-const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
 const daemonDisabled = ['1', 'true'].includes(
   String(process.env['BROWSER_PILOT_NO_DAEMON'] ?? '').toLowerCase()
 );
-const test = baseTest;
-const daemonTest = baseTest.skipIf(daemonDisabled);
+const daemonTest = test.skipIf(daemonDisabled);
 
 let realtimeServer: ReturnType<typeof Bun.serve> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -169,317 +173,311 @@ describe('CLI env and trace regression coverage', () => {
   daemonTest(
     'uses the default daemon path for hot-socket waits and trace-backed assertions',
     async () => {
-      await withRetry(async () => {
-        const sessionName = generateSessionName();
-
-        try {
-          await connectDaemonSession(sessionName);
-
-          const openResult = await runCLI([
-            'exec',
-            '-s',
-            sessionName,
-            '--json',
-            JSON.stringify([
-              { action: 'goto', url: loopbackBaseUrl },
-              {
-                action: 'assertTextChanged',
-                selector: '#status',
-                from: 'Connecting',
-                to: 'Live',
-                timeout: 5000,
-              },
-            ]),
-          ]);
-          const openJson = expectExecSuccess(openResult);
-          expect(openJson.steps[1]?.text).toBe('Live');
-
-          const waitResult = await runCLI([
-            'exec',
-            '-s',
-            sessionName,
-            '--json',
-            JSON.stringify([
-              {
-                action: 'waitForWsMessage',
-                match: '*',
-                where: { type: 'heartbeat' },
-                timeout: 5000,
-              },
-              { action: 'assertNoConsoleErrors', windowMs: 300 },
-            ]),
-          ]);
-          const waitJson = expectExecSuccess(waitResult);
-          expect(waitJson.steps[0]?.result?.payload).toContain('"type":"heartbeat"');
-        } finally {
-          await cleanupSession(sessionName);
-        }
-      });
-    },
-    90000
-  );
-
-  test('persists granted permissions, geolocation, and visibility across stored commands', async () => {
-    await withRetry(async () => {
       const sessionName = generateSessionName();
 
       try {
         await connectDaemonSession(sessionName);
 
-        const gotoResult = await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          '--json',
-          JSON.stringify({ action: 'goto', url: loopbackBaseUrl }),
-        ]);
-        expectExecSuccess(gotoResult);
-
-        expect(
-          (await runCLI(['env', 'permissions', 'grant', 'geolocation', '-s', sessionName])).exitCode
-        ).toBe(0);
-        expect(
-          (await runCLI(['env', 'permissions', 'grant', 'microphone', '-s', sessionName])).exitCode
-        ).toBe(0);
-        const geolocationSet = await runCLI([
-          'env',
-          'geolocation',
-          'set',
-          '-s',
-          sessionName,
-          '--lat',
-          '51.5010',
-          '--lon',
-          '-0.1416',
-          '--json',
-        ]);
-        expect(geolocationSet.exitCode).toBe(0);
-        expect(geolocationSet.stdout).toContain('51.501');
-        expect(geolocationSet.stdout).toContain('-0.1416');
-
-        const permissionResult = await runCLI([
+        const openResult = await runCLI([
           'exec',
           '-s',
           sessionName,
           '--json',
           JSON.stringify([
-            { action: 'assertPermission', name: 'geolocation', state: 'granted' },
-            { action: 'assertPermission', name: 'microphone', state: 'granted' },
+            { action: 'goto', url: loopbackBaseUrl },
+            {
+              action: 'assertTextChanged',
+              selector: '#status',
+              from: 'Connecting',
+              to: 'Live',
+              timeout: 5000,
+            },
           ]),
         ]);
-        const permissionJson = expectExecSuccess(permissionResult);
-        expect(permissionJson.steps).toHaveLength(2);
+        const openJson = expectExecSuccess(openResult);
+        expect(openJson.steps[1]?.text).toBe('Live');
 
-        const originResult = await runCLI(['eval', '-s', sessionName, '--json', 'location.origin']);
-        expect(expectEvalResult(originResult)).toBe(new URL(loopbackBaseUrl).origin);
-
-        expect((await runCLI(['env', 'visibility', 'hidden', '-s', sessionName])).exitCode).toBe(0);
-        const hiddenResult = await runCLI([
+        const waitResult = await runCLI([
           'exec',
           '-s',
           sessionName,
           '--json',
-          JSON.stringify({
-            action: 'assertTextChanged',
-            selector: '#visibility',
-            from: 'Visible',
-            to: 'Hidden',
-            timeout: 5000,
-          }),
+          JSON.stringify([
+            {
+              action: 'waitForWsMessage',
+              match: '*',
+              where: { type: 'heartbeat' },
+              timeout: 5000,
+            },
+            { action: 'assertNoConsoleErrors', windowMs: 300 },
+          ]),
         ]);
-        expectExecSuccess(hiddenResult);
-
-        const hiddenState = await runCLI([
-          'eval',
-          '-s',
-          sessionName,
-          '--json',
-          'document.visibilityState',
-        ]);
-        expect(expectEvalResult(hiddenState)).toBe('hidden');
-
-        expect((await runCLI(['env', 'visibility', 'visible', '-s', sessionName])).exitCode).toBe(
-          0
-        );
-        const visibleResult = await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          '--json',
-          JSON.stringify({
-            action: 'assertTextChanged',
-            selector: '#visibility',
-            from: 'Hidden',
-            to: 'Visible',
-            timeout: 5000,
-          }),
-        ]);
-        expectExecSuccess(visibleResult);
-
-        const visibleState = await runCLI([
-          'eval',
-          '-s',
-          sessionName,
-          '--json',
-          'document.visibilityState',
-        ]);
-        expect(expectEvalResult(visibleState)).toBe('visible');
+        const waitJson = expectExecSuccess(waitResult);
+        expect(waitJson.steps[0]?.result?.payload).toContain('"type":"heartbeat"');
       } finally {
         await cleanupSession(sessionName);
       }
-    });
+    },
+    90000
+  );
+
+  test('persists granted permissions, geolocation, and visibility across stored commands', async () => {
+    const sessionName = generateSessionName();
+
+    try {
+      await connectDaemonSession(sessionName);
+
+      const gotoResult = await runCLI([
+        'exec',
+        '-s',
+        sessionName,
+        '--json',
+        JSON.stringify({ action: 'goto', url: loopbackBaseUrl }),
+      ]);
+      expectExecSuccess(gotoResult);
+
+      expect(
+        (await runCLI(['env', 'permissions', 'grant', 'geolocation', '-s', sessionName])).exitCode
+      ).toBe(0);
+      expect(
+        (await runCLI(['env', 'permissions', 'grant', 'microphone', '-s', sessionName])).exitCode
+      ).toBe(0);
+      const geolocationSet = await runCLI([
+        'env',
+        'geolocation',
+        'set',
+        '-s',
+        sessionName,
+        '--lat',
+        '51.5010',
+        '--lon',
+        '-0.1416',
+        '--json',
+      ]);
+      expect(geolocationSet.exitCode).toBe(0);
+      expect(geolocationSet.stdout).toContain('51.501');
+      expect(geolocationSet.stdout).toContain('-0.1416');
+
+      const permissionResult = await runCLI([
+        'exec',
+        '-s',
+        sessionName,
+        '--json',
+        JSON.stringify([
+          { action: 'assertPermission', name: 'geolocation', state: 'granted' },
+          { action: 'assertPermission', name: 'microphone', state: 'granted' },
+        ]),
+      ]);
+      const permissionJson = expectExecSuccess(permissionResult);
+      expect(permissionJson.steps).toHaveLength(2);
+
+      const originResult = await runCLI(['eval', '-s', sessionName, '--json', 'location.origin']);
+      expect(expectEvalResult(originResult)).toBe(new URL(loopbackBaseUrl).origin);
+
+      const position = await runCLI([
+        'eval',
+        '-s',
+        sessionName,
+        '--json',
+        `new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
+          ({ coords }) => resolve([coords.latitude, coords.longitude]), reject))`,
+      ]);
+      expect(expectEvalResult(position)).toEqual([51.501, -0.1416]);
+
+      expect((await runCLI(['env', 'visibility', 'hidden', '-s', sessionName])).exitCode).toBe(0);
+      const hiddenResult = await runCLI([
+        'exec',
+        '-s',
+        sessionName,
+        '--json',
+        JSON.stringify({
+          action: 'assertTextChanged',
+          selector: '#visibility',
+          from: 'Visible',
+          to: 'Hidden',
+          timeout: 5000,
+        }),
+      ]);
+      expectExecSuccess(hiddenResult);
+
+      const hiddenState = await runCLI([
+        'eval',
+        '-s',
+        sessionName,
+        '--json',
+        'document.visibilityState',
+      ]);
+      expect(expectEvalResult(hiddenState)).toBe('hidden');
+
+      expect((await runCLI(['env', 'visibility', 'visible', '-s', sessionName])).exitCode).toBe(0);
+      const visibleResult = await runCLI([
+        'exec',
+        '-s',
+        sessionName,
+        '--json',
+        JSON.stringify({
+          action: 'assertTextChanged',
+          selector: '#visibility',
+          from: 'Hidden',
+          to: 'Visible',
+          timeout: 5000,
+        }),
+      ]);
+      expectExecSuccess(visibleResult);
+
+      const visibleState = await runCLI([
+        'eval',
+        '-s',
+        sessionName,
+        '--json',
+        'document.visibilityState',
+      ]);
+      expect(expectEvalResult(visibleState)).toBe('visible');
+    } finally {
+      await cleanupSession(sessionName);
+    }
   }, 90000);
 
   test('applies offline and throttle network overrides to fetch requests', async () => {
-    await withRetry(async () => {
-      const sessionName = generateSessionName();
+    const sessionName = generateSessionName();
 
-      try {
-        await connectDaemonSession(sessionName);
+    try {
+      await connectDaemonSession(sessionName);
 
-        const gotoResult = await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          '--json',
-          JSON.stringify({ action: 'goto', url: loopbackBaseUrl }),
-        ]);
-        expectExecSuccess(gotoResult);
+      const gotoResult = await runCLI([
+        'exec',
+        '-s',
+        sessionName,
+        '--json',
+        JSON.stringify({ action: 'goto', url: loopbackBaseUrl }),
+      ]);
+      expectExecSuccess(gotoResult);
 
-        const baseline = await runCLI([
-          'eval',
-          '-s',
-          sessionName,
-          '--json',
-          "(async () => { try { await fetch('/ping?baseline=' + Date.now(), { cache: 'no-store' }); return 'ok'; } catch (error) { return 'err:' + String(error && error.message ? error.message : error); } })()",
-        ]);
-        expect(expectEvalResult(baseline)).toBe('ok');
+      const baseline = await runCLI([
+        'eval',
+        '-s',
+        sessionName,
+        '--json',
+        "(async () => { try { await fetch('/ping?baseline=' + Date.now(), { cache: 'no-store' }); return 'ok'; } catch (error) { return 'err:' + String(error && error.message ? error.message : error); } })()",
+      ]);
+      expect(expectEvalResult(baseline)).toBe('ok');
 
-        expect((await runCLI(['env', 'network', 'offline', '-s', sessionName])).exitCode).toBe(0);
-        const offline = await runCLI([
-          'eval',
-          '-s',
-          sessionName,
-          '--json',
-          "(async () => { try { await fetch('/ping?offline=' + Date.now(), { cache: 'no-store' }); return 'ok'; } catch (error) { return 'err:' + String(error && error.message ? error.message : error); } })()",
-        ]);
-        expect(expectEvalResult(offline)).toBe('err:Failed to fetch');
+      expect((await runCLI(['env', 'network', 'offline', '-s', sessionName])).exitCode).toBe(0);
+      const offline = await runCLI([
+        'eval',
+        '-s',
+        sessionName,
+        '--json',
+        "(async () => { try { await fetch('/ping?offline=' + Date.now(), { cache: 'no-store' }); return 'ok'; } catch (error) { return 'err:' + String(error && error.message ? error.message : error); } })()",
+      ]);
+      expect(expectEvalResult(offline)).toBe('err:Failed to fetch');
 
-        expect((await runCLI(['env', 'network', 'online', '-s', sessionName])).exitCode).toBe(0);
-        expect(
-          (
-            await runCLI([
-              'env',
-              'network',
-              'throttle',
-              '-s',
-              sessionName,
-              '--latency',
-              '250',
-              '--down',
-              '128kbps',
-              '--up',
-              '64kbps',
-            ])
-          ).exitCode
-        ).toBe(0);
+      expect((await runCLI(['env', 'network', 'online', '-s', sessionName])).exitCode).toBe(0);
+      expect(
+        (
+          await runCLI([
+            'env',
+            'network',
+            'throttle',
+            '-s',
+            sessionName,
+            '--latency',
+            '250',
+            '--down',
+            '128kbps',
+            '--up',
+            '64kbps',
+          ])
+        ).exitCode
+      ).toBe(0);
 
-        const throttled = await runCLI([
-          'eval',
-          '-s',
-          sessionName,
-          '--json',
-          "(async () => { const start = performance.now(); await fetch('/ping?throttle=' + Date.now(), { cache: 'no-store' }); return Math.round(performance.now() - start); })()",
-        ]);
-        expect(Number(expectEvalResult(throttled))).toBeGreaterThanOrEqual(200);
+      const throttled = await runCLI([
+        'eval',
+        '-s',
+        sessionName,
+        '--json',
+        "(async () => { const start = performance.now(); await fetch('/ping?throttle=' + Date.now(), { cache: 'no-store' }); return Math.round(performance.now() - start); })()",
+      ]);
+      expect(Number(expectEvalResult(throttled))).toBeGreaterThanOrEqual(200);
 
-        expect((await runCLI(['env', 'network', 'online', '-s', sessionName])).exitCode).toBe(0);
-      } finally {
-        await cleanupSession(sessionName);
-      }
-    });
+      expect((await runCLI(['env', 'network', 'online', '-s', sessionName])).exitCode).toBe(0);
+    } finally {
+      await cleanupSession(sessionName);
+    }
   }, 90000);
 
   test('captures websocket traffic from an already-live session in trace output', async () => {
-    await withRetry(
-      async () => {
-        const sessionName = generateSessionName();
-        const wsMatch = `*${new URL(lanBaseUrl).host}/ws*`;
-        const tracePath = join(
-          SESSION_DIR,
-          sessionName,
-          `trace-reconnect-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jsonl`
-        );
-
-        try {
-          await connectDaemonSession(sessionName);
-
-          const initialResult = await runCLI([
-            'exec',
-            '-s',
-            sessionName,
-            '--json',
-            JSON.stringify([
-              { action: 'goto', url: lanBaseUrl },
-              {
-                action: 'waitForWsMessage',
-                match: wsMatch,
-                where: { type: 'session.ready' },
-                timeout: 5000,
-              },
-              {
-                action: 'assertTextChanged',
-                selector: '#status',
-                from: 'Connecting',
-                to: 'Live',
-                timeout: 5000,
-              },
-            ]),
-          ]);
-          const initialJson = expectExecSuccess(initialResult);
-          expect(String(initialJson.steps[1]?.result?.requestId ?? '').length).toBeGreaterThan(0);
-
-          const traceProc = spawnCLI([
-            'trace',
-            'start',
-            '-s',
-            sessionName,
-            '--timeout',
-            '2500',
-            '-o',
-            tracePath,
-            '--json',
-          ]);
-
-          await Bun.sleep(1000);
-
-          const traceResult = await collectProcess(traceProc);
-          expect(traceResult.exitCode).toBe(0);
-          expect(existsSync(tracePath)).toBe(true);
-
-          const traceSummaryResult = await runCLI([
-            'trace',
-            'summary',
-            tracePath,
-            '--view',
-            'ws',
-            '--json',
-          ]);
-          expect(traceSummaryResult.exitCode).toBe(0);
-          const traceSummaryJson = traceSummaryResult.json as {
-            summary?: { totalEvents?: number; connections?: unknown[] };
-          };
-          expect(Number(traceSummaryJson.summary?.totalEvents ?? 0)).toBeGreaterThan(0);
-          expect(Array.isArray(traceSummaryJson.summary?.connections)).toBe(true);
-
-          const analysis = analyzeTraceWindow(tracePath);
-          expect(analysis.receivedCount).toBeGreaterThan(0);
-        } finally {
-          await cleanupSession(sessionName);
-        }
-      },
-      { retries: 1 }
+    const sessionName = generateSessionName();
+    const wsMatch = `*${new URL(lanBaseUrl).host}/ws*`;
+    const tracePath = join(
+      getSessionDir(),
+      sessionName,
+      `trace-reconnect-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jsonl`
     );
+
+    try {
+      await connectDaemonSession(sessionName);
+
+      const initialResult = await runCLI([
+        'exec',
+        '-s',
+        sessionName,
+        '--json',
+        JSON.stringify([
+          { action: 'goto', url: lanBaseUrl },
+          {
+            action: 'waitForWsMessage',
+            match: wsMatch,
+            where: { type: 'session.ready' },
+            timeout: 5000,
+          },
+          {
+            action: 'assertTextChanged',
+            selector: '#status',
+            from: 'Connecting',
+            to: 'Live',
+            timeout: 5000,
+          },
+        ]),
+      ]);
+      const initialJson = expectExecSuccess(initialResult);
+      expect(String(initialJson.steps[1]?.result?.requestId ?? '').length).toBeGreaterThan(0);
+
+      const traceResult = await runCLI([
+        'trace',
+        'start',
+        '-s',
+        sessionName,
+        '--timeout',
+        '2500',
+        '-o',
+        tracePath,
+        '--json',
+      ]);
+
+      expect(traceResult.exitCode).toBe(0);
+      expect(existsSync(tracePath)).toBe(true);
+
+      const traceSummaryResult = await runCLI([
+        'trace',
+        'summary',
+        tracePath,
+        '--view',
+        'ws',
+        '--json',
+      ]);
+      expect(traceSummaryResult.exitCode).toBe(0);
+      const traceSummaryJson = traceSummaryResult.json as {
+        summary?: { totalEvents?: number; connections?: unknown[] };
+      };
+      expect(Number(traceSummaryJson.summary?.totalEvents ?? 0)).toBeGreaterThan(0);
+      expect(Array.isArray(traceSummaryJson.summary?.connections)).toBe(true);
+
+      const events = readFileSync(tracePath, 'utf-8').trim().split('\n').map(parseJsonRecord);
+      expect(events.map((event) => event['event'])).toContain('ws.frame.received');
+    } finally {
+      await cleanupSession(sessionName);
+    }
   }, 90000);
 });
 
@@ -548,8 +546,6 @@ async function cleanupSession(sessionName: string): Promise<void> {
   // test, even when an assertion fails midway through the offline/throttle flow.
   await runCLI(['env', 'network', 'online', '-s', sessionName]).catch(() => {});
   await runCLI(['close', '-s', sessionName]).catch(() => {});
-  rmSync(join(SESSION_DIR, sessionName), { recursive: true, force: true });
-  rmSync(join(SESSION_DIR, `${sessionName}.json`), { force: true });
 }
 
 function expectExecSuccess(result: Awaited<ReturnType<typeof runCLI>>) {
@@ -571,53 +567,4 @@ function expectEvalResult(result: Awaited<ReturnType<typeof runCLI>>): unknown {
   const payload = result.json as { success?: boolean; result?: unknown };
   expect(payload.success).toBe(true);
   return payload.result;
-}
-
-function spawnCLI(args: string[]) {
-  const cliEntry = process.env['BROWSER_PILOT_TEST_CLI_ENTRY'] ?? './src/cli/index.ts';
-  return Bun.spawn(['bun', cliEntry, ...args], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-    stdin: 'ignore',
-  });
-}
-
-async function collectProcess(proc: ReturnType<typeof spawnCLI>) {
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-
-  return { stdout, stderr, exitCode };
-}
-
-function analyzeTraceWindow(tracePath: string) {
-  const events = readFileSync(tracePath, 'utf-8')
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => parseJsonRecord(line))
-    .filter((event) => event['channel'] === 'ws');
-
-  const closeIndex = events.findIndex((event) => event['event'] === 'ws.connection.closed');
-  const createIndex =
-    closeIndex >= 0
-      ? events.findIndex(
-          (event, index) => index > closeIndex && event['event'] === 'ws.connection.created'
-        )
-      : -1;
-  const between =
-    closeIndex >= 0 && createIndex >= 0 ? events.slice(closeIndex + 1, createIndex) : [];
-  const receivedBetweenCloseAndReconnect = between.filter(
-    (event) => event['event'] === 'ws.frame.received'
-  ).length;
-  const receivedCount = events.filter((event) => event['event'] === 'ws.frame.received').length;
-
-  return {
-    closeIndex,
-    createIndex,
-    receivedBetweenCloseAndReconnect,
-    receivedCount,
-  };
 }

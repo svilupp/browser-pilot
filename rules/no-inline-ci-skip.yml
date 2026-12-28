@@ -5,9 +5,8 @@ rule:
     - pattern: describe.skip($$$)
     - pattern: test.skip($$$)
     - pattern: it.skip($$$)
-message: "Move skipped tests to tests/quarantine/ instead of inline skip"
+    - pattern: $TEST.skipIf(!!process.env['CI'])
+message: "Fix or delete the test instead of skipping it inline or in CI"
 severity: warning
 files:
   - "tests/**/*.ts"
-ignores:
-  - "tests/quarantine/**"
