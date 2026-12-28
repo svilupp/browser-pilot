@@ -38,44 +38,6 @@ export async function expectTextContent(page: Page, text: string): Promise<void>
 }
 
 /**
- * Assert element is visible on page
- */
-export async function expectElementVisible(
-  page: Page,
-  selector: string,
-  timeout = 2000
-): Promise<void> {
-  const found = await page.waitFor(selector, { timeout, state: 'visible' });
-  expect(found).toBe(true);
-}
-
-/**
- * Assert element is hidden or not present
- */
-export async function expectElementHidden(
-  page: Page,
-  selector: string,
-  timeout = 2000
-): Promise<void> {
-  const found = await page.waitFor(selector, {
-    timeout,
-    state: 'hidden',
-    optional: true,
-  });
-  expect(found).toBe(true);
-}
-
-/**
- * Assert element does not exist in DOM
- */
-export async function expectElementNotExists(page: Page, selector: string): Promise<void> {
-  const exists = await page.evaluate((sel: string) => {
-    return document.querySelector(sel) !== null;
-  }, selector);
-  expect(exists).toBe(false);
-}
-
-/**
  * Assert input element has expected value
  */
 export async function expectInputValue(
@@ -137,26 +99,6 @@ export async function expectElementText(
 }
 
 /**
- * Assert element has expected attribute value
- */
-export async function expectAttribute(
-  page: Page,
-  selector: string,
-  attribute: string,
-  expected: string | null
-): Promise<void> {
-  const value = await page.evaluate(
-    (sel: string, attr: string) => {
-      const el = document.querySelector(sel);
-      return el?.getAttribute(attr) ?? null;
-    },
-    selector,
-    attribute
-  );
-  expect(value).toBe(expected);
-}
-
-/**
  * Assert element has expected CSS class
  */
 export async function expectHasClass(
@@ -174,18 +116,4 @@ export async function expectHasClass(
     className
   );
   expect(result).toBe(hasClass);
-}
-
-/**
- * Assert number of elements matching selector
- */
-export async function expectElementCount(
-  page: Page,
-  selector: string,
-  count: number
-): Promise<void> {
-  const actual = await page.evaluate((sel: string) => {
-    return document.querySelectorAll(sel).length;
-  }, selector);
-  expect(actual).toBe(count);
 }

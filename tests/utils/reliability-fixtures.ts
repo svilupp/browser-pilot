@@ -2,7 +2,14 @@
 export function reliabilityFixtures(pages = new Map<string, string>()) {
   const posts = new Map<string, number>();
   const orders = new Map<string, string>();
-  const response = { delay: 450, status: 200, reject: false, loseReply: false };
+  const response = {
+    delay: 450,
+    status: 200,
+    reject: false,
+    loseReply: false,
+    /** Replaces the delay: the reply waits until the test settles this promise. */
+    hold: undefined as Promise<void> | undefined,
+  };
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -15,8 +22,8 @@ export function reliabilityFixtures(pages = new Map<string, string>()) {
       ) {
         const key = order ?? (search || `?${pathname.slice('/save/'.length)}`);
         posts.set(key, (posts.get(key) ?? 0) + 1);
-        const { delay, status, reject, loseReply } = response;
-        await Bun.sleep(delay);
+        const { delay, status, reject, loseReply, hold } = response;
+        await (hold ?? Bun.sleep(delay));
         const code = key.includes('reject') ? 503 : status;
         const ok = code === 200 && !reject;
         if (order) orders.set(order, ok ? 'Saved' : 'Rejected');
@@ -63,7 +70,7 @@ export function reliabilityFixtures(pages = new Map<string, string>()) {
           : pages.get(pathname);
       if (!body) return new Response('Missing fixture', { status: 404 });
       return new Response(
-        `<!doctype html><meta charset="utf-8"><body><script>window.log=[]</script>${body}`,
+        `<!doctype html><meta charset="utf-8"><body><script>window.log=[];window.sent=[];{const send=fetch;window.fetch=(...a)=>{const r=send(...a);sent.push(r);return r}}</script>${body}`,
         { headers: { 'Content-Type': 'text/html' } }
       );
     },

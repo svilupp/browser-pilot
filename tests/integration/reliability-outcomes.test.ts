@@ -12,6 +12,8 @@ import {
 } from '../../src/index.ts';
 import { createTestHarness, destroyHarness, type TestHarness } from '../utils/harness.ts';
 import { reliabilityFixtures } from '../utils/reliability-fixtures.ts';
+import { waitUntil } from '../utils/retry.ts';
+import { blockRenderer, deadlineError } from '../utils/review-deadline.ts';
 
 let harness: TestHarness;
 let site: ReturnType<typeof reliabilityFixtures>;
@@ -31,11 +33,6 @@ beforeAll(async () => {
     `
       <button hidden id="late" onclick="log.push('late')">Late</button>
       <button id="arm" onclick="setTimeout(()=>document.querySelector('#late').hidden=false,650)">Arm</button>
-      <button id="block" onclick="setTimeout(()=>{
-        const end=performance.now()+650;
-        while(performance.now()<end) {}
-        document.querySelector('#late').hidden=false;
-      },30)">Block</button>
     `
   );
   site = reliabilityFixtures(pages);
@@ -47,52 +44,61 @@ afterAll(async () => {
   if (harness) await destroyHarness(harness);
 });
 
+const until = (read: () => boolean) => waitUntil(read, { interval: 12 });
+
 test('W1 explicit waits and required clicks reach delayed controls, with optional fast-fail', async () => {
-  const times: Record<string, number> = {};
+  const selectors = ['#missing', '#late'];
   for (const mode of ['wait', 'required', 'optional']) {
     await page.goto(`${site.base}/late`);
-    await Bun.sleep(600);
-    await page.click('#arm');
-    const start = performance.now();
-    const selectors = ['#missing', '#late'];
-    const success =
-      mode === 'wait'
-        ? await page.waitFor(selectors, { timeout: 2000, pollInterval: 30 })
-        : await page.click(selectors, { timeout: 2000, optional: mode === 'optional' });
-    times[mode] = Math.round(performance.now() - start);
-    expect(success).toBe(mode !== 'optional');
+    // Required calls must keep polling on a page that looks static, 500 ms after its load.
+    await waitUntil(() =>
+      page.evaluate<boolean>(
+        'performance.now() - performance.getEntriesByType("navigation")[0].loadEventEnd >= 500'
+      )
+    );
+    if (mode === 'optional') {
+      const start = performance.now();
+      expect(await page.click(selectors, { timeout: 20000, optional: true })).toBe(false);
+      expect(performance.now() - start).toBeLessThan(10000);
+    } else {
+      await page.click('#arm');
+      if (mode === 'wait') {
+        expect(await page.waitFor(selectors, { timeout: 10000, pollInterval: 30 })).toBe(true);
+        expect(await page.evaluate<boolean>('document.querySelector("#late").hidden')).toBe(false);
+      } else {
+        expect(await page.click(selectors, { timeout: 10000 })).toBe(true);
+      }
+    }
     expect(await page.evaluate<string[]>('log')).toEqual(mode === 'required' ? ['late'] : []);
   }
-  expect(times['optional']).toBeLessThan(550);
-  expect(times['required']).toBeLessThan(2000);
-  console.log('W1', { ...times, requiredHandlerCount: 1, optionalHandlerCount: 0 });
 });
 
 test('W1 blocked renderer keeps wait and input within the deadline', async () => {
   for (const mode of ['wait', 'click']) {
     await page.goto(`${site.base}/late`);
-    await page.click('#block');
-    await Bun.sleep(70);
-    const start = performance.now();
-    if (mode === 'wait') {
-      expect(await page.waitFor('#late', { timeout: 120, optional: true })).toBe(false);
-    } else {
-      await expect(page.click('#late', { timeout: 120 })).rejects.toThrow();
-      expect(page.getLastActionReceipt()?.dispatchState).toBe('not_dispatched');
+    // The renderer stays blocked until release, so only the deadline can end either call.
+    const release = blockRenderer(page, 'document.querySelector("#late").hidden = false');
+    try {
+      if (mode === 'wait') {
+        const start = performance.now();
+        expect(await page.waitFor('#late', { timeout: 120, optional: true })).toBe(false);
+        expect(performance.now() - start).toBeLessThan(10000);
+      } else {
+        await expect(page.click('#late', { timeout: 120 })).rejects.toThrow(deadlineError);
+        expect(page.getLastActionReceipt()?.dispatchState).toBe('not_dispatched');
+      }
+    } finally {
+      await release();
     }
-    const elapsed = Math.round(performance.now() - start);
-    expect(elapsed).toBeLessThan(360);
-    expect(await page.waitFor('#late', { timeout: 1400 })).toBe(true);
+    expect(await page.waitFor('#late')).toBe(true);
     expect(await page.evaluate<string[]>('log')).toEqual([]);
-    console.log('W1 blocked', { mode, elapsed, handlerCount: 0 });
   }
 });
 
 test('W1 cancelling resolution prevents input when the selector later appears', async () => {
   await page.goto(`${site.base}/late`);
-  await page.click('#arm');
   const step = (
-    await page.batch([{ action: 'click', selector: '#late', timeout: 2000 }], {
+    await page.batch([{ action: 'click', selector: '#late', timeout: 20000 }], {
       signal: AbortSignal.timeout(120),
     })
   ).steps[0]!;
@@ -101,10 +107,14 @@ test('W1 cancelling resolution prevents input when the selector later appears', 
     dispatchState: 'not_dispatched',
     retryDecisionReason: 'cancelled',
   });
-  expect(step.durationMs).toBeLessThan(360);
-  await page.waitFor('#late', { timeout: 1500 });
+  expect(step.durationMs).toBeLessThan(10000);
+  await page.evaluate(
+    'document.querySelector("#late").hidden = false; window.shown = performance.now()'
+  );
+  expect(await page.waitFor('#late')).toBe(true);
+  // Give a resolver that kept polling several chances to click.
+  await waitUntil(() => page.evaluate<boolean>('performance.now() - window.shown >= 500'));
   expect(await page.evaluate<string[]>('log')).toEqual([]);
-  console.log('W1 cancelled', { elapsed: step.durationMs, handlers: 0 });
 });
 
 const save = '#order-42 .save';
@@ -120,13 +130,20 @@ const transition = {
 async function startOrder(settings: Partial<typeof site.response> = {}, previous?: string) {
   Object.assign(
     site.response,
-    { delay: 450, status: 200, reject: false, loseReply: false },
+    { delay: 450, status: 200, reject: false, loseReply: false, hold: undefined },
     settings
   );
   site.posts.clear();
   site.orders.clear();
   if (previous) site.orders.set('42', previous);
   await page.goto(`${site.base}/orders`);
+}
+
+/** Keep save replies pending until the returned function runs. */
+function holdReplies() {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  site.response.hold = promise;
+  return resolve;
 }
 
 function postResponse(code: number) {
@@ -197,13 +214,16 @@ test('O1 both callers distinguish a fresh save, stale text and terminal rejectio
       const options = {
         selector: save,
         dangerous: true,
-        timeout: 1000,
-        ...(name === 'saved' ? {} : { observeTimeoutMs: 850 }),
+        // Rejections end observation early. A success with failIf guards uses the whole window.
+        observeTimeoutMs: { saved: 2000, stale: 850 }[name] ?? 10000,
         pollInterval: 35,
         expectAll: [postResponse(200), transition],
+        // The page also shows "Rejected" after a 503, so that case must rely on the response.
         failIf: [
           postResponse(503),
-          { kind: 'textAppears', selector: status, text: 'Rejected' } as const,
+          ...(name === '503'
+            ? []
+            : [{ kind: 'textAppears', selector: status, text: 'Rejected' } as const]),
         ],
       };
       const result =
@@ -231,7 +251,7 @@ test('O1 both callers distinguish a fresh save, stale text and terminal rejectio
       });
     }
   }
-}, 16000);
+}, 30000);
 
 for (const caller of ['batch', 'submit'] as const) {
   for (const mode of ['delayed no-op', 'immediate save'] as const) {
@@ -253,8 +273,7 @@ for (const caller of ['batch', 'submit'] as const) {
       const options = {
         selector: save,
         dangerous: true,
-        timeout: 1800,
-        observeTimeoutMs: 350,
+        observeTimeoutMs: delayed ? 350 : 10000,
         pollInterval: 25,
         expectAll: delayed ? [transition] : [transition, postResponse(200)],
       };
@@ -300,7 +319,6 @@ test('dispatch baseline leaves the receiver check after the observation read', a
         action: 'click',
         selector: save,
         dangerous: true,
-        timeout: 1200,
         expectAll: [transition],
       },
     ])
@@ -312,12 +330,6 @@ test('dispatch baseline leaves the receiver check after the observation read', a
   });
   await checkOrderCounts(0);
 });
-
-async function until(read: () => boolean) {
-  const deadline = performance.now() + 1800;
-  while (!read() && performance.now() < deadline) await Bun.sleep(12);
-  expect(read()).toBe(true);
-}
 
 test('O2 a lost CDP release reply preserves the uncertain receipt through reconciliation', async () => {
   const wsUrl = await getBrowserWebSocketUrl(`localhost:${harness.chrome.port}`);
@@ -362,8 +374,9 @@ test('O2 a lost CDP release reply preserves the uncertain receipt through reconc
           selector: save,
           dangerous: true,
           retry: 3,
-          timeout: 250,
-          observeTimeoutMs: 450,
+          // The dropped reply always uses up this budget, which must also cover the press.
+          timeout: 2000,
+          observeTimeoutMs: reconcile ? 10000 : 450,
           expectAll: [transition],
         },
       ]);
@@ -406,7 +419,7 @@ test('O2 lost server reply can be reconciled by a fresh read of the same record'
       selector: save,
       dangerous: true,
       retry: 3,
-      observeTimeoutMs: 1300,
+      observeTimeoutMs: 10000,
       expectAll: [transition],
     },
   ]);
@@ -433,6 +446,7 @@ test('O2 lost server reply can be reconciled by a fresh read of the same record'
 test('O2 lost reply and cancellation retain the receipt and stop dependent inputs', async () => {
   for (const cancelled of [false, true]) {
     await startOrder({ loseReply: true, delay: 350 });
+    const release = cancelled ? holdReplies() : undefined;
     const controller = new AbortController();
     const running = page.batch(
       [
@@ -441,7 +455,7 @@ test('O2 lost reply and cancellation retain the receipt and stop dependent input
           selector: save,
           dangerous: true,
           retry: 4,
-          observeTimeoutMs: 700,
+          observeTimeoutMs: cancelled ? 20000 : 2000,
           expectAll: [postResponse(200), transition],
         },
         { action: 'click', selector: '#order-17 .save' },
@@ -452,7 +466,7 @@ test('O2 lost reply and cancellation retain the receipt and stop dependent input
     if (cancelled) controller.abort();
     const start = performance.now();
     const batch = await running;
-    const elapsed = Math.round(performance.now() - start);
+    const elapsed = performance.now() - start;
     expect(batch.stoppedAtIndex).toBe(0);
     expect(batch.steps[0]).toMatchObject({
       outcomeStatus: 'unsafe_to_retry',
@@ -461,25 +475,22 @@ test('O2 lost reply and cancellation retain the receipt and stop dependent input
     });
     expect(batch.steps[0]?.dispatchState).toMatch(/^(dispatched|uncertain)$/);
     if (cancelled) {
-      expect(elapsed).toBeLessThan(250);
+      expect(elapsed).toBeLessThan(10000);
       expect(batch.steps[0]?.observation?.incomplete).toBe(true);
     } else {
       expect(batch.steps[0]?.observation?.failures).toContainEqual(
         expect.objectContaining({ kind: 'network', method: 'POST' })
       );
     }
+    release?.();
     await until(() => site.orders.get('42') === 'Saved');
-    console.log('O2 unknown', {
-      cancelled,
-      elapsed,
-      dispatch: batch.steps[0]?.dispatchState,
-      ...(await checkOrderCounts(1)),
-    });
+    await checkOrderCounts(1);
   }
 });
 
 test('a host deadline clips verification and zero takes a single sample', async () => {
   await startOrder();
+  let release = holdReplies();
   const action: Step = {
     action: 'click',
     selector: save,
@@ -493,25 +504,30 @@ test('a host deadline clips verification and zero takes a single sample', async 
     attempts: 1,
     observation: { samples: 1 },
   });
+  release();
   await until(() => site.orders.get('42') === 'Saved');
   await checkOrderCounts(1);
   await startOrder();
-  step = (await page.batch([action], { deadline: Date.now() + 260 })).steps[0]!;
+  release = holdReplies();
+  step = (
+    await page.batch([{ ...action, observeTimeoutMs: 20000 }], { deadline: Date.now() + 1500 })
+  ).steps[0]!;
   expect(step).toMatchObject({ outcomeStatus: 'unsafe_to_retry', attempts: 1, retrySafe: false });
-  expect(step.durationMs).toBeLessThan(410);
+  expect(step.durationMs).toBeLessThan(10000);
+  release();
   await until(() => site.orders.get('42') === 'Saved');
-  console.log('O2 host deadline', { duration: step.durationMs, ...(await checkOrderCounts(1)) });
+  await checkOrderCounts(1);
 });
 
 test('W2 idle includes an in-flight POST and clears it on success or network failure', async () => {
   for (const abortFetch of [false, true]) {
-    await startOrder({ delay: 420 });
-    if (abortFetch) {
-      await page.evaluate(`(() => {
-        const fetchRequest = window.fetch;
-        window.fetch = (url, opts) => fetchRequest(url, { ...opts, signal: AbortSignal.timeout(240) });
-      })()`);
-    }
+    await startOrder();
+    const release = holdReplies();
+    await page.evaluate(`(() => {
+      const fetchRequest = window.fetch;
+      window.saving = new AbortController();
+      window.fetch = (url, opts) => fetchRequest(url, { ...opts, signal: saving.signal });
+    })()`);
     await page.click(save);
     await until(() => site.posts.get('42') === 1);
     expect(await page.waitForNetworkIdle({ idleTime: 40, timeout: 100, optional: true })).toBe(
@@ -521,15 +537,13 @@ test('W2 idle includes an in-flight POST and clears it on success or network fai
       pendingRequests: 1,
       networkHistoryUnavailable: true,
     });
-    const start = performance.now();
-    expect(await page.waitForNetworkIdle({ idleTime: 80, timeout: 1300 })).toBe(true);
+    if (abortFetch) await page.evaluate('saving.abort()');
+    else release();
+    expect(await page.waitForNetworkIdle({ idleTime: 80, timeout: 10000 })).toBe(true);
     expect(page.getNetworkIdleDiagnostics()?.pendingRequests).toBe(0);
+    release();
     await until(() => site.orders.has('42'));
-    console.log('W2', {
-      abortFetch,
-      elapsed: Math.round(performance.now() - start),
-      ...(await checkOrderCounts(1)),
-    });
+    await checkOrderCounts(1);
   }
 });
 
@@ -548,18 +562,21 @@ test('O3 matches literal queries and POST only, with bounded redacted diagnostic
         <button id="save" onclick="save()">Save</button>
         <p id="status">Idle</p>
         <script>
+          let failures = 0, errors = 0;
+          addEventListener('error', () => errors++);
           function save() {
             log.push('save');
             fetch('/save${query}').catch(() => {});
             fetch('${postedPath}', {method:'POST'}).then(r => r.json()).then(() =>
               document.querySelector('#status').textContent='Saved');
-            for(let i=0;i<${failureCount};i++) fetch('/missing?token=private-value&i='+i).catch(() => {});
+            for(let i=0;i<${failureCount};i++) fetch('/missing?token=private-value&i='+i).then(() => failures++);
             for(let i=0;i<7;i++) setTimeout(() => { throw new Error('private-console-value'); }, i * 5);
           }
         </script>
       `
       );
-      Object.assign(site.response, { delay: 450, status: 200, reject: false, loseReply: false });
+      Object.assign(site.response, { status: 200, reject: false, loseReply: false });
+      const release = holdReplies();
       site.posts.clear();
       await page.goto(`${site.base}/observe${query}`);
       await page.evaluate(`void fetch('/save${query}')`);
@@ -568,7 +585,7 @@ test('O3 matches literal queries and POST only, with bounded redacted diagnostic
           action: 'click',
           selector: '#save',
           dangerous: true,
-          observeTimeoutMs: 900,
+          observeTimeoutMs: mode === 'matching' ? 10000 : 2500,
           expectAll: [
             { kind: 'networkResponse', method: 'POST', status: 200, urlPattern: url },
             { ...transition, selector: '#status' },
@@ -576,6 +593,8 @@ test('O3 matches literal queries and POST only, with bounded redacted diagnostic
         },
       ]);
       await peer.evaluate(`void fetch('/save${query}')`);
+      await waitUntil(() => page.evaluate<boolean>(`failures === ${failureCount} && errors === 7`));
+      release();
       const step = (await start).steps[0]!;
       expect(step.outcomeStatus).toBe(mode === 'matching' ? 'success' : 'unsafe_to_retry');
       const { observation } = step;
@@ -602,11 +621,12 @@ test('O3 matches literal queries and POST only, with bounded redacted diagnostic
     await peer.close();
     await peer.cdpClient.send('Target.closeTarget', { targetId: peer.targetId }, null);
   }
-}, 10000);
+}, 30000);
 
 test('W2 replaces the redirect hop by request ID and times out on an active poll', async () => {
   let redirects = 0;
   let polls = 0;
+  const poll = Promise.withResolvers<void>();
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -618,7 +638,7 @@ test('W2 replaces the redirect hop by request ID and times out on an active poll
       }
       if (path === '/poll') {
         polls++;
-        await Bun.sleep(550);
+        await poll.promise;
         return new Response('done');
       }
       return new Response('<!doctype html><title>Polling</title>', {
@@ -628,14 +648,15 @@ test('W2 replaces the redirect hop by request ID and times out on an active poll
   });
   const redirectPage = await harness.browser.newPage(server.url.origin, { background: true });
   try {
-    await redirectPage.waitForNetworkIdle({ timeout: 1000, idleTime: 60 });
+    await redirectPage.waitForNetworkIdle({ timeout: 10000, idleTime: 60 });
     await redirectPage.evaluate('void fetch("/redirect")');
     await until(() => polls === 1);
     expect(
       await redirectPage.waitForNetworkIdle({ timeout: 180, idleTime: 60, optional: true })
     ).toBe(false);
     expect(redirectPage.getNetworkIdleDiagnostics()?.pendingRequests).toBe(1);
-    expect(await redirectPage.waitForNetworkIdle({ timeout: 1300, idleTime: 80 })).toBe(true);
+    poll.resolve();
+    expect(await redirectPage.waitForNetworkIdle({ timeout: 10000, idleTime: 80 })).toBe(true);
     expect(redirectPage.getNetworkIdleDiagnostics()?.pendingRequests).toBe(0);
     expect(redirects).toBe(1);
     console.log('W2 redirect', { redirects, polls });

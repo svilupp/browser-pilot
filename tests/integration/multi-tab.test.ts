@@ -19,7 +19,8 @@ describe('Multi-tab browser operations', () => {
 
   test('closePage closes the named target instead of the first target', async () => {
     const pageOne: Page = await browser.newPage(`${baseUrl}/basic.html`);
-    const pageTwo: Page = await browser.newPage(`${baseUrl}/form.html`);
+    const pageTwo: Page = await browser.newPage();
+    await pageTwo.goto(`${baseUrl}/form.html`);
 
     const targetsBefore = await browser.listTargets();
     expect(targetsBefore.some((target) => target.targetId === pageOne.targetId)).toBe(true);

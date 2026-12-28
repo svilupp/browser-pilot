@@ -2,18 +2,15 @@
  * Retry utilities for flaky browser tests
  */
 
-export interface RetryOptions {
+interface RetryOptions {
   /** Number of retry attempts (default: 2) */
   retries?: number;
-  /** Capture screenshot on final failure (default: true) */
-  screenshotOnFailure?: boolean;
   /** Custom backoff delays in ms (default: [100, 200]) */
   backoff?: number[];
 }
 
 const DEFAULT_OPTIONS: Required<RetryOptions> = {
   retries: 2,
-  screenshotOnFailure: true,
   backoff: [100, 200],
 };
 
@@ -59,19 +56,7 @@ export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions =
 }
 
 /**
- * Create a test function wrapper with automatic retry
- */
-export function retryable(
-  testFn: () => Promise<void>,
-  options?: RetryOptions
-): () => Promise<void> {
-  return async () => {
-    await withRetry(testFn, options);
-  };
-}
-
-/**
- * Retry a specific assertion until it passes or times out
+ * Poll a condition until it holds or the time runs out
  */
 export async function waitUntil(
   condition: () => Promise<boolean> | boolean,
@@ -81,13 +66,7 @@ export async function waitUntil(
   const deadline = Date.now() + timeout;
 
   while (Date.now() < deadline) {
-    try {
-      if (await condition()) {
-        return;
-      }
-    } catch {
-      // Condition threw, keep trying
-    }
+    if (await condition()) return;
     await Bun.sleep(interval);
   }
 

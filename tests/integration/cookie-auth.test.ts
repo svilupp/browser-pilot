@@ -16,7 +16,8 @@ import * as chromeLauncher from 'chrome-launcher';
 import { captureCookieState, restoreCookieState } from '../../src/auth/cookie-state.ts';
 import { Page } from '../../src/browser/page.ts';
 import { createSessionScopedCDP } from '../../src/cdp/session-scope.ts';
-import { type Browser, connect, getBrowserWebSocketUrl } from '../../src/index.ts';
+import { type Browser, connect } from '../../src/index.ts';
+import { waitForDevTools } from '../utils/harness.ts';
 
 const APEX_HOST = 'bpauth.test';
 const SUB_HOST = `app.${APEX_HOST}`;
@@ -29,18 +30,6 @@ let baseUrl: string;
 function hasCookie(header: string | null, name: string): boolean {
   if (!header) return false;
   return header.split(';').some((part) => part.trim().startsWith(`${name}=`));
-}
-
-async function getWebSocketUrlWithRetry(host: string, timeoutMs = 5000): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      return await getBrowserWebSocketUrl(host);
-    } catch (err) {
-      if (Date.now() >= deadline) throw err;
-      await Bun.sleep(100);
-    }
-  }
 }
 
 beforeAll(async () => {
@@ -77,7 +66,7 @@ beforeAll(async () => {
     ],
   });
 
-  const wsUrl = await getWebSocketUrlWithRetry(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`localhost:${chrome.port}`);
   browser = await connect({ provider: 'generic', wsUrl, debug: false });
 });
 
@@ -158,43 +147,5 @@ describe('cookie snapshot auth (real Chrome)', () => {
     const cookieJar = await pageB.evaluate(() => document.cookie);
     expect(cookieJar).toContain('host_only_cookie=hv');
     expect(cookieJar).toContain('parent_cookie=pv');
-  });
-});
-
-describe('learning test: default browser context id explicit-vs-omitted (informational)', () => {
-  test('documents whether Storage.getCookies accepts an explicit default context id', async () => {
-    const page = await browser.newPage(`${baseUrl}/`);
-
-    const { targetInfos } = await page.cdpClient.send<{
-      targetInfos: Array<{ targetId: string; browserContextId?: string }>;
-    }>('Target.getTargets', undefined, null);
-    const info = targetInfos.find((t) => t.targetId === page.targetId);
-    expect(info).toBeDefined();
-
-    // Production code (resolveBrowserContextId) always OMITS the param for
-    // the default context; this learning test only observes whether passing
-    // it explicitly also happens to work, for documentation purposes.
-    if (!info?.browserContextId) {
-      console.log('[learning-test] default-context target reports no browserContextId at all');
-      return;
-    }
-
-    let acceptedExplicitDefaultContextId = true;
-    try {
-      await page.cdpClient.send(
-        'Storage.getCookies',
-        { browserContextId: info.browserContextId },
-        null
-      );
-    } catch {
-      acceptedExplicitDefaultContextId = false;
-    }
-
-    console.log(
-      `[learning-test] Storage.getCookies with explicit default browserContextId ` +
-        `${acceptedExplicitDefaultContextId ? 'SUCCEEDED' : 'FAILED'} (informational only; ` +
-        `production code always omits the param for the default context)`
-    );
-    // No assertion on the outcome itself — this is documentation, not a contract.
   });
 });

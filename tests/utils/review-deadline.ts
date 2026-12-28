@@ -1,14 +1,27 @@
 import assert from 'node:assert/strict';
 import type { Page } from '../../src/index.ts';
 
-/** Queue a real renderer task ahead of the fill, independent of the selector implementation. */
-export async function checkFillDeadline(page: Page) {
-  const blocked = page.evaluate(
-    '(() => { const end = performance.now() + 600; while (performance.now() < end) {} return true; })()'
+/** Keep the renderer busy, so queued page work waits, until the returned function runs. */
+export function blockRenderer(page: Page, setup = ''): () => Promise<void> {
+  const blocked = page.evaluate(`${setup}; while (true) {}`).then(
+    () => assert.fail('The blocking script ended on its own'),
+    () => {}
   );
-  const started = performance.now();
-  await assert.rejects(page.fill('#value', 'late write', { timeout: 100 }));
-  assert.ok(performance.now() - started < 400, 'fill exceeded its action deadline');
-  await blocked;
+  return async () => {
+    await page.cdpClient.send('Runtime.terminateExecution');
+    await blocked;
+  };
+}
+
+/** Ended by an action deadline of at most 999 ms, not by the 30 s limit on a CDP command. */
+export const deadlineError = /Action deadline exceeded|timed out after \d{1,3}ms/;
+
+export async function checkFillDeadline(page: Page) {
+  const release = blockRenderer(page);
+  try {
+    await assert.rejects(page.fill('#value', 'late write', { timeout: 100 }), deadlineError);
+  } finally {
+    await release();
+  }
   assert.equal(await page.evaluate('document.querySelector("#value").value'), 'leaf original');
 }

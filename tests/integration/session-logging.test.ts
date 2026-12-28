@@ -1,14 +1,12 @@
-/**
- * Session logging integration tests
- *
- * Tests that exec command logs actions to the canonical session trace file
- */
+/** `bp exec` writes its actions to the session's trace file. */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import * as fs from 'node:fs';
-import { homedir } from 'node:os';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Step } from '../../src/index.ts';
 import {
+  type CLIResult,
   generateSessionName,
   getBaseUrl,
   getWebSocketUrl,
@@ -16,185 +14,103 @@ import {
   setup,
   teardown,
 } from '../cli/setup.ts';
-import { withRetry } from '../utils/retry.ts';
 
-const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
+interface TraceEntry {
+  channel: string;
+  event: string;
+  severity: string;
+  traceId: string;
+  ts: string;
+  data: Record<string, unknown>;
+}
 
 describe('Session Logging Integration', () => {
-  beforeAll(setup);
-  afterAll(teardown);
-
-  describe('exec command logging', () => {
-    test('running bp exec creates log entries', async () => {
-      const sessionName = generateSessionName();
-
-      await withRetry(async () => {
-        const wsUrl = await getWebSocketUrl();
-        const baseUrl = getBaseUrl();
-
-        // Create session
-        await runCLI(['connect', '--provider', 'generic', '--url', wsUrl, '--name', sessionName]);
-
-        // Navigate
-        await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          JSON.stringify({ action: 'goto', url: `${baseUrl}/form.html` }),
-        ]);
-
-        // Click an element
-        await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          JSON.stringify({ action: 'click', selector: 'button[type="submit"]' }),
-        ]);
-
-        // Check trace file exists
-        const logPath = join(SESSION_DIR, sessionName, 'trace.jsonl');
-        expect(fs.existsSync(logPath)).toBe(true);
-
-        // Read log content
-        const content = fs.readFileSync(logPath, 'utf-8').trim();
-        const lines = content.split('\n');
-
-        // Should have multiple log entries (goto, batch event, click, batch event)
-        expect(lines.length).toBeGreaterThanOrEqual(2);
-
-        // Parse and verify entries
-        const entries = lines.map((line) => JSON.parse(line));
-
-        // Find the click action trace entry
-        const clickEntry = entries.find(
-          (e) => e.channel === 'action' && e.event === 'action.succeeded' && e.data?.cmd === 'click'
-        );
-        expect(clickEntry).toBeDefined();
-        expect(clickEntry?.severity).toBe('info');
-        expect(typeof clickEntry?.data?.durationMs).toBe('number');
-        expect(clickEntry?.traceId).toBeDefined();
-        expect(clickEntry?.ts).toBeDefined();
-
-        // Cleanup
-        await runCLI(['close', '-s', sessionName]).catch(() => {});
-
-        // Clean up log directory
-        const sessionDir = join(SESSION_DIR, sessionName);
-        if (fs.existsSync(sessionDir)) {
-          fs.rmSync(sessionDir, { recursive: true });
-        }
-      });
-    }, 60000);
-
-    test('log includes command, args, status, duration', async () => {
-      const sessionName = generateSessionName();
-
-      await withRetry(async () => {
-        const wsUrl = await getWebSocketUrl();
-        const baseUrl = getBaseUrl();
-
-        // Create session
-        await runCLI(['connect', '--provider', 'generic', '--url', wsUrl, '--name', sessionName]);
-
-        // Fill a form field
-        await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          JSON.stringify([
-            { action: 'goto', url: `${baseUrl}/form.html` },
-            { action: 'fill', selector: '#name', value: 'Test User' },
-          ]),
-        ]);
-
-        // Check trace file
-        const logPath = join(SESSION_DIR, sessionName, 'trace.jsonl');
-        expect(fs.existsSync(logPath)).toBe(true);
-
-        const content = fs.readFileSync(logPath, 'utf-8').trim();
-        const entries = content.split('\n').map((line) => JSON.parse(line));
-
-        // Find the fill action trace entry
-        const fillEntry = entries.find(
-          (e) => e.channel === 'action' && e.event === 'action.succeeded' && e.data?.cmd === 'fill'
-        );
-        expect(fillEntry).toBeDefined();
-        expect(fillEntry?.severity).toBe('info');
-        expect(typeof fillEntry?.data?.durationMs).toBe('number');
-        expect(fillEntry?.data?.durationMs).toBeGreaterThan(0);
-
-        // Find batch event
-        const batchEvent = entries.find((e) => e.channel === 'session' && e.event === 'batch');
-        expect(batchEvent).toBeDefined();
-        expect(batchEvent?.data?.args?.stepCount).toBe(2);
-        expect(batchEvent?.data?.legacy?.urlBefore).toBeDefined();
-        expect(batchEvent?.data?.legacy?.urlAfter).toBeDefined();
-
-        // Cleanup
-        await runCLI(['close', '-s', sessionName]).catch(() => {});
-
-        const sessionDir = join(SESSION_DIR, sessionName);
-        if (fs.existsSync(sessionDir)) {
-          fs.rmSync(sessionDir, { recursive: true });
-        }
-      });
-    }, 60000);
-
-    test('failed commands log error and hints', async () => {
-      const sessionName = generateSessionName();
-
-      await withRetry(async () => {
-        const wsUrl = await getWebSocketUrl();
-        const baseUrl = getBaseUrl();
-
-        // Create session
-        await runCLI(['connect', '--provider', 'generic', '--url', wsUrl, '--name', sessionName]);
-
-        // Navigate to form
-        await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          JSON.stringify({ action: 'goto', url: `${baseUrl}/form.html` }),
-        ]);
-
-        // Try to click a non-existent element (should fail)
-        await runCLI([
-          'exec',
-          '-s',
-          sessionName,
-          JSON.stringify({ action: 'click', selector: '#nonexistent-element', timeout: 1000 }),
-        ]);
-
-        // Check trace file
-        const logPath = join(SESSION_DIR, sessionName, 'trace.jsonl');
-        expect(fs.existsSync(logPath)).toBe(true);
-
-        const content = fs.readFileSync(logPath, 'utf-8').trim();
-        const entries = content.split('\n').map((line) => JSON.parse(line));
-
-        // Find the failed click action trace entry
-        const failedEntry = entries.find(
-          (e) => e.channel === 'action' && e.event === 'action.failed' && e.data?.cmd === 'click'
-        );
-        expect(failedEntry).toBeDefined();
-        expect(failedEntry?.severity).toBe('error');
-        expect(failedEntry?.data?.error).toBeDefined();
-        expect(failedEntry?.data?.error).toContain('not found');
-
-        // Should have hints for similar elements
-        if (failedEntry?.data?.hints) {
-          expect(Array.isArray(failedEntry.data.hints)).toBe(true);
-        }
-
-        // Cleanup
-        await runCLI(['close', '-s', sessionName]).catch(() => {});
-
-        const sessionDir = join(SESSION_DIR, sessionName);
-        if (fs.existsSync(sessionDir)) {
-          fs.rmSync(sessionDir, { recursive: true });
-        }
-      });
-    }, 60000);
+  let home: string;
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), 'bp-session-logging-'));
+    await setup();
   });
+  afterAll(async () => {
+    await teardown();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  /** Run each batch with `bp exec` in one new session and return its trace. */
+  async function trace(...batches: Step[][]): Promise<{ last: CLIResult; entries: TraceEntry[] }> {
+    const session = generateSessionName();
+    const env = { HOME: home };
+    const wsUrl = await getWebSocketUrl();
+    const connected = await runCLI(
+      ['connect', '--provider', 'generic', '--url', wsUrl, '--name', session],
+      { env }
+    );
+    expect(connected.exitCode, connected.stderr).toBe(0);
+    try {
+      let last = connected;
+      for (const steps of batches)
+        last = await runCLI(['exec', '-s', session, JSON.stringify(steps)], { env });
+      const file = join(home, '.browser-pilot', 'sessions', session, 'trace.jsonl');
+      const lines = (await readFile(file, 'utf-8')).trim().split('\n');
+      return { last, entries: lines.map((line) => JSON.parse(line) as TraceEntry) };
+    } finally {
+      await runCLI(['close', '-s', session], { env });
+    }
+  }
+
+  test('separate exec calls append successful actions to one trace', async () => {
+    const { last, entries } = await trace(
+      [{ action: 'goto', url: `${getBaseUrl()}/form.html` }],
+      [{ action: 'click', selector: 'button[type="submit"]' }]
+    );
+    expect(last.exitCode, last.stderr).toBe(0);
+
+    const actions = entries.filter((entry) => entry.event === 'action.succeeded');
+    expect(actions.map((entry) => entry.data['cmd'])).toEqual(['goto', 'click']);
+    expect(actions[1]).toMatchObject({
+      channel: 'action',
+      severity: 'info',
+      traceId: expect.any(String),
+      ts: expect.any(String),
+      data: { durationMs: expect.any(Number) },
+    });
+  }, 60000);
+
+  test('a batch logs its actions, step count and URLs', async () => {
+    const url = `${getBaseUrl()}/form.html`;
+    const { last, entries } = await trace([
+      { action: 'goto', url },
+      { action: 'fill', selector: '#name', value: 'Test User' },
+    ]);
+    expect(last.exitCode, last.stderr).toBe(0);
+
+    expect(
+      entries.find((entry) => entry.event === 'action.succeeded' && entry.data['cmd'] === 'fill')
+    ).toMatchObject({ channel: 'action', severity: 'info' });
+    expect(
+      entries.find((entry) => entry.channel === 'session' && entry.event === 'batch')
+    ).toMatchObject({
+      data: {
+        args: { stepCount: 2 },
+        legacy: { urlBefore: expect.any(String), urlAfter: url },
+      },
+    });
+  }, 60000);
+
+  test('a failed action logs its error and hints for similar elements', async () => {
+    const { entries } = await trace([
+      { action: 'goto', url: `${getBaseUrl()}/form.html` },
+      { action: 'click', selector: 'input', strictTarget: true },
+    ]);
+    expect(entries.find((entry) => entry.event === 'action.failed')).toMatchObject({
+      channel: 'action',
+      severity: 'error',
+      data: {
+        cmd: 'click',
+        error: expect.stringContaining('more than one'),
+        hints: expect.arrayContaining([
+          expect.objectContaining({ element: expect.objectContaining({ name: 'Name *' }) }),
+        ]),
+      },
+    });
+  }, 60000);
 });
