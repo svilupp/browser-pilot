@@ -22,18 +22,15 @@ describe('generateHintsFromSnapshot', () => {
 
   it('filters candidates by action type roles', () => {
     const snapshot = createMockSnapshot([
-      { ref: 'e1', role: 'button', name: 'Submit', selector: '#submit' },
-      { ref: 'e2', role: 'textbox', name: 'Email', selector: '#email' },
-      { ref: 'e3', role: 'link', name: 'Login', selector: 'a.login' },
+      { ref: 'e1', role: 'button', name: 'Account', selector: '#open' },
+      { ref: 'e2', role: 'textbox', name: 'Account', selector: '#name' },
+      { ref: 'e3', role: 'link', name: 'Account', selector: 'a.nav' },
     ]);
 
-    // Click action should only suggest buttons and links
-    const clickHints = generateHintsFromSnapshot(snapshot, ['#missing-btn'], 'click');
-    expect(clickHints.every((h) => ['button', 'link'].includes(h.element.role))).toBe(true);
-
-    // Fill action should only suggest textboxes
-    const fillHints = generateHintsFromSnapshot(snapshot, ['#missing-input'], 'fill');
-    expect(fillHints.every((h) => h.element.role === 'textbox')).toBe(true);
+    const refs = (action: string) =>
+      generateHintsFromSnapshot(snapshot, ['#account'], action).map((hint) => hint.element.ref);
+    expect(refs('click')).toEqual(['e1', 'e3']);
+    expect(refs('fill')).toEqual(['e2']);
   });
 
   it('returns max 3 hints by default', () => {
@@ -45,8 +42,8 @@ describe('generateHintsFromSnapshot', () => {
       { ref: 'e5', role: 'button', name: 'Button 5', selector: '#btn5' },
     ]);
 
-    const hints = generateHintsFromSnapshot(snapshot, ['#btn'], 'click');
-    expect(hints.length).toBeLessThanOrEqual(3);
+    const hints = generateHintsFromSnapshot(snapshot, ['#button'], 'click');
+    expect(hints).toHaveLength(3);
   });
 
   it('respects custom maxHints parameter', () => {
@@ -57,7 +54,7 @@ describe('generateHintsFromSnapshot', () => {
     ]);
 
     const hints = generateHintsFromSnapshot(snapshot, ['button'], 'click', 2);
-    expect(hints.length).toBeLessThanOrEqual(2);
+    expect(hints).toHaveLength(2);
   });
 
   it('extracts intent from aria-label selector', () => {
@@ -83,16 +80,25 @@ describe('generateHintsFromSnapshot', () => {
     expect(hints.some((h) => h.element.name === 'Login')).toBe(true);
   });
 
-  it('returns confidence levels based on score', () => {
+  it('is more confident in an exact name than in a partial one', () => {
     const snapshot = createMockSnapshot([
-      { ref: 'e1', role: 'button', name: 'Submit', selector: '#submit' },
+      { ref: 'e1', role: 'button', name: 'Submit Form', selector: '#other' },
+      { ref: 'e2', role: 'button', name: 'Submit', selector: '#other' },
     ]);
 
-    const hints = generateHintsFromSnapshot(snapshot, ['submit'], 'click');
-    expect(hints.length).toBeGreaterThan(0);
-    // Exact match should be high confidence
-    expect(hints[0]).toBeDefined();
-    expect(['high', 'medium', 'low']).toContain(hints[0]!.confidence);
+    const [exact, partial] = generateHintsFromSnapshot(snapshot, ['submit'], 'click');
+    expect(exact?.element.ref).toBe('e2');
+    expect(exact?.confidence).toBe('high');
+    expect(partial?.confidence).toBe('low');
+
+    const [longer] = generateHintsFromSnapshot(
+      createMockSnapshot([
+        { ref: 'e3', role: 'button', name: 'Submit button now', selector: '#submit' },
+      ]),
+      ['submit button'],
+      'click'
+    );
+    expect(longer?.confidence).toBe('medium');
   });
 
   it('includes disabled status in hints', () => {
@@ -120,8 +126,8 @@ describe('generateHintsFromSnapshot', () => {
       { ref: 'e1', role: 'textbox', name: 'Email', selector: '#email' },
     ]);
 
-    // Click action with only textbox elements should return empty
-    const hints = generateHintsFromSnapshot(snapshot, ['#missing'], 'click');
+    // The name matches, but a textbox is not a click candidate.
+    const hints = generateHintsFromSnapshot(snapshot, ['#email'], 'click');
     expect(hints).toEqual([]);
   });
 

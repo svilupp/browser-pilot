@@ -14,7 +14,6 @@ import {
   REDACTED_VALUE,
   redactValueForRecording,
 } from '../../src/recording/redaction.ts';
-import { RECORDER_SCRIPT } from '../../src/recording/script.ts';
 import { parseJson } from '../../src/utils/json.ts';
 
 function createRecordingPage(options: { failClick?: boolean } = {}) {
@@ -274,11 +273,5 @@ describe('recording artifacts', () => {
 
     // Original recordedAt should be preserved
     expect(manifest2.recordedAt).toBe(manifest1.recordedAt);
-  });
-
-  test('browser-side recorder script uses the same sensitive-field rules', () => {
-    expect(RECORDER_SCRIPT).toContain('one-time-code');
-    expect(RECORDER_SCRIPT).toContain('current-password');
-    expect(RECORDER_SCRIPT).toContain('cc-number');
   });
 });

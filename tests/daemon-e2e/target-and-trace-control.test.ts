@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { generateSessionName, runCLI } from '../cli/setup.ts';
 import { createAutoConnectHarness, destroyHarness } from '../utils/harness.ts';
+import { waitUntil } from '../utils/retry.ts';
 
 describe('Daemon target and trace control', () => {
   test('retargets exactly and runs a bounded background trace', async () => {
@@ -155,14 +156,21 @@ describe('Daemon target and trace control', () => {
         { env: harness.discoveryEnv }
       );
       expect(autoStarted.json).toMatchObject({ active: true, status: 'running' });
-      await Bun.sleep(1300);
-      const autoStopped = await runCLI(['trace', 'status', '-s', sessionName, '--json'], {
-        env: harness.discoveryEnv,
-      });
-      expect(autoStopped.json).toMatchObject({
-        active: false,
-        status: 'stopped',
-        stopReason: 'timeout',
+      let autoStopped: Awaited<ReturnType<typeof runCLI>> | undefined;
+      await waitUntil(
+        async () => {
+          autoStopped = await runCLI(['trace', 'status', '-s', sessionName, '--json'], {
+            env: harness.discoveryEnv,
+          });
+          // Keep waiting only for a valid status of a running trace; anything else is final.
+          const status = autoStopped.json as { active?: boolean } | undefined;
+          return autoStopped.exitCode !== 0 || status?.active !== true;
+        },
+        { timeout: 15000, message: 'trace did not stop at its time limit' }
+      );
+      expect(autoStopped).toMatchObject({
+        exitCode: 0,
+        json: { active: false, status: 'stopped', stopReason: 'timeout' },
       });
 
       await runCLI(['daemon', 'stop', '-s', sessionName], { env: harness.discoveryEnv });
@@ -173,5 +181,5 @@ describe('Daemon target and trace control', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 90000);
+  }, 180000);
 });

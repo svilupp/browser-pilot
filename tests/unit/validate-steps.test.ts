@@ -75,12 +75,6 @@ describe('validateSteps', () => {
   });
 
   describe('action name resolution', () => {
-    test('valid action passes', () => {
-      const result = validateSteps([{ action: 'click', selector: '#btn' }]);
-      expect(result.valid).toBe(true);
-      expect(result.errors).toHaveLength(0);
-    });
-
     test('all valid actions pass with required params', () => {
       const steps = [
         { action: 'goto', url: 'https://example.com' },
@@ -95,6 +89,7 @@ describe('validateSteps', () => {
         { action: 'focus', selector: '#input' },
         { action: 'hover', selector: '#btn' },
         { action: 'scroll', direction: 'down' },
+        { action: 'scroll', direction: 'down', amount: 500 },
         { action: 'wait', timeout: 1000 },
         { action: 'snapshot' },
         { action: 'forms' },
@@ -108,6 +103,7 @@ describe('validateSteps', () => {
         { action: 'switchToMain' },
       ];
       const result = validateSteps(steps);
+      expect(result.errors).toEqual([]);
       expect(result.valid).toBe(true);
     });
 
@@ -204,11 +200,6 @@ describe('validateSteps', () => {
   });
 
   describe('complex actions', () => {
-    test('select with native selector+value passes', () => {
-      const result = validateSteps([{ action: 'select', selector: '#sel', value: 'opt' }]);
-      expect(result.valid).toBe(true);
-    });
-
     test('select with custom trigger+option+value passes', () => {
       const result = validateSteps([
         { action: 'select', trigger: '.dropdown', option: '.item', value: 'opt' },
@@ -220,11 +211,6 @@ describe('validateSteps', () => {
       const result = validateSteps([{ action: 'select' }]);
       expect(result.valid).toBe(false);
       expect(result.errors[0]!.message).toContain('select requires either');
-    });
-
-    test('scroll with direction passes', () => {
-      const result = validateSteps([{ action: 'scroll', direction: 'down', amount: 500 }]);
-      expect(result.valid).toBe(true);
     });
 
     test('scroll with coordinates passes', () => {

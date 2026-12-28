@@ -108,6 +108,7 @@ export interface AssertionBeforeState {
     capturedAt: string;
     // (undocumented)
     fields: Record<string, string | null>;
+    matchCounts?: Record<string, number>;
     // (undocumented)
     targetIds: string[];
     // (undocumented)
@@ -1429,6 +1430,7 @@ export interface MatchedCondition {
     incomplete?: boolean;
     // (undocumented)
     matched: boolean;
+    selectorUsed?: string;
 }
 
 // @public (undocumented)
@@ -2608,7 +2610,7 @@ export interface RequestActions {
 // @public (undocumented)
 export type RequestHandler = (request: InterceptedRequest, actions: RequestActions) => void | Promise<void>;
 
-// @public
+// @public (undocumented)
 export class RequestInterceptor {
     constructor(cdp: CDPClient);
     addHandler(pattern: RequestPattern, handler: RequestHandler): () => void;
@@ -3658,10 +3660,10 @@ export interface WorkflowSummary {
 
 // Warnings were encountered during analysis:
 //
-// dist/index.d.ts:384:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
-// dist/page-DhK1Ue57.d.ts:1516:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
-// dist/page-DhK1Ue57.d.ts:1517:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
-// dist/page-DhK1Ue57.d.ts:1518:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
+// dist/index.d.ts:380:5 - (ae-forgotten-export) The symbol "CanonicalTraceEvent" needs to be exported by the entry point index.d.ts
+// dist/page-CTS9ML4j.d.ts:1519:9 - (ae-forgotten-export) The symbol "CoveringElement" needs to be exported by the entry point index.d.ts
+// dist/page-CTS9ML4j.d.ts:1520:9 - (ae-forgotten-export) The symbol "HitElement" needs to be exported by the entry point index.d.ts
+// dist/page-CTS9ML4j.d.ts:1521:9 - (ae-forgotten-export) The symbol "PointerEventsDiagnosis" needs to be exported by the entry point index.d.ts
 // dist/providers.d.ts:79:9 - (ae-forgotten-export) The symbol "LocalBrowserCandidate" needs to be exported by the entry point index.d.ts
 // dist/providers.d.ts:80:9 - (ae-forgotten-export) The symbol "LocalDiscoveryFailure" needs to be exported by the entry point index.d.ts
 

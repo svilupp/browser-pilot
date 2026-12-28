@@ -145,4 +145,4 @@ test('strict CLI refs require a record scope and retain it before pressing a rec
     await site.server.stop(true);
     await destroyHarness(harness);
   }
-}, 30000);
+}, 180000);

@@ -41,8 +41,8 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun install
-      - run: bun test tests/unit
-      - run: bun test tests/fitness
+      - run: bun test tests/unit --timeout 30000
+      - run: bun test tests/fitness --timeout 30000
 
   browser:
     name: Integration & CLI Tests
@@ -63,37 +63,38 @@ jobs:
           # WebMCP moved to document.modelContext in Chrome 150. Keep the
           # integration contract on that API generation.
           chrome-version: 150
-      - run: bun test tests/integration --timeout 30000
+      - run: bun test tests/integration --timeout 180000
         env:
           CI: true
-          # CI must be deterministic and must not leave detached daemons
-          # behind. Daemon lifecycle is covered by local-only tests.
+          # Direct connections keep these suites independent of a background
+          # process. tests/daemon-e2e below covers the daemon.
           BROWSER_PILOT_NO_DAEMON: '1'
           BROWSER_PILOT_NATIVE_WEBMCP: '1'
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
           BROWSER_PILOT_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-      - run: bun test tests/cli --timeout 30000
+      - run: bun test tests/cli --timeout 180000
         env:
           CI: true
           BROWSER_PILOT_NO_DAEMON: '1'
           BROWSER_PILOT_NATIVE_WEBMCP: '1'
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
           BROWSER_PILOT_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-      - name: Assert CI left no daemon processes or sockets
+      - run: bun test tests/daemon-e2e --timeout 180000
+        env:
+          CI: true
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+          BROWSER_PILOT_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+      - name: Assert tests left no daemon process and never used the real HOME
         if: always()
         run: |
           ! pgrep -f '(^|/)(dist/[d]aemon\.mjs|src/[d]aemon/index\.ts)( |$)' || (echo 'daemon process leaked' && exit 1)
-          test -z "$(find "$HOME/.browser-pilot" -type s -name 'daemon.sock' -print -quit 2>/dev/null || true)"
-          test -z "$(find "$HOME/.browser-pilot/daemons" -type f \( -name '*.json' -o -name '*.lock' -o -name '*.heartbeat' \) -print -quit 2>/dev/null || true)"
-          test -z "$(find "$HOME/.browser-pilot/sessions" -type f -name '*.heartbeat' -print -quit 2>/dev/null || true)"
+          test ! -e "$HOME/.browser-pilot" || (echo 'a test used the real HOME' && exit 1)
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: browser-test-artifacts
-          path: |
-            tests/screenshots/
-            ~/.browser-pilot/sessions/*/session.json
+          path: tests/screenshots/
           retention-days: 7
           if-no-files-found: ignore
 

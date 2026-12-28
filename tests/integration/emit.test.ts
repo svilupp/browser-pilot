@@ -42,7 +42,7 @@ describe('emit (integration)', () => {
       const entries = await waitForLogEntry(page, `entry.indexOf("${name}:open") !== -1`, 15000);
       if (entries.length === 0) throw new Error(`Timed out waiting for ${name} socket to open`);
     }
-  }, 60000);
+  }, 180000);
   afterAll(() => ctx.teardown());
 
   test('lists sockets across main frame, iframe, and worker', async () => {

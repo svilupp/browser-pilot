@@ -311,12 +311,7 @@ async function recoverDaemonAttachment(
           const spawned = spawnDaemon(recoverySession.id);
           spawnedDaemon = spawned;
           const readinessBudget = recoverySession.provider === 'cloudflare' ? 65000 : 3000;
-          const ready = await waitForDaemonReady(recoverySession.id, spawned, readinessBudget);
-          if (!ready) {
-            throw new Error(
-              `Daemon did not become ready within ${readinessBudget}ms (pid ${spawned.pid})`
-            );
-          }
+          await waitForDaemonReady(recoverySession.id, spawned, readinessBudget);
 
           recovered = await loadSession(recoverySession.id);
         }

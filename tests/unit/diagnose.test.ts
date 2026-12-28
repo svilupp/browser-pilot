@@ -1,31 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test';
-
-// Test the fuzzy query detection function
-describe('diagnose utilities', () => {
-  describe('isFuzzyQuery', () => {
-    // We need to test the function directly
-    // Since it's not exported, we'll test through integration
-
-    it('should be covered by integration tests', () => {
-      // Placeholder - the logic is tested via integration tests
-      expect(true).toBe(true);
-    });
-  });
-});
-
-describe('diagnose module imports', () => {
-  it('exports diagnoseElement function', async () => {
-    const module = await import('../../src/browser/diagnose.ts');
-    expect(typeof module.diagnoseElement).toBe('function');
-  });
-
-  it('exports DiagnoseResult type check via runtime', async () => {
-    // DiagnoseResult is a type, so we can't directly test it
-    // but we can check the module imports correctly
-    const module = await import('../../src/browser/diagnose.ts');
-    expect(module).toBeDefined();
-  });
-});
+import { CHECK_HIT_TARGET } from '../../src/browser/actionability.ts';
 
 describe('diagnose with mock page', () => {
   // Create a mock Page object for testing
@@ -42,6 +16,8 @@ describe('diagnose with mock page', () => {
     refMap?: Record<string, number>;
     querySelectorResult?: { nodeId: number } | null;
     describeNodeResult?: { node: { backendNodeId: number } };
+    visible?: boolean;
+    hit?: Record<string, unknown>;
   }) {
     const {
       snapshotResult = {
@@ -50,10 +26,12 @@ describe('diagnose with mock page', () => {
       refMap = {},
       querySelectorResult = null,
       describeNodeResult = { node: { backendNodeId: 1 } },
+      visible = true,
+      hit = { actionable: true },
     } = options;
 
     const mockCdp = {
-      send: mock((method: string, _params?: Record<string, unknown>) => {
+      send: mock((method: string, params?: Record<string, unknown>) => {
         if (method === 'DOM.getDocument') {
           return Promise.resolve({ root: { nodeId: 1 } });
         }
@@ -69,11 +47,17 @@ describe('diagnose with mock page', () => {
         if (method === 'DOM.resolveNode') {
           return Promise.resolve({ object: { objectId: 'test' } });
         }
+        if (
+          method === 'Runtime.callFunctionOn' &&
+          params?.['functionDeclaration'] === CHECK_HIT_TARGET
+        ) {
+          return Promise.resolve({ result: { value: hit } });
+        }
         if (method === 'Runtime.callFunctionOn') {
           return Promise.resolve({
             result: {
               value: {
-                visible: true,
+                visible,
                 display: 'block',
                 visibility: 'visible',
                 opacity: 1,
@@ -131,6 +115,27 @@ describe('diagnose with mock page', () => {
     }
   });
 
+  it('suggests the ref when the snapshot has no real selector', async () => {
+    const { diagnoseElement } = await import('../../src/browser/diagnose.ts');
+    const page = createMockPage({
+      snapshotResult: {
+        interactiveElements: [
+          { ref: 'e7', role: 'button', name: 'Save', selector: '[data-backend-node-id="7"]' },
+        ],
+      },
+      refMap: { e7: 7 },
+      querySelectorResult: { nodeId: 5 },
+      describeNodeResult: { node: { backendNodeId: 7 } },
+    });
+
+    expect(await diagnoseElement(page as never, 'save')).toMatchObject({
+      candidates: [{ ref: 'e7', selector: 'ref:e7' }],
+    });
+    const exact = await diagnoseElement(page as never, '.icon');
+    expect(exact.matched && exact.suggestedSelectors).toContain('ref:e7');
+    expect(JSON.stringify(exact)).not.toContain('data-backend-node-id');
+  });
+
   it('returns exact match when CSS selector finds element', async () => {
     const { diagnoseElement } = await import('../../src/browser/diagnose.ts');
 
@@ -150,9 +155,29 @@ describe('diagnose with mock page', () => {
     expect(result.matched).toBe(true);
     if (result.matched) {
       expect(result.element.backendNodeId).toBe(123);
-      expect(result.visibility).toBeDefined();
-      expect(result.interactivity).toBeDefined();
+      expect(result.visibility.visible).toBe(true);
+      expect(result.interactivity).toMatchObject({ clickable: true, covered: false });
     }
+  });
+
+  it.each([
+    ['hidden', { visible: false }, 'not visible', false, false],
+    ['covered', { hit: { actionable: false } }, 'covered by another element', true, true],
+    [
+      'pointer-events:none',
+      { hit: { actionable: false, pointerEvents: { target: 'none' } } },
+      'pointer-events:none',
+      true,
+      false,
+    ],
+  ])('reports a %s element as not clickable', async (_name, state, reason, visible, covered) => {
+    const { diagnoseElement } = await import('../../src/browser/diagnose.ts');
+    const page = createMockPage({ querySelectorResult: { nodeId: 5 }, ...state });
+    expect(await diagnoseElement(page as never, '#submit')).toMatchObject({
+      matched: true,
+      visibility: { visible },
+      interactivity: { clickable: false, covered, reason },
+    });
   });
 
   it('returns exact match for ref: selector', async () => {
@@ -218,7 +243,7 @@ describe('diagnose with mock page', () => {
 
     expect(result.matched).toBe(false);
     if (!result.matched) {
-      expect(result.candidates.length).toBeLessThanOrEqual(2);
+      expect(result.candidates).toHaveLength(2);
     }
   });
 });

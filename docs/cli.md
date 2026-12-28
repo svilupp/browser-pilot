@@ -26,7 +26,7 @@ Global options:
 - `-s, --session <id>` select a session
 - `--json` emit machine-readable output
 - `--pretty` emit readable text output
-- `--debug` enable CDP transport logs
+- `--debug` enable CDP transport logs; text sent by typing shows only its length, but script source and page content stay visible
 - `--trace` legacy alias for `--debug`
 - `--env-file <path>` load environment variables from a file (default: `.env`)
 
@@ -277,7 +277,7 @@ New widget actions:
 - `chooseOption`: custom combobox interaction
 - `upload`: file upload with verification
 - `review`: structured page state extraction
-- `delta`: page change detection
+- `delta`: same page state as `review`; compare states with `bp snapshot --diff prev.json`
 
 Likely next steps:
 
@@ -582,6 +582,8 @@ bp daemon list --json
 bp daemon stop --daemon-id <id>
 ```
 
+`bp list` removes the local records and logs of sessions unused for more than two days, unless their browser or daemon is still running. Hosted browsers and remote launch URLs are not checked.
+
 `daemon status` and `daemon stop` verify the daemon's identity on its control socket.
 A successful identity ping with a live browser connection establishes health
 even when the heartbeat is stale. Stop asks the daemon to shut down while idle.
@@ -601,7 +603,8 @@ For a plain `session_busy`, wait for the current owner to release the lease.
 Leave its journal in place. An `unfinished prior owner` error names the journal
 under `~/.browser-pilot/owner-journals/` or the legacy session or temporary directory.
 Browser-specific endpoints share a journal across aliases. Endpoints that open
-a fresh browser on each connection use a journal per named session.
+a fresh browser on each connection use a journal per named session. `bp clean`
+keeps both kinds, because a write may still need reconciling.
 
 Before clearing an unfinished journal, verify that its owning daemon has stopped
 and reconcile any write whose outcome is uncertain. Clear any legacy marker named

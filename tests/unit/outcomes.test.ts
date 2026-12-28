@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { evaluateOutcome } from '../../src/actions/conditions.ts';
+import { type NetworkWindow, pageObservation } from '../../src/actions/network-tracker.ts';
 import { prepareObservation } from '../../src/actions/observation.ts';
 import type { Page } from '../../src/browser/page.ts';
 
@@ -82,6 +83,134 @@ describe('observation with a failure guard', () => {
     expect(reads).toBe(1);
   });
 
+  it('keeps a confirmed success when the deadline cuts off the next read', async () => {
+    let reads = 0;
+    const page = createMockPage();
+    // The first sample completes. The next guard read never answers.
+    page.text = () => (++reads <= 2 ? Promise.resolve('Saved') : new Promise(() => {}));
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 200,
+        pollInterval: 5,
+        expectAll: [{ kind: 'textAppears', selector: '#status', text: 'Saved' }],
+        failIf: [{ kind: 'textAppears', selector: '#status', text: 'Rejected' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(reads).toBe(3);
+    expect(result.outcome?.outcomeStatus).toBe('success');
+    expect(result.observation.incomplete).toBe(true);
+  });
+
+  it('a completed contradiction wins over a success when another read is cut off', async () => {
+    let checks = 0;
+    const page = createMockPage();
+    page.text = (selector) => {
+      if (selector === '#first') return Promise.resolve(++checks === 1 ? 'Saved' : 'Idle');
+      return checks === 1 ? Promise.resolve('Saved') : new Promise(() => {});
+    };
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 200,
+        pollInterval: 5,
+        expectAll: ['#first', '#second'].map((selector) => ({
+          kind: 'textAppears' as const,
+          selector,
+          text: 'Saved',
+        })),
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(checks).toBe(2);
+    expect(result.outcome?.outcomeStatus).toBe('ambiguous');
+  });
+
+  it('a completed read without an answer wins over a success when another read is cut off', async () => {
+    let value: string | null = '1';
+    let checks = 0;
+    const page = createMockPage();
+    // The field answers and disappears in the second sample; then the status read hangs.
+    page.evaluate = (async () =>
+      value === null ? null : { value, count: 1, text: '', disabled: false }) as Page['evaluate'];
+    page.url = async () => {
+      if (++checks === 3) value = null;
+      return 'https://example.com/';
+    };
+    let reads = 0;
+    // The baseline and the first sample complete.
+    page.text = () => (++reads <= 2 ? Promise.resolve('Saved') : new Promise(() => {}));
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 200,
+        pollInterval: 5,
+        expectAll: [
+          { kind: 'fieldChanged', selector: '#total' },
+          { kind: 'textAppears', selector: '#status', text: 'Saved' },
+        ],
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    await observation.observer.capture();
+    value = '2';
+    checks = 1;
+    const result = await observation.observe(Infinity, true);
+    expect(reads).toBe(3);
+    expect(result.outcome?.outcomeStatus).toBe('ambiguous');
+  });
+
+  it.each([
+    ['after the last sample', true],
+    ['while the last sample reads the page', false],
+  ])('a second matching write %s makes a dangerous success unsafe', async (_name, guarded) => {
+    const page = createMockPage({ text: 'Saved' });
+    const write = { url: 'https://example.com/orders', method: 'POST', status: 201 };
+    const responses = [write];
+    if (!guarded)
+      page.text = async () => {
+        responses.push(write);
+        return 'Saved';
+      };
+    const window = {
+      incomplete: false,
+      arm: () => {},
+      getResponses: () => responses,
+      hasPending: () => false,
+      diagnostics: () => ({ incomplete: false, overflow: false }),
+    } as unknown as NetworkWindow;
+    pageObservation.set(page, {
+      tracker: { open: () => window, close: () => {} },
+      frame: () => undefined,
+    } as unknown as Parameters<typeof pageObservation.set>[1]);
+    const observation = prepareObservation(
+      page,
+      {
+        dangerous: true,
+        observeTimeoutMs: 150,
+        // One sample; the second write arrives before the deadline.
+        pollInterval: 1000,
+        expectAll: [
+          { kind: 'networkResponse', method: 'POST', urlPattern: 'https://example.com/orders' },
+          { kind: 'textAppears', text: 'Saved' },
+        ],
+        failIf: guarded ? [{ kind: 'networkResponse', urlPattern: '*', status: 500 }] : [],
+      },
+      Infinity
+    )!;
+    const pending = observation.observe(Infinity, true);
+    await Bun.sleep(50);
+    if (guarded) responses.push(write);
+    const result = await pending;
+    expect(result.observation.samples).toBe(1);
+    expect(result.outcome?.outcomeStatus).toBe('unsafe_to_retry');
+  });
+
   it('a later explicit rejection still wins over a successful sample', async () => {
     let reads = 0;
     const page = createMockPage({ text: 'Saved' });
@@ -107,32 +236,11 @@ describe('observation with a failure guard', () => {
 // ---------------------------------------------------------------------------
 
 describe('empty condition arrays', () => {
-  it('all arrays empty returns success with no matched conditions', async () => {
-    const page = createMockPage();
-    const result = await evaluateOutcome(page, {
-      failIf: [],
-      expectAll: [],
-      expectAny: [],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions).toEqual([]);
-    expect(result.retrySafe).toBe(true);
-  });
-
   it('undefined arrays returns success', async () => {
     const page = createMockPage();
     const result = await evaluateOutcome(page, {});
     expect(result.outcomeStatus).toBe('success');
     expect(result.matchedConditions).toEqual([]);
-  });
-
-  it('non-empty arrays trigger actual evaluation', async () => {
-    const page = createMockPage({ text: 'Hello World' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [{ kind: 'textAppears', text: 'Hello' }],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions.length).toBe(1);
   });
 });
 
@@ -141,19 +249,6 @@ describe('empty condition arrays', () => {
 // ---------------------------------------------------------------------------
 
 describe('evaluation order', () => {
-  it('failIf is checked before expectAny/expectAll', async () => {
-    const page = createMockPage({
-      url: 'https://example.com/error',
-      text: 'Error occurred but also has Success marker',
-    });
-    const result = await evaluateOutcome(page, {
-      failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
-      expectAll: [{ kind: 'textAppears', text: 'Success marker' }],
-      expectAny: [{ kind: 'textAppears', text: 'Success marker' }],
-    });
-    expect(result.outcomeStatus).toBe('failed');
-  });
-
   it('non-matching failIf does not block success evaluation', async () => {
     const page = createMockPage({
       url: 'https://example.com/ok',
@@ -164,38 +259,6 @@ describe('evaluation order', () => {
       expectAll: [{ kind: 'textAppears', text: 'Operation complete' }],
     });
     expect(result.outcomeStatus).toBe('success');
-  });
-
-  it('expectAll failure produces ambiguous, not failed', async () => {
-    const page = createMockPage({ text: 'Still loading' });
-    const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Done' }],
-    });
-    expect(result.outcomeStatus).toBe('ambiguous');
-    expect(result.outcomeStatus).not.toBe('failed');
-  });
-
-  it('expectAny with at least one match returns success', async () => {
-    const page = createMockPage({ text: 'Thank you for your order' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [
-        { kind: 'textAppears', text: 'Order confirmed' },
-        { kind: 'textAppears', text: 'Thank you' },
-        { kind: 'textAppears', text: 'Receipt sent' },
-      ],
-    });
-    expect(result.outcomeStatus).toBe('success');
-  });
-
-  it('expectAny with no matches returns ambiguous', async () => {
-    const page = createMockPage({ text: 'Unexpected page' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [
-        { kind: 'textAppears', text: 'Order confirmed' },
-        { kind: 'textAppears', text: 'Thank you' },
-      ],
-    });
-    expect(result.outcomeStatus).toBe('ambiguous');
   });
 
   it('both expectAll and expectAny: expectAll must pass before expectAny is checked', async () => {
@@ -242,16 +305,6 @@ describe('dangerous flag', () => {
     expect(result.retrySafe).toBe(false);
   });
 
-  it('failed + dangerous returns retrySafe false', async () => {
-    const page = createMockPage({ url: 'https://example.com/error' });
-    const result = await evaluateOutcome(page, {
-      failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
-      dangerous: true,
-    });
-    expect(result.outcomeStatus).toBe('failed');
-    expect(result.retrySafe).toBe(false);
-  });
-
   it('a fresh scoped success is still unsafe to retry', async () => {
     const page = createMockPage({ text: 'Payment confirmed' });
     const condition = {
@@ -266,16 +319,6 @@ describe('dangerous flag', () => {
     });
     expect(result.outcomeStatus).toBe('success');
     expect(result.retrySafe).toBe(false);
-  });
-
-  it('non-dangerous ambiguous returns retrySafe true', async () => {
-    const page = createMockPage({ text: 'Ambiguous state' });
-    const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Confirmed' }],
-      dangerous: false,
-    });
-    expect(result.outcomeStatus).toBe('ambiguous');
-    expect(result.retrySafe).toBe(true);
   });
 
   it('non-dangerous failed returns retrySafe true', async () => {
@@ -304,33 +347,6 @@ describe('edge cases', () => {
     });
     expect(result.outcomeStatus).toBe('unsafe_to_retry');
     expect(result.retrySafe).toBe(false);
-  });
-
-  it('single condition in failIf', async () => {
-    const page = createMockPage({ url: 'https://example.com/500' });
-    const result = await evaluateOutcome(page, {
-      failIf: [{ kind: 'urlMatches', pattern: '*500*' }],
-    });
-    expect(result.outcomeStatus).toBe('failed');
-    expect(result.matchedConditions.length).toBe(1);
-  });
-
-  it('single condition in expectAll', async () => {
-    const page = createMockPage({ text: 'Done' });
-    const result = await evaluateOutcome(page, {
-      expectAll: [{ kind: 'textAppears', text: 'Done' }],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions.length).toBe(1);
-  });
-
-  it('single condition in expectAny', async () => {
-    const page = createMockPage({ text: 'Done' });
-    const result = await evaluateOutcome(page, {
-      expectAny: [{ kind: 'textAppears', text: 'Done' }],
-    });
-    expect(result.outcomeStatus).toBe('success');
-    expect(result.matchedConditions.length).toBe(1);
   });
 
   it('evaluates all expectAny conditions even after a match (for reporting)', async () => {

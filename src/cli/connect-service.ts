@@ -178,12 +178,7 @@ export async function createLocalSession(
         const spawned = spawnDaemon(sessionId, idleTimeoutMs);
         spawnedDaemon = spawned;
         const readinessBudget = options.cloudflareRequest ? 65000 : 3000;
-        const ready = await waitForDaemonReady(sessionId, spawned, readinessBudget);
-        if (!ready) {
-          throw new Error(
-            `Daemon did not become ready within ${readinessBudget}ms (pid ${spawned.pid})`
-          );
-        }
+        await waitForDaemonReady(sessionId, spawned, readinessBudget);
         daemonSession = await loadSession(sessionId);
         if (!daemonSession.daemon) {
           throw new Error('Daemon reported ready without daemon metadata');

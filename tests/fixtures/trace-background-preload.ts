@@ -26,7 +26,7 @@ const startupTimeoutMs = 1800;
 
 function holdFilesystem(name: string, value = ''): void {
   fs.writeFileSync(marker(name), value);
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + 60_000;
   while (!fs.existsSync(marker('resume'))) {
     assert.ok(Date.now() < deadline, `Timed out holding ${name}`);
     Bun.sleepSync(10);
@@ -331,13 +331,19 @@ await mock.module('../../src/cli/attach.ts', () => ({
         const cleaning =
           (hold === 'publish' || hold === 'startup-timeout') &&
           method === 'Page.removeScriptToEvaluateOnNewDocument';
+        if (hold === 'late-event' && method === 'Page.removeScriptToEvaluateOnNewDocument') {
+          cdp.emit('Runtime.consoleAPICalled', {
+            type: 'error',
+            args: [{ type: 'string', value: 'sent before cleanup' }],
+          });
+        }
         if (hold === 'fail-drain' && method === 'Page.removeScriptToEvaluateOnNewDocument') {
           throw new Error('Fixture target closed during trace cleanup');
         }
         if (installing || cleaning) {
           fs.writeFileSync(marker(installing ? 'installing' : 'cleaning'), '');
           const resumePath = marker(installing ? 'resume' : 'resume-cleanup');
-          const deadline = Date.now() + 7000;
+          const deadline = Date.now() + 60_000;
           while (!fs.existsSync(resumePath)) {
             assert.ok(Date.now() < deadline, `Timed out holding ${method}`);
             await Bun.sleep(10);

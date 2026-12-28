@@ -7,8 +7,10 @@
  * - Returns proper RecordingOutput on stop()
  */
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import { Recorder } from '../../src/recording/recorder.ts';
+import { recorderCleanupScript } from '../../src/recording/script.ts';
+import { traceCleanupScript } from '../../src/trace/script.ts';
 
 /**
  * Create a mock CDP client that tracks sent commands and can emit events.
@@ -65,82 +67,20 @@ function createMockCDPClient() {
 
 describe('Recorder CDP Integration', () => {
   describe('p1-recorder-cdp-setup: start() calls correct CDP methods', () => {
-    test('should call Runtime.enable on start', async () => {
+    test('enables domains and binds before injecting now and for future documents', async () => {
       const cdp = createMockCDPClient();
       const recorder = new Recorder(cdp as never);
 
       await recorder.start();
 
-      const runtimeEnableCall = cdp.sent.find((c) => c.method === 'Runtime.enable');
-      expect(runtimeEnableCall).toBeDefined();
-    });
-
-    test('should call Page.enable on start', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      const pageEnableCall = cdp.sent.find((c) => c.method === 'Page.enable');
-      expect(pageEnableCall).toBeDefined();
-    });
-
-    test('should call Runtime.addBinding with __recorder name', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      const addBindingCall = cdp.sent.find((c) => c.method === 'Runtime.addBinding');
-      expect(addBindingCall).toBeDefined();
-      expect(addBindingCall?.params).toEqual({ name: recorder.bindingName });
-    });
-
-    test('should call Page.addScriptToEvaluateOnNewDocument with recorder script', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      const addScriptCall = cdp.sent.find(
-        (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'
-      );
-      expect(addScriptCall).toBeDefined();
-      expect((addScriptCall?.params as { source: string })?.source).toContain(recorder.bindingName);
-    });
-
-    test('should call Runtime.evaluate to inject script into current document', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      // Find the evaluate call that injects the recorder script
-      const evaluateCalls = cdp.sent.filter((c) => c.method === 'Runtime.evaluate');
-      const scriptInjectionCall = evaluateCalls.find((c) =>
-        (c.params as { expression?: string })?.expression?.includes(recorder.bindingName)
-      );
-      expect(scriptInjectionCall).toBeDefined();
-    });
-
-    test('should call all required CDP methods in correct order', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      // Extract methods in order
-      const methods = cdp.sent.map((c) => c.method);
-
-      // Verify order: enable domains first, then binding, then scripts
-      const runtimeEnableIdx = methods.indexOf('Runtime.enable');
-      const pageEnableIdx = methods.indexOf('Page.enable');
-      const addBindingIdx = methods.indexOf('Runtime.addBinding');
-      const addScriptIdx = methods.indexOf('Page.addScriptToEvaluateOnNewDocument');
-
-      expect(runtimeEnableIdx).toBeLessThan(addBindingIdx);
-      expect(pageEnableIdx).toBeLessThan(addScriptIdx);
-      expect(addBindingIdx).toBeLessThan(addScriptIdx);
+      expect(cdp.sent.slice(0, 2).map((c) => c.method)).toEqual(['Runtime.enable', 'Page.enable']);
+      const own = cdp.sent.filter((c) => JSON.stringify(c.params)?.includes(recorder.bindingName));
+      expect(own.map((c) => c.method)).toEqual([
+        'Runtime.addBinding',
+        'Page.addScriptToEvaluateOnNewDocument',
+        'Runtime.evaluate',
+      ]);
+      expect(own[0]?.params).toEqual({ name: recorder.bindingName });
     });
 
     test('should throw if start() called while already recording', async () => {
@@ -154,15 +94,6 @@ describe('Recorder CDP Integration', () => {
   });
 
   describe('p1-recorder-event-receive: receives and parses binding events', () => {
-    test('should register handler for Runtime.bindingCalled events', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      expect(cdp.getEventHandlerCount('Runtime.bindingCalled')).toBe(3);
-    });
-
     test('should add events to getEvents() when binding is called', async () => {
       const cdp = createMockCDPClient();
       const recorder = new Recorder(cdp as never);
@@ -238,7 +169,12 @@ describe('Recorder CDP Integration', () => {
 
       cdp.emit('Runtime.bindingCalled', {
         name: 'other_binding',
-        payload: JSON.stringify({ kind: 'click', timestamp: Date.now() }),
+        payload: JSON.stringify({
+          kind: 'click',
+          timestamp: Date.now(),
+          url: 'https://example.com',
+          selectors: [{ selector: '#button', quality: 'id' }],
+        }),
       });
 
       expect(recorder.getEvents()).toHaveLength(0);
@@ -281,71 +217,37 @@ describe('Recorder CDP Integration', () => {
   });
 
   describe('p1-recorder-stop-output: stop() returns RecordingOutput', () => {
-    test('should return RecordingOutput with recordedAt timestamp', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
+    test('reports the recorded interval, start URL and steps', async () => {
+      jest.useFakeTimers({ now: Date.parse('2026-01-02T03:04:05.000Z') });
+      try {
+        const cdp = createMockCDPClient();
+        const recorder = new Recorder(cdp as never);
+        expect(recorder.isRecording).toBe(false);
 
-      await recorder.start();
-      const output = await recorder.stop();
+        await recorder.start();
+        expect(recorder.isRecording).toBe(true);
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName,
+          payload: JSON.stringify({
+            kind: 'click',
+            timestamp: Date.now(),
+            url: 'https://example.com/start',
+            selectors: [{ selector: '[data-testid="submit"]', quality: 'stable-attr' }],
+          }),
+        });
+        jest.advanceTimersByTime(1234);
 
-      expect(output.recordedAt).toBeDefined();
-      // Should be ISO timestamp format
-      expect(new Date(output.recordedAt).toISOString()).toBe(output.recordedAt);
-    });
-
-    test('should return RecordingOutput with startUrl', async () => {
-      const cdp = createMockCDPClient();
-      cdp.mockResponse('Runtime.evaluate', {
-        result: { value: 'https://example.com/test-page' },
-      });
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-      const output = await recorder.stop();
-
-      expect(output.startUrl).toBe('https://example.com/test-page');
-    });
-
-    test('should return RecordingOutput with duration', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-      // Add small delay to ensure measurable duration
-      // Use 100ms delay but check >= 50 to account for CI timer imprecision
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      const output = await recorder.stop();
-
-      expect(output.duration).toBeGreaterThanOrEqual(50);
-      expect(typeof output.duration).toBe('number');
-    });
-
-    test('should return RecordingOutput with aggregated steps', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      // Add test events - URL matches the mock's default startUrl
-      cdp.emit('Runtime.bindingCalled', {
-        name: recorder.bindingName,
-        payload: JSON.stringify({
-          kind: 'click',
-          timestamp: Date.now(),
-          url: 'https://example.com/start',
-          selectors: [{ selector: '[data-testid="submit"]', quality: 'stable-attr' }],
-        }),
-      });
-
-      const output = await recorder.stop();
-
-      expect(output.steps).toBeDefined();
-      expect(Array.isArray(output.steps)).toBe(true);
-      expect(output.steps).toHaveLength(1);
-      expect(output.steps[0]).toMatchObject({
-        action: 'click',
-        selector: '[data-testid="submit"]',
-      });
+        const output = await recorder.stop();
+        expect(recorder.isRecording).toBe(false);
+        expect(output).toMatchObject({
+          recordedAt: '2026-01-02T03:04:05.000Z',
+          startUrl: 'https://example.com/start',
+          duration: 1234,
+          steps: [{ action: 'click', selector: '[data-testid="submit"]' }],
+        });
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     test('should clean up event handler on stop', async () => {
@@ -353,9 +255,19 @@ describe('Recorder CDP Integration', () => {
       const recorder = new Recorder(cdp as never);
 
       await recorder.start();
-      expect(cdp.getEventHandlerCount('Runtime.bindingCalled')).toBe(3);
+      expect(cdp.getEventHandlerCount('Runtime.bindingCalled')).toBeGreaterThan(0);
+      // A context the page script reported from must also be cleaned up.
+      cdp.emit('Runtime.bindingCalled', {
+        name: recorder.bindingName,
+        payload: '{"ready":true}',
+        executionContextId: 42,
+      });
 
       await recorder.stop();
+      expect(cdp.sent).toContainEqual({
+        method: 'Runtime.evaluate',
+        params: { expression: recorderCleanupScript(recorder.id), contextId: 42 },
+      });
       expect(cdp.getEventHandlerCount('Runtime.bindingCalled')).toBe(0);
     });
 
@@ -366,37 +278,73 @@ describe('Recorder CDP Integration', () => {
       await expect(recorder.stop()).rejects.toThrow('No recording in progress');
     });
   });
-
-  describe('isRecording property', () => {
-    test('should return false before start', () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      expect(recorder.isRecording).toBe(false);
-    });
-
-    test('should return true after start', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-
-      expect(recorder.isRecording).toBe(true);
-    });
-
-    test('should return false after stop', async () => {
-      const cdp = createMockCDPClient();
-      const recorder = new Recorder(cdp as never);
-
-      await recorder.start();
-      await recorder.stop();
-
-      expect(recorder.isRecording).toBe(false);
-    });
-  });
 });
 
 describe('recording lifecycle regressions', () => {
+  test('events are ignored while a failed start cleans up', async () => {
+    const cdp = createMockCDPClient();
+    const captured: string[] = [];
+    const recorder = new Recorder(cdp as never, {
+      onEvent: (event) => {
+        captured.push(event.kind);
+      },
+    });
+    cdp.send = async <T>(method: string): Promise<T> => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') throw new Error('page is gone');
+      if (method === 'Runtime.removeBinding')
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName,
+          payload: JSON.stringify({
+            kind: 'click',
+            timestamp: Date.now(),
+            url: 'https://example.com/start',
+            selectors: [{ selector: '#late', quality: 'id' }],
+          }),
+        });
+      return {} as T;
+    };
+    await expect(recorder.start()).rejects.toThrow('page is gone');
+    expect(captured).toEqual([]);
+    expect(recorder.getEvents()).toEqual([]);
+  });
+
+  test('stop keeps a click and trace event the page sent before its listeners were removed', async () => {
+    const cdp = createMockCDPClient();
+    const captured: string[] = [];
+    const recorder = new Recorder(cdp as never, {
+      onEvent: (event) => {
+        captured.push(event.kind);
+      },
+    });
+    await recorder.start();
+    // Chrome can answer the mouse command before it reports the click it caused.
+    // Page events only precede the reply to a later command run in the same page.
+    const send = cdp.send;
+    cdp.send = async <T>(method: string, params?: unknown): Promise<T> => {
+      const expression = (params as { expression?: string } | undefined)?.expression;
+      await Promise.resolve();
+      if (expression === recorderCleanupScript(recorder.id))
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName,
+          payload: JSON.stringify({
+            kind: 'click',
+            timestamp: Date.now(),
+            url: 'https://example.com/start',
+            selectors: [{ selector: '#last', quality: 'id' }],
+          }),
+        });
+      if (expression === traceCleanupScript(recorder.id))
+        cdp.emit('Runtime.bindingCalled', {
+          name: recorder.bindingName.replace('__recorder_', '__bpTrace_'),
+          payload: JSON.stringify({ event: 'ws.frame.sent' }),
+        });
+      return send.call(cdp, method, params) as Promise<T>;
+    };
+    const output = await recorder.stop();
+    expect(output.steps).toMatchObject([{ action: 'click', selector: '#last' }]);
+    expect(output.traceEvents?.map((event) => event.event)).toEqual(['ws.frame.sent']);
+    expect(captured).toEqual(['click']);
+  });
   test('drains ordered asynchronous captures and retains failed actions', async () => {
     const cdp = createMockCDPClient();
     cdp.mockResponse('Page.addScriptToEvaluateOnNewDocument', { identifier: 'owned-script' });

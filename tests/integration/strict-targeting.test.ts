@@ -116,7 +116,7 @@ describe('target and receiver verification in Chrome', () => {
     harness = await createTestHarness({ userDataDir: profile });
     page = await harness.browser.page();
     console.log('Targeting browser', await page.evaluate('navigator.userAgent'));
-  }, 15000);
+  }, 180000);
 
   afterAll(async () => {
     try {
@@ -141,6 +141,12 @@ describe('target and receiver verification in Chrome', () => {
         }
       }
       observePresses(document);`);
+  }
+
+  /** A click can return before its request arrives, so let every request the page sent finish. */
+  async function expectPosts(...expected: Array<[string, number]>) {
+    await page.evaluate('Promise.allSettled(window.sent)');
+    expect([...site.posts]).toEqual(expected);
   }
 
   async function log() {
@@ -371,7 +377,7 @@ describe('target and receiver verification in Chrome', () => {
       await page.submit('.save', { strictTarget, timeout: 1500, waitForNavigation: false })
     ).toBe(true);
     expect(await log()).toEqual(['note42', 'native', 'original']);
-    expect([...site.posts]).toEqual([['?original', 1]]);
+    await expectPosts(['?original', 1]);
     expect(await page.evaluate<{ id: string; trusted: boolean }[]>('window.presses')).toEqual([
       { id: '', trusted: true },
     ]);
@@ -496,9 +502,7 @@ describe('target and receiver verification in Chrome', () => {
   test('strict clicks in a real out-of-process frame refuse before any input', async () => {
     const profile = join(directory, 'cross-profile');
     await mkdir(profile);
-    const cross = await createCrossOriginHarness({
-      extraChromeFlags: [`--user-data-dir=${profile}`],
-    });
+    const cross = await createCrossOriginHarness({ userDataDir: profile });
     try {
       const framePage = await cross.browser.page();
       await framePage.goto(cross.parentUrl);
@@ -529,7 +533,7 @@ describe('target and receiver verification in Chrome', () => {
     } finally {
       await destroyCrossOriginHarness(cross);
     }
-  }, 15000);
+  }, 180000);
 
   test('approved owner receives a native click once and records movement on post-move refusal', async () => {
     for (const moves of [false, true]) {
@@ -574,7 +578,7 @@ describe('target and receiver verification in Chrome', () => {
         expect(await page.evaluate<{ id: string; trusted: boolean }[]>('window.presses')).toEqual(
           moves ? [] : [{ id: 'go', trusted: true }]
         );
-        expect([...site.posts]).toEqual(moves ? [] : [['?go', 1]]);
+        await expectPosts(...(moves ? [] : [['?go', 1] as [string, number]]));
         console.log(
           'owner',
           JSON.stringify({
@@ -618,7 +622,7 @@ describe('target and receiver verification in Chrome', () => {
       '--name',
       'targeting',
       '--browser-url',
-      await getBrowserWebSocketUrl(`localhost:${harness!.chrome.port}`),
+      await getBrowserWebSocketUrl(`127.0.0.1:${harness!.chrome.port}`),
       '--target-url',
       `${site.base}/orders`,
       '--no-daemon',

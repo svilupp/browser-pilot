@@ -847,10 +847,7 @@ export async function connectCommand(
         spawnedDaemon = spawned;
 
         // Wait for daemon to become ready (writes daemon info to session file)
-        const ready = await waitForDaemonReady(sessionId, spawned);
-        if (!ready) {
-          throw new Error(`Daemon did not become ready within ${3000}ms (pid ${spawned.pid})`);
-        }
+        await waitForDaemonReady(sessionId, spawned);
         // Re-read session to get daemon info
         const updated = await loadSession(sessionId);
         if (updated.daemon) {

@@ -135,4 +135,38 @@ describe('chooseOption', () => {
     const clickCall = (page.click as ReturnType<typeof mock>).mock.calls[0];
     expect(clickCall?.[0]).toEqual(['#trigger-primary', '#trigger-fallback']);
   });
+
+  it.each([
+    ['exact', 'Canada', 'Canada'],
+    ['startsWith', 'Canada W', 'Canada West'],
+    ['contains', 'ld Can', 'Old Canada West'],
+    [undefined, 'ld Can', 'Old Canada West'],
+    ['contains', 'Canada', 'Canada'],
+    ['startsWith', 'Canada', 'Canada'],
+    ['exact', 'Can', undefined],
+  ] as const)('match %s for "%s" clicks %s', async (match, value, expected) => {
+    const clicked: string[] = [];
+    const options = ['Mexico', 'Old Canada West', 'Canada West', 'Canada'].map((text) => ({
+      textContent: ` ${text} `,
+      getBoundingClientRect: () => ({ width: 1, height: 1 }),
+      click: () => clicked.push(text),
+    }));
+    const page = createMockPage();
+    page.evaluate = (async (script: string) =>
+      new Function('document', 'getComputedStyle', `return ${script}`)(
+        { querySelectorAll: (selector: string) => (selector === '.option' ? options : []) },
+        () => ({})
+      )) as Page['evaluate'];
+
+    const result = await chooseOption(page, {
+      trigger: '#trigger',
+      optionSelector: '.option',
+      value,
+      match,
+    });
+
+    expect(clicked).toEqual(expected ? [expected] : []);
+    expect(result.selectedText).toBe(expected);
+    expect(result.success).toBe(expected !== undefined);
+  });
 });

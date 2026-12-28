@@ -8,7 +8,8 @@ import { buildSpecialSelectorLookupExpression } from '../browser/special-selecto
 import type { DispatchState, SnapshotNode } from '../browser/types.ts';
 import type { CDPSendOptions } from '../cdp/client.ts';
 import type { AXNode, TargetInfo } from '../cdp/protocol.ts';
-import { readWithinDeadline } from '../core/budget.ts';
+import { readWithinDeadline, remainingTime } from '../core/budget.ts';
+import { CapabilityError } from '../core/ports.ts';
 import { globToRegex } from '../utils/strings.ts';
 import { DEEP_QUERY_SCRIPT, VISIBLE_PREDICATE_SCRIPT } from '../wait/index.ts';
 import {
@@ -219,6 +220,8 @@ export interface AssertionBeforeState {
   targetsIncomplete?: boolean;
   fields: Record<string, string | null>;
   texts: Record<string, string>;
+  /** Elements each selector could read before the action. Unreadable selectors are left out. */
+  matchCounts?: Record<string, number>;
   capturedAt: string;
 }
 
@@ -260,8 +263,59 @@ export function matchText(
   return actual.includes(expected);
 }
 
-function firstSelector(selector: string | string[] | undefined): string | undefined {
-  return Array.isArray(selector) ? selector[0] : selector;
+/** One selector alternative. Condition selector arrays are read in author order. */
+interface ReadTarget {
+  selector?: string;
+  scope?: string;
+}
+
+function readTargets(selector?: string | string[], scope?: AssertionScope): ReadTarget[] {
+  const list = (value?: string | string[]) =>
+    Array.isArray(value) ? (value.length > 0 ? value : [undefined]) : [value];
+  return list(scope?.selector).flatMap((scopeSelector) =>
+    list(selector).map((target) => ({ selector: target, scope: scopeSelector }))
+  );
+}
+
+/** The selector cannot be read here, so another alternative may still answer. */
+class UnreadableSelectorError extends Error {}
+
+/**
+ * Read alternatives in order until one finds its element. Without a hit, an
+ * alternative that could not be read leaves the state unknown, not absent.
+ */
+async function readFirst<T extends { found: boolean }>(
+  targets: ReadTarget[],
+  readTarget: (target: ReadTarget) => Promise<T>
+): Promise<{ target?: ReadTarget; state: T }> {
+  let first: T | undefined;
+  let unreadable: UnreadableSelectorError | undefined;
+  for (const target of targets) {
+    try {
+      const state = await readTarget(target);
+      if (state.found) return { target, state };
+      first ??= state;
+    } catch (error) {
+      if (!(error instanceof UnreadableSelectorError)) throw error;
+      unreadable ??= error;
+    }
+  }
+  if (unreadable || !first) throw unreadable ?? new Error('No selector to read');
+  return { state: first };
+}
+
+function rejectInvalidSelector(value: unknown): void {
+  if (typeof value === 'object' && value !== null && 'invalidSelector' in value)
+    throw new UnreadableSelectorError(String(value.invalidSelector));
+}
+
+function targetName({ scope, selector }: ReadTarget): string {
+  return [scope, selector].filter(Boolean).join(' >> ');
+}
+
+/** Name the alternative that answered an array condition. */
+function usedSelector(targets: ReadTarget[], target?: ReadTarget): { selectorUsed?: string } {
+  return targets.length > 1 && target ? { selectorUsed: targetName(target) } : {};
 }
 
 function landmarkSelector(landmark: string | undefined): string | undefined {
@@ -273,17 +327,84 @@ function landmarkSelector(landmark: string | undefined): string | undefined {
   return safe ? `${safe},[role="${safe}"]` : undefined;
 }
 
-function scopeParts(
-  scope: AssertionScope | undefined,
-  landmark?: string
-): {
-  selector?: string;
-  landmark?: string;
-} {
-  return {
-    selector: firstSelector(scope?.selector),
-    landmark: landmarkSelector(landmark ?? scope?.landmark),
-  };
+interface TextRead {
+  text: string;
+  /** An element supplied this text. */
+  found: boolean;
+  /** Nothing is left to read, unlike an element whose text was cleared. */
+  gone: boolean;
+  count: number;
+}
+
+async function readTextAt(
+  page: Page,
+  { selector: targetSelector, scope: scopeSelector }: ReadTarget,
+  landmark?: string,
+  budget?: ReadBudget
+): Promise<TextRead> {
+  const landmarkCss = landmarkSelector(landmark);
+  const scoped = landmarkCss || scopeSelector;
+  const isRef = targetSelector?.startsWith('ref:');
+  if (typeof page.evaluate !== 'function' || (!scoped && (!pageObservation.has(page) || isRef))) {
+    const text = await read(() => page.text(targetSelector), budget).catch((error: unknown) => {
+      if (error instanceof CapabilityError && error.capability === 'STALE_REF')
+        throw new UnreadableSelectorError(error.message);
+      throw error;
+    });
+    const found = targetSelector === undefined || text !== '';
+    return { text, found, gone: !found, count: found ? 1 : 0 };
+  }
+  const special =
+    !scoped && targetSelector ? buildSpecialSelectorLookupExpression(targetSelector) : undefined;
+  const value = await evaluate<unknown>(
+    page,
+    `(() => {
+    ${DEEP_QUERY_SCRIPT}
+    ${VISIBLE_PREDICATE_SCRIPT}
+    try {
+      const landmarkRoots = ${JSON.stringify(landmarkCss)}
+        ? Array.from(document.querySelectorAll(${JSON.stringify(landmarkCss)}))
+        : [document];
+      const scopeSelector = ${JSON.stringify(scopeSelector ?? null)};
+      const roots = scopeSelector
+        ? landmarkRoots.flatMap((root) => Array.from(root.querySelectorAll(scopeSelector)))
+        : landmarkRoots;
+      const targetSelector = ${JSON.stringify(targetSelector ?? null)};
+      const elements = (${
+        special
+          ? `[${special}]`
+          : `targetSelector
+        ? roots.flatMap((root) => ${scoped ? 'Array.from(root.querySelectorAll(targetSelector))' : '[deepQuery(targetSelector, root)]'})
+        : roots.map(root => root.body ?? root)`
+      }).filter(Boolean);
+      const readable = elements${targetSelector && !scoped ? '.filter(bpElementVisible)' : ''};
+      if (readable.length === 0)
+        return { count: elements.length, gone: !elements.some((element) =>
+          !(element.textContent || '').trim() &&
+          element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) };
+      const text = readable
+        .map((element) => element.innerText || element.textContent || '').join('\\n');
+      return ${
+        scoped
+          ? '{ text: text.trim(), count: readable.length }'
+          : !targetSelector || special
+            ? 'text'
+            : '{ text, count: Math.max(1, document.querySelectorAll(targetSelector).length) }'
+      };
+    } catch (error) {
+      if (error?.name === 'SyntaxError') return { invalidSelector: String(error.message) };
+      throw error;
+    }
+  })()`,
+    budget
+  );
+  if (typeof value === 'string') return { text: value, found: true, gone: false, count: 1 };
+  rejectInvalidSelector(value);
+  const state = (value ?? {}) as { text?: unknown; count?: unknown; gone?: unknown };
+  if (typeof state.text === 'string')
+    return { text: state.text, found: true, gone: false, count: Number(state.count) };
+  if (typeof state.gone !== 'boolean') throw new Error('Could not read page text');
+  return { text: '', found: false, gone: state.gone, count: Number(state.count) };
 }
 
 export async function readScopedText(
@@ -293,44 +414,81 @@ export async function readScopedText(
   landmark?: string,
   budget?: ReadBudget
 ): Promise<string> {
-  const parts = scopeParts(scope, landmark);
-  const targetSelector = firstSelector(selector);
-  const scopeSelector = parts.selector;
-  const scoped = parts.landmark || scopeSelector;
-  if (!scoped && (!pageObservation.has(page) || targetSelector?.startsWith('ref:'))) {
-    return read(() => page.text(targetSelector), budget);
+  const { state } = await readFirst(readTargets(selector, scope), (target) =>
+    readTextAt(page, target, landmark ?? scope?.landmark, budget)
+  );
+  return state.text;
+}
+
+interface ElementStateRead {
+  value: string | null;
+  checked: boolean | null;
+  disabled: boolean;
+  text: string;
+  exists?: boolean;
+}
+
+async function readElementStateAt(
+  page: Page,
+  { selector }: ReadTarget,
+  landmark?: string,
+  budget?: ReadBudget
+): Promise<ElementStateRead & { found: boolean; count: number }> {
+  if (typeof page.evaluate !== 'function') {
+    const text = await read(() => page.text(selector), budget);
+    return { value: null, checked: null, disabled: false, text, found: true, count: 1 };
   }
-  if (typeof page.evaluate !== 'function') return read(() => page.text(targetSelector), budget);
-  const special =
-    !scoped && targetSelector ? buildSpecialSelectorLookupExpression(targetSelector) : undefined;
+  const landmarkCss = landmarkSelector(landmark);
   const value = await evaluate<unknown>(
     page,
     `(() => {
-    ${DEEP_QUERY_SCRIPT}
-    ${VISIBLE_PREDICATE_SCRIPT}
-    const landmarkRoots = ${JSON.stringify(parts.landmark)}
-      ? Array.from(document.querySelectorAll(${JSON.stringify(parts.landmark)}))
+    const roots = ${JSON.stringify(landmarkCss)}
+      ? Array.from(document.querySelectorAll(${JSON.stringify(landmarkCss)}))
       : [document];
-    const scopeSelector = ${JSON.stringify(scopeSelector ?? null)};
-    const roots = scopeSelector
-      ? landmarkRoots.flatMap((root) => Array.from(root.querySelectorAll(scopeSelector)))
-      : landmarkRoots;
-    const targetSelector = ${JSON.stringify(targetSelector ?? null)};
-    const elements = ${
-      special
-        ? `[${special}]`
-        : `targetSelector
-      ? roots.flatMap((root) => ${scoped ? 'Array.from(root.querySelectorAll(targetSelector))' : '[deepQuery(targetSelector, root)]'})
-      : roots.map(root => root.body ?? root)`
+    const selector = ${JSON.stringify(selector ?? '')};
+    let elements;
+    try {
+      elements = roots.flatMap((root) => Array.from(root.querySelectorAll(selector)));
+    } catch (error) {
+      if (error?.name === 'SyntaxError') return { invalidSelector: String(error.message) };
+      throw error;
+    }
+    const input = elements[0];
+    if (!input) return null;
+    const ariaChecked = input.getAttribute('aria-checked');
+    return {
+      count: elements.length,
+      value: 'value' in input ? String(input.value ?? '') : null,
+      checked: 'checked' in input ? Boolean(input.checked) : ariaChecked === 'true' ? true : ariaChecked === 'false' ? false : null,
+      disabled: Boolean(input.disabled) || input.getAttribute('aria-disabled') === 'true',
+      text: String(input.innerText || input.textContent || '').trim(),
     };
-    const text = elements.filter(${targetSelector && !scoped ? 'bpElementVisible' : 'Boolean'})
-      .map((element) => element.innerText || element.textContent || '').join('\\n');
-    return ${scoped ? 'text.trim()' : 'text'};
   })()`,
     budget
   );
-  if (typeof value !== 'string') throw new Error('Could not read page text');
-  return value;
+  if (value === null) {
+    return {
+      value: null,
+      checked: null,
+      disabled: false,
+      text: '',
+      exists: false,
+      found: false,
+      count: 0,
+    };
+  }
+  rejectInvalidSelector(value);
+  if (typeof value !== 'object') throw new Error('Could not read field state');
+  const state = value as Record<string, unknown>;
+  return {
+    value: typeof state['value'] === 'string' ? state['value'] : null,
+    checked: typeof state['checked'] === 'boolean' ? state['checked'] : null,
+    disabled: state['disabled'] === true,
+    text: typeof state['text'] === 'string' ? state['text'] : '',
+    exists: true,
+    found: true,
+    count: typeof state['count'] === 'number' ? state['count'] : 1,
+  };
 }
 
 export async function readScopedElementState(
@@ -345,47 +503,11 @@ export async function readScopedElementState(
   text: string;
   exists?: boolean;
 }> {
-  const parts = scopeParts(undefined, landmark);
-  const candidate = firstSelector(selector);
-  if (typeof page.evaluate !== 'function') {
-    return {
-      value: null,
-      checked: null,
-      disabled: false,
-      text: await read(() => page.text(candidate), budget),
-    };
-  }
-  const value = await evaluate<unknown>(
-    page,
-    `(() => {
-    const roots = ${JSON.stringify(parts.landmark)}
-      ? Array.from(document.querySelectorAll(${JSON.stringify(parts.landmark)}))
-      : [document];
-    const selector = ${JSON.stringify(candidate)};
-    const element = roots.flatMap((root) => Array.from(root.querySelectorAll(selector)))[0];
-    if (!element) return null;
-    const input = element;
-    const ariaChecked = input.getAttribute('aria-checked');
-    return {
-      value: 'value' in input ? String(input.value ?? '') : null,
-      checked: 'checked' in input ? Boolean(input.checked) : ariaChecked === 'true' ? true : ariaChecked === 'false' ? false : null,
-      disabled: Boolean(input.disabled) || input.getAttribute('aria-disabled') === 'true',
-      text: String(input.innerText || input.textContent || '').trim(),
-    };
-  })()`,
-    budget
+  const { state } = await readFirst(readTargets(selector), (target) =>
+    readElementStateAt(page, target, landmark, budget)
   );
-  if (value === null)
-    return { value: null, checked: null, disabled: false, text: '', exists: false };
-  if (typeof value !== 'object') throw new Error('Could not read field state');
-  const state = value as Record<string, unknown>;
-  return {
-    value: typeof state['value'] === 'string' ? state['value'] : null,
-    checked: typeof state['checked'] === 'boolean' ? state['checked'] : null,
-    disabled: state['disabled'] === true,
-    text: typeof state['text'] === 'string' ? state['text'] : '',
-    exists: true,
-  };
+  const { found: _found, count: _count, ...result } = state;
+  return result;
 }
 
 async function getTargetInfos(page: Page, budget?: ReadBudget): Promise<TargetInfo[]> {
@@ -403,16 +525,91 @@ async function getTargetInfos(page: Page, budget?: ReadBudget): Promise<TargetIn
   return result.targetInfos;
 }
 
-function scopedKey(
-  selector?: string | string[],
-  scope?: AssertionScope,
-  landmark?: string
-): string {
-  const parts = scopeParts(scope, landmark);
-  const target = firstSelector(selector) ?? '';
-  return parts.selector || parts.landmark
-    ? JSON.stringify([target, parts.selector, parts.landmark])
-    : target;
+function targetKey({ selector = '', scope }: ReadTarget, landmark?: string): string {
+  const landmarkCss = landmarkSelector(landmark);
+  return scope || landmarkCss ? JSON.stringify([selector, scope, landmarkCss]) : selector;
+}
+
+function countKey(kind: 'text' | 'field', target: ReadTarget, landmark?: string): string {
+  return JSON.stringify([kind, targetKey(target, landmark)]);
+}
+
+/** Marks a match that the action may only have revealed. Never serialized. */
+const REVEALED = Symbol('revealed');
+
+/** The deadline cut this read off, so it says nothing about the page. */
+export const INTERRUPTED = Symbol('interrupted');
+
+export interface SampledCondition extends MatchedCondition {
+  [REVEALED]?: true;
+  [INTERRUPTED]?: true;
+}
+
+/** The selector that answered before is gone and one that already had an element took over. */
+function tookOver(
+  kind: 'text' | 'field',
+  targets: ReadTarget[],
+  target: ReadTarget | undefined,
+  landmark: string | undefined,
+  before: AssertionBeforeState | undefined
+): boolean {
+  if (!target || targets.indexOf(target) === 0) return false;
+  const count = (candidate: ReadTarget) =>
+    before?.matchCounts?.[countKey(kind, candidate, landmark)];
+  if (count(target) === 0) return false;
+  return (
+    !before?.matchCounts ||
+    targets.slice(0, targets.indexOf(target)).some((candidate) => (count(candidate) ?? 0) > 0)
+  );
+}
+
+/** The same selector lost an element, so it may now read a different one. */
+function lostMatch(
+  kind: 'text' | 'field',
+  target: ReadTarget | undefined,
+  count: number,
+  landmark: string | undefined,
+  before: AssertionBeforeState | undefined
+): boolean {
+  return Boolean(target && count < (before?.matchCounts?.[countKey(kind, target, landmark)] ?? 0));
+}
+
+function revealed(
+  kind: 'text' | 'field',
+  targets: ReadTarget[],
+  target: ReadTarget | undefined,
+  count: number,
+  landmark: string | undefined,
+  { beforeState }: ConditionContext
+): { [REVEALED]?: true } {
+  return tookOver(kind, targets, target, landmark, beforeState) ||
+    lostMatch(kind, target, count, landmark, beforeState)
+    ? { [REVEALED]: true }
+    : {};
+}
+
+function conditionTargets(condition: Condition) {
+  switch (condition.kind) {
+    case 'textAppears':
+    case 'textChanges':
+      return {
+        kind: 'text' as const,
+        targets: readTargets(condition.selector, condition.scope),
+        landmark: condition.landmark ?? condition.scope?.landmark,
+      };
+    case 'fieldChanged':
+    case 'fieldValue':
+    case 'checkbox':
+    case 'switch':
+    case 'elementEnabled':
+      return {
+        kind: 'field' as const,
+        targets: readTargets(condition.selector),
+        landmark: condition.landmark,
+      };
+    default:
+      return undefined;
+  }
 }
 
 /** Capture values used by transition conditions before a step dispatches. */
@@ -429,28 +626,28 @@ export async function captureBeforeState(
     : [];
   const fields = new Map<string, string | null>();
   const texts = new Map<string, string>();
+  const matchCounts = new Map<string, number>();
   for (const condition of new Set(conditions)) {
-    if (condition.kind === 'textChanges') {
-      const key = scopedKey(condition.selector, condition.scope, condition.landmark);
-      if (texts.has(key)) continue;
-      const text = await readScopedText(
-        page,
-        condition.selector,
-        condition.scope,
-        condition.landmark,
-        budget
-      ).catch(() => undefined);
-      if (text !== undefined) texts.set(key, text);
-    } else if (condition.kind === 'fieldChanged') {
-      const key = scopedKey(condition.selector, undefined, condition.landmark);
-      if (fields.has(key)) continue;
-      const state = await readScopedElementState(
-        page,
-        condition.selector,
-        condition.landmark,
-        budget
-      ).catch(() => undefined);
-      if (state !== undefined) fields.set(key, state.value);
+    const reads = conditionTargets(condition);
+    const transition = condition.kind === 'textChanges' || condition.kind === 'fieldChanged';
+    if (!reads || (!transition && !hasScopedState(condition))) continue;
+    const { kind, targets: alternatives, landmark } = reads;
+    // Read every alternative: a later one may answer after the action.
+    for (const target of alternatives) {
+      const key = targetKey(target, landmark);
+      if (kind === 'text') {
+        const state = await readTextAt(page, target, landmark, budget).catch(() => undefined);
+        if (!state) continue;
+        if (transition && !texts.has(key)) texts.set(key, state.text);
+        matchCounts.set(countKey(kind, target, landmark), state.found ? state.count : 0);
+      } else {
+        const state = await readElementStateAt(page, target, landmark, budget).catch(
+          () => undefined
+        );
+        if (!state) continue;
+        if (transition && !fields.has(key)) fields.set(key, state.value);
+        matchCounts.set(countKey(kind, target, landmark), state.count);
+      }
     }
   }
   return {
@@ -459,6 +656,7 @@ export async function captureBeforeState(
     targetsIncomplete: targets === undefined,
     fields: Object.fromEntries(fields),
     texts: Object.fromEntries(texts),
+    ...(matchCounts.size > 0 ? { matchCounts: Object.fromEntries(matchCounts) } : {}),
     capturedAt: new Date().toISOString(),
   };
 }
@@ -474,8 +672,17 @@ export async function evaluateCondition(
   try {
     context.budget?.signal?.throwIfAborted();
     return await sampleCondition(condition, page, context);
-  } catch {
-    return incomplete(condition, 'Could not read condition state');
+  } catch (error) {
+    const result: SampledCondition = incomplete(condition, 'Could not read condition state');
+    const { budget } = context;
+    if (
+      budget &&
+      !budget.signal?.aborted &&
+      (remainingTime(budget.deadline) === 0 ||
+        (error instanceof CapabilityError && error.capability === 'deadline'))
+    )
+      result[INTERRUPTED] = true;
+    return result;
   }
 }
 
@@ -487,17 +694,27 @@ async function isVisible(page: Page, selectors: string[], budget?: ReadBudget): 
   if (pageObservation.has(page)) {
     const predicates = selectors.map((selector) => {
       const special = buildSpecialSelectorLookupExpression(selector, { includeHidden: true });
-      return `bpElementVisible(${special ?? `deepQuery(${JSON.stringify(selector)})`})`;
+      return `() => bpElementVisible(${special ?? `deepQuery(${JSON.stringify(selector)})`})`;
     });
     const visible = await evaluate<unknown>(
       page,
       `(() => {
       ${DEEP_QUERY_SCRIPT}
       ${VISIBLE_PREDICATE_SCRIPT}
-      return ${predicates.join(' || ') || 'false'};
+      let invalid;
+      for (const visible of [${predicates.join(', ')}]) {
+        try {
+          if (visible()) return true;
+        } catch (error) {
+          if (error?.name !== 'SyntaxError') throw error;
+          invalid ??= { invalidSelector: String(error.message) };
+        }
+      }
+      return invalid ?? false;
     })()`,
       budget
     );
+    rejectInvalidSelector(visible);
     if (typeof visible !== 'boolean') throw new Error('Could not read visibility');
     return visible;
   }
@@ -528,7 +745,7 @@ export function networkConditionMatcher(
     (!method || method === request.method) && url.test(request.url);
 }
 
-function sampleNetworkCondition(
+export function sampleNetworkCondition(
   condition: Extract<Condition, { kind: 'networkResponse' }>,
   context: ConditionContext,
   requireUnique = false
@@ -562,7 +779,7 @@ async function sampleCondition(
   condition: Condition,
   page: Page,
   context: ConditionContext
-): Promise<MatchedCondition> {
+): Promise<SampledCondition> {
   const { budget } = context;
   switch (condition.kind) {
     case 'urlMatches': {
@@ -601,41 +818,61 @@ async function sampleCondition(
     }
 
     case 'textAppears': {
-      const text = await readScopedText(
-        page,
-        condition.selector,
-        condition.scope,
-        condition.landmark,
-        budget
+      const targets = readTargets(condition.selector, condition.scope);
+      const { target, state } = await readFirst(targets, (candidate) =>
+        readTextAt(page, candidate, condition.landmark ?? condition.scope?.landmark, budget)
       );
-      const matched = matchText(text, condition.text, condition.mode ?? condition.match);
+      const matched = matchText(state.text, condition.text, condition.mode ?? condition.match);
       return {
         condition,
         matched,
+        ...usedSelector(targets, target),
+        ...revealed(
+          'text',
+          targets,
+          target,
+          state.count,
+          condition.landmark ?? condition.scope?.landmark,
+          context
+        ),
         detail: matched ? 'Expected text found' : 'Expected text not found in page content',
       };
     }
 
     case 'textChanges': {
-      const key = scopedKey(condition.selector, condition.scope, condition.landmark);
-      const before = context.beforeState?.texts[key];
+      const landmark = condition.landmark ?? condition.scope?.landmark;
+      const targets = readTargets(condition.selector, condition.scope);
+      const beforeText = (candidate: ReadTarget) =>
+        context.beforeState?.texts[targetKey(candidate, landmark)];
+      if (!targets.some((candidate) => typeof beforeText(candidate) === 'string'))
+        return incomplete(condition, 'No before-text captured');
+      const { target, state } = await readFirst(targets, async (candidate) => {
+        const current = await readTextAt(page, candidate, landmark, budget);
+        // An element whose text was cleared still answers, even if it collapsed.
+        return { ...current, found: current.found || (!current.gone && !!beforeText(candidate)) };
+      });
+      // With nothing left to read, compare with the alternative that had text.
+      const before = beforeText(target ?? targets.find(beforeText) ?? targets[0]!);
       if (typeof before !== 'string') return incomplete(condition, 'No before-text captured');
-      const text = await readScopedText(
-        page,
-        condition.selector,
-        condition.scope,
-        condition.landmark,
-        budget
-      );
+      const { text } = state;
       const mode = condition.mode ?? condition.match;
       const matched =
         before !== text &&
         (condition.from === undefined || matchText(before, condition.from, mode ?? 'exact')) &&
         (condition.to === undefined ||
           (!matchText(before, condition.to, mode) && matchText(text, condition.to, mode)));
+      if (matched && !target)
+        return incomplete(condition, 'Element disappeared, so its text cannot be compared');
+      if (
+        ((condition.to === undefined || matchText(text, condition.to, mode)) &&
+          tookOver('text', targets, target, landmark, context.beforeState)) ||
+        (matched && lostMatch('text', target, state.count, landmark, context.beforeState))
+      )
+        return incomplete(condition, 'The selector may now read a different element');
       return {
         condition,
         matched,
+        ...usedSelector(targets, target),
         detail: matched ? 'Text changed to expected state' : 'No matching text transition',
       };
     }
@@ -670,49 +907,54 @@ async function sampleCondition(
     case 'selectedTab': {
       const selector =
         condition.selector ?? '[role="tab"][aria-selected="true"], [aria-current="page"]';
-      const visible = await isVisible(page, [firstSelector(selector)!], budget);
-      if (!visible) return { condition, matched: false, detail: 'No selected tab is visible' };
+      const targets = readTargets(selector);
+      const { target } = await readFirst(targets, async (candidate) => ({
+        found: await isVisible(page, [candidate.selector!], budget),
+      }));
+      if (!target) return { condition, matched: false, detail: 'No selected tab is visible' };
+      const used = usedSelector(targets, target);
       if (condition.name) {
-        const text = await readScopedText(page, selector, undefined, condition.landmark, budget);
+        const { text } = await readTextAt(page, target, condition.landmark, budget);
         const matched = text.trim() === condition.name;
         return {
           condition,
           matched,
+          ...used,
           detail: matched
             ? `Selected tab is "${condition.name}"`
             : `Selected tab is not "${condition.name}"`,
         };
       }
-      return { condition, matched: true, detail: 'Selected tab is visible' };
+      return { condition, matched: true, ...used, detail: 'Selected tab is visible' };
     }
 
     case 'fieldValue': {
-      const actual = await readScopedElementState(
-        page,
-        condition.selector,
-        condition.landmark,
-        budget
+      const targets = readTargets(condition.selector);
+      const { target, state: actual } = await readFirst(targets, (candidate) =>
+        readElementStateAt(page, candidate, condition.landmark, budget)
       );
       const matched = actual.value === condition.value;
       return {
         condition,
         matched,
+        ...usedSelector(targets, target),
+        ...revealed('field', targets, target, actual.count, condition.landmark, context),
         detail: matched ? 'Field value matches exactly' : 'Field value differs',
       };
     }
 
     case 'checkbox':
     case 'switch': {
-      const actual = await readScopedElementState(
-        page,
-        condition.selector,
-        condition.landmark,
-        budget
+      const targets = readTargets(condition.selector);
+      const { target, state: actual } = await readFirst(targets, (candidate) =>
+        readElementStateAt(page, candidate, condition.landmark, budget)
       );
       const matched = actual.checked === condition.checked;
       return {
         condition,
         matched,
+        ...usedSelector(targets, target),
+        ...revealed('field', targets, target, actual.count, condition.landmark, context),
         detail: matched
           ? `${condition.kind} state matches`
           : `${condition.kind} is ${String(actual.checked)}`,
@@ -720,17 +962,17 @@ async function sampleCondition(
     }
 
     case 'elementEnabled': {
-      const actual = await readScopedElementState(
-        page,
-        condition.selector,
-        condition.landmark,
-        budget
+      const targets = readTargets(condition.selector);
+      const { target, state: actual } = await readFirst(targets, (candidate) =>
+        readElementStateAt(page, candidate, condition.landmark, budget)
       );
       const expected = condition.enabled ?? true;
       const matched = actual.exists !== false && !actual.disabled === expected;
       return {
         condition,
         matched,
+        ...usedSelector(targets, target),
+        ...revealed('field', targets, target, actual.count, condition.landmark, context),
         detail: matched
           ? `Element is ${expected ? 'enabled' : 'disabled'}`
           : `Element is ${actual.disabled ? 'disabled' : 'enabled'}`,
@@ -790,23 +1032,42 @@ async function sampleCondition(
     }
 
     case 'fieldChanged': {
-      const key = scopedKey(condition.selector, undefined, condition.landmark);
-      const before = context.beforeState?.fields[key];
-      if (before === undefined) return incomplete(condition, 'No before-field value captured');
-      const actual = await readScopedElementState(
-        page,
-        condition.selector,
-        condition.landmark,
-        budget
+      const targets = readTargets(condition.selector);
+      const beforeValue = (candidate: ReadTarget) =>
+        context.beforeState?.fields[targetKey(candidate, condition.landmark)];
+      if (!targets.some((candidate) => beforeValue(candidate) !== undefined))
+        return incomplete(condition, 'No before-field value captured');
+      const { target, state: actual } = await readFirst(targets, (candidate) =>
+        readElementStateAt(page, candidate, condition.landmark, budget)
       );
+      const before = beforeValue(
+        target ??
+          targets.find((candidate) => typeof beforeValue(candidate) === 'string') ??
+          targets[0]!
+      );
+      if (before === undefined) return incomplete(condition, 'No before-field value captured');
       const matched =
-        before !== undefined &&
         before !== actual.value &&
         (condition.from === undefined || before === condition.from) &&
         (condition.to === undefined || actual.value === condition.to);
+      // A field that appeared or disappeared has no value on one side to compare.
+      if (matched && (before === null || actual.value === null)) {
+        return incomplete(
+          condition,
+          before === null ? 'Field had no value before the action' : 'Field no longer has a value'
+        );
+      }
+      const { landmark } = condition;
+      if (
+        ((condition.to === undefined || actual.value === condition.to) &&
+          tookOver('field', targets, target, landmark, context.beforeState)) ||
+        (matched && lostMatch('field', target, actual.count, landmark, context.beforeState))
+      )
+        return incomplete(condition, 'The selector may now read a different element');
       return {
         condition,
         matched,
+        ...usedSelector(targets, target),
         detail: matched ? 'Field changed' : 'Field did not change from captured state',
       };
     }
@@ -882,12 +1143,9 @@ function freshProof(result: MatchedCondition, context: ConditionContext): boolea
     const status = responses[0]?.status;
     return responses.length === 1 && status !== undefined && status >= 200 && status < 300;
   }
-  return (
-    hasScopedState(condition) &&
-    (condition.kind === 'textChanges' ||
-      condition.kind === 'fieldChanged' ||
-      context.beforeMatches?.get(condition) === false)
-  );
+  if (!hasScopedState(condition)) return false;
+  if (condition.kind === 'textChanges' || condition.kind === 'fieldChanged') return true;
+  return context.beforeMatches?.get(condition) === false && !(result as SampledCondition)[REVEALED];
 }
 
 /** Evaluate one sample. Check explicit failures before looking for a success branch. */

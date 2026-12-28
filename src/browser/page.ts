@@ -148,6 +148,8 @@ import {
 } from './types.ts';
 
 const DEFAULT_TIMEOUT = 30000;
+/** Dismiss a dialog the handler has not answered, so it cannot block the page. */
+const DIALOG_TIMEOUT_MS = 5000;
 
 interface ActionElement extends ElementInfo {
   /** Role and name when the ref was resolved. */
@@ -407,6 +409,8 @@ export class Page {
   private consoleHandlers = new Set<ConsoleHandler>();
   private errorHandlers = new Set<ErrorHandler>();
   private dialogHandler: DialogHandler | null = null;
+  private openDialog: Dialog | null = null;
+  private dialogTimer: ReturnType<typeof setTimeout> | undefined;
   private consoleEnabled = false;
   private snapshotRefs = emptySnapshotRefState();
   private refStore?: SnapshotRefStore;
@@ -930,8 +934,11 @@ export class Page {
 
     // Always listen for dialogs to prevent blocking - auto-dismiss by default
     this.listen('Page.javascriptDialogOpening', (params) => {
-      void this.handleDialogOpening(params);
+      this.handleDialogOpening(params).catch((e: unknown) => {
+        reportDiagnostic('error', 'action', '[Dialog dismiss error]', e);
+      });
     });
+    this.listen('Page.javascriptDialogClosed', () => this.forgetDialog());
 
     this.networkTracker.start(
       this.cdp,
@@ -4684,8 +4691,8 @@ export class Page {
 
             var phase = currentTarget === target ? 2 : capture ? 1 : 3;
 
-            // Invoke inline handler if present (e.g. onclick, oninput)
-            var inlineHandler = currentTarget['on' + type];
+            // Inline handlers (e.g. onchange, oninput) are bubble listeners.
+            var inlineHandler = capture ? null : currentTarget['on' + type];
             if (typeof inlineHandler === 'function') {
               var inlineEvent = createEvent(type, target, currentTarget, path, phase);
               inlineHandler.call(currentTarget, inlineEvent);
@@ -5791,41 +5798,65 @@ export class Page {
     }
   }
 
+  private forgetDialog(): void {
+    this.openDialog = null;
+    clearTimeout(this.dialogTimer);
+  }
+
   /**
-   * Handle dialog opening
+   * Handle dialog opening. Chrome answers whichever dialog is showing, so an
+   * answer is only sent while this dialog is still the open one.
    */
   private async handleDialogOpening(params: Record<string, unknown>): Promise<void> {
+    this.forgetDialog();
+    let answering = false;
+    const answer = async (response: { accept: boolean; promptText?: string }) => {
+      if (this.openDialog !== dialog || answering) return;
+      answering = true;
+      try {
+        await this.cdp.send('Page.handleJavaScriptDialog', response);
+        if (this.openDialog === dialog) this.forgetDialog();
+      } finally {
+        answering = false;
+      }
+    };
+    const answerOrRearm = async (response: { accept: boolean; promptText?: string }) => {
+      try {
+        await answer(response);
+      } catch (e) {
+        if (this.openDialog === dialog) armTimeout();
+        throw e;
+      }
+    };
     const dialog: Dialog = {
       type: params['type'] as DialogType,
       message: params['message'] as string,
       defaultValue: params['defaultPrompt'] as string | undefined,
-      accept: async (promptText?: string) => {
-        await this.cdp.send('Page.handleJavaScriptDialog', {
-          accept: true,
-          promptText,
-        });
-      },
-      dismiss: async () => {
-        await this.cdp.send('Page.handleJavaScriptDialog', {
-          accept: false,
-        });
-      },
+      accept: (promptText?: string) => answerOrRearm({ accept: true, promptText }),
+      dismiss: () => answerOrRearm({ accept: false }),
     };
+    const armTimeout = () => {
+      clearTimeout(this.dialogTimer);
+      this.dialogTimer = setTimeout(() => {
+        // A failed answer arms the timeout again.
+        if (answering) return;
+        reportDiagnostic(
+          'warn',
+          'action',
+          '[browser-pilot] Dialog handler timed out after 5s, auto-dismissing'
+        );
+        answer({ accept: false }).catch((e: unknown) => {
+          reportDiagnostic('error', 'action', '[Dialog dismiss error]', e);
+        });
+      }, DIALOG_TIMEOUT_MS);
+    };
+    this.openDialog = dialog;
 
     if (this.dialogHandler) {
-      const DIALOG_TIMEOUT = 5000;
+      // Stays armed when the handler returns without answering.
+      armTimeout();
       try {
-        await Promise.race([
-          this.dialogHandler(dialog),
-          sleep(DIALOG_TIMEOUT).then(() => {
-            reportDiagnostic(
-              'warn',
-              'action',
-              '[browser-pilot] Dialog handler timed out after 5s, auto-dismissing'
-            );
-            return dialog.dismiss();
-          }),
-        ]);
+        await this.dialogHandler(dialog);
       } catch (e) {
         reportDiagnostic('error', 'action', '[Dialog handler error]', e);
         await dialog.dismiss();
@@ -5964,6 +5995,7 @@ export class Page {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.forgetDialog();
     this.networkTracker.stop(this.cdp);
     this.invalidateRefs();
     for (const unsubscribe of this.pageSubscriptions.splice(0)) unsubscribe();

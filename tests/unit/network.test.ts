@@ -135,13 +135,28 @@ describe('RequestInterceptor', () => {
   });
 
   describe('addHandler()', () => {
-    test('should return unsubscribe function', async () => {
+    test('should stop calling a handler after unsubscribe', async () => {
       await interceptor.enable();
 
-      const handler = async () => {};
-      const unsubscribe = interceptor.addHandler({ urlPattern: '*' }, handler);
+      let calls = 0;
+      const unsubscribe = interceptor.addHandler({ urlPattern: '*' }, async (_request, actions) => {
+        calls++;
+        await actions.continue();
+      });
+      const request = {
+        requestId: '1',
+        request: { url: 'https://example.com/', method: 'GET', headers: {} },
+        resourceType: 'Document',
+        frameId: 'frame1',
+        isNavigationRequest: true,
+      };
 
-      expect(typeof unsubscribe).toBe('function');
+      await mockCdp.emitAsync('Fetch.requestPaused', request);
+      expect(calls).toBe(1);
+
+      unsubscribe();
+      await mockCdp.emitAsync('Fetch.requestPaused', { ...request, requestId: '2' });
+      expect(calls).toBe(1);
     });
 
     test('should call handler for matching requests', async () => {
@@ -340,6 +355,44 @@ describe('RequestInterceptor', () => {
       // btoa('Hello World') = 'SGVsbG8gV29ybGQ='
       expect(call?.params?.['body']).toBe('SGVsbG8gV29ybGQ=');
     });
+
+    test('should send non-Latin-1 response and POST bodies as UTF-8', async () => {
+      const text = 'Žluťoučký 你好 🎧';
+      const utf8 = Buffer.from(text, 'utf8').toString('base64');
+      await interceptor.enable();
+      interceptor.addHandler({ urlPattern: '*' }, async (request, actions) => {
+        if (request.method === 'POST') await actions.continue({ postData: text });
+        else await actions.fulfill({ status: 200, body: text });
+      });
+
+      for (const method of ['GET', 'POST']) {
+        await mockCdp.emitAsync('Fetch.requestPaused', {
+          requestId: method,
+          request: { url: 'https://example.com', method, headers: {} },
+          resourceType: 'XHR',
+          frameId: 'frame1',
+          isNavigationRequest: false,
+        });
+      }
+
+      expect(mockCdp.findCall('Fetch.fulfillRequest')?.params?.['body']).toBe(utf8);
+      expect(mockCdp.findCall('Fetch.continueRequest')?.params?.['postData']).toBe(utf8);
+    });
+
+    test('should replace a POST body with an empty one', async () => {
+      await interceptor.enable();
+      interceptor.addHandler({ urlPattern: '*' }, (_request, actions) =>
+        actions.continue({ postData: '' })
+      );
+      await mockCdp.emitAsync('Fetch.requestPaused', {
+        requestId: 'post',
+        request: { url: 'https://example.com', method: 'POST', headers: {}, postData: 'old' },
+        resourceType: 'XHR',
+        frameId: 'frame1',
+        isNavigationRequest: false,
+      });
+      expect(mockCdp.findCall('Fetch.continueRequest')?.params?.['postData']).toBe('');
+    });
   });
 
   describe('actions.fail()', () => {
@@ -440,17 +493,6 @@ describe('Page network interception methods', () => {
   }
 
   describe('page.intercept()', () => {
-    test('should lazy initialize interceptor', async () => {
-      const cdp = createMockCDPClient();
-      const page = await createTestPage(cdp);
-
-      await page.intercept('*', async (_req, actions) => {
-        await actions.continue();
-      });
-
-      expect(cdp.findCall('Fetch.enable')).toBeDefined();
-    });
-
     test('should accept string pattern', async () => {
       const cdp = createMockCDPClient();
       const page = await createTestPage(cdp);
@@ -460,6 +502,8 @@ describe('Page network interception methods', () => {
         called = true;
         await actions.continue();
       });
+      // The first handler enables interception; Chrome sends no events without it.
+      expect(cdp.findAllCalls('Fetch.enable')).toHaveLength(1);
 
       await cdp.emitAsync('Fetch.requestPaused', {
         requestId: '1',
@@ -474,35 +518,12 @@ describe('Page network interception methods', () => {
   });
 
   describe('page.route()', () => {
-    test('should fulfill with provided options', async () => {
+    test('should fulfill with the given status and a JSON-serialized object body', async () => {
       const cdp = createMockCDPClient();
       const page = await createTestPage(cdp);
 
       await page.route('*api*', {
-        status: 200,
-        body: { users: [] },
-      });
-
-      await cdp.emitAsync('Fetch.requestPaused', {
-        requestId: '1',
-        request: { url: 'https://example.com/api/users', method: 'GET', headers: {} },
-        resourceType: 'XHR',
-        frameId: 'frame1',
-        isNavigationRequest: false,
-      });
-
-      const call = cdp.findCall('Fetch.fulfillRequest');
-      expect(call).toBeDefined();
-      expect(call?.params).toMatchObject({
-        responseCode: 200,
-      });
-    });
-
-    test('should auto-serialize object body to JSON', async () => {
-      const cdp = createMockCDPClient();
-      const page = await createTestPage(cdp);
-
-      await page.route('*api*', {
+        status: 201,
         body: { message: 'hello' },
       });
 
@@ -515,7 +536,9 @@ describe('Page network interception methods', () => {
       });
 
       const call = cdp.findCall('Fetch.fulfillRequest');
+      expect(JSON.parse(atob(String(call?.params?.['body'])))).toEqual({ message: 'hello' });
       expect(call?.params).toMatchObject({
+        responseCode: 201,
         responseHeaders: expect.arrayContaining([
           { name: 'content-type', value: 'application/json' },
         ]),

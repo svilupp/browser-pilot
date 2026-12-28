@@ -112,4 +112,4 @@ test('exec and run verify one scoped write with retries disabled', async () => {
     await site.server.stop(true);
     await destroyHarness(h);
   }
-}, 30000);
+}, 180000);

@@ -12,7 +12,7 @@ import { expect, test } from 'bun:test';
 const ALLOWED_DIRS = ['src/cli/', 'src/daemon/', 'src/runtime/'];
 
 // Pre-existing violations to migrate — remove entries as they're fixed
-const KNOWN_VIOLATIONS = new Set(['src/audio/transcribe.ts', 'src/providers/local-discovery.ts']);
+const KNOWN_VIOLATIONS = new Set(['src/audio/transcribe.ts']);
 
 test('no new raw process.env in library code outside allowed modules', async () => {
   const glob = new Bun.Glob('src/**/*.ts');

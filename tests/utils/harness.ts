@@ -3,22 +3,20 @@
  * Manages Chrome lifecycle and fixture server
  */
 
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as chromeLauncher from 'chrome-launcher';
 import {
   type Browser,
   type ChromeChannel,
   connect,
   getBrowserWebSocketUrl,
-  type Page,
   resolveChromeUserDataDirs,
 } from '../../src/index.ts';
+import { launchChrome, type TestChrome } from './chrome.ts';
 
 interface CreateTestHarnessOptions {
   chromePath?: string;
-  port?: number;
   userDataDir?: string;
   discoveryEnv?: Record<string, string>;
   cleanupPaths?: string[];
@@ -27,20 +25,13 @@ interface CreateTestHarnessOptions {
 export interface TestHarness {
   browser: Browser;
   baseUrl: string;
-  chrome: chromeLauncher.LaunchedChrome;
+  chrome: TestChrome;
   server: ReturnType<typeof Bun.serve>;
   userDataDir?: string;
   devToolsActivePortFile?: string;
   discoveryEnv?: Record<string, string>;
   homeDir?: string;
   cleanupPaths?: string[];
-}
-
-// Global harness - only used for single-harness mode
-let globalHarness: TestHarness | null = null;
-
-function resolveChromePath(): string | undefined {
-  return process.env['BROWSER_PILOT_CHROME_PATH'] ?? process.env['CHROME_PATH'];
 }
 
 function buildDiscoveryEnv(homeDir: string): Record<string, string> {
@@ -54,15 +45,13 @@ function buildDiscoveryEnv(homeDir: string): Record<string, string> {
 }
 
 /**
- * Chrome's `/json/version` endpoint can 404 for a short window right after
- * launch, before the DevTools HTTP server is fully up. `getBrowserWebSocketUrl`
- * already retries internally, but that window has occasionally outlasted its
- * budget in CI. Wrap it in a small bounded retry here (test harness only —
- * this does not change library retry behavior).
+ * Wait for a freshly launched Chrome to serve its DevTools endpoint. The port
+ * opens before `/json/version` answers, and that gap can outlast the retries
+ * inside `getBrowserWebSocketUrl` when the machine is busy.
  */
-async function getBrowserWebSocketUrlWithRetry(
+export async function waitForDevTools(
   host: string,
-  timeoutMs = 2000,
+  timeoutMs = 10000,
   intervalMs = 100
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -78,34 +67,6 @@ async function getBrowserWebSocketUrlWithRetry(
       }
       await Bun.sleep(intervalMs);
     }
-  }
-}
-
-async function waitForFile(path: string, timeoutMs = 5000): Promise<void> {
-  const started = Date.now();
-
-  while (Date.now() - started < timeoutMs) {
-    try {
-      await stat(path);
-      return;
-    } catch {
-      await Bun.sleep(100);
-    }
-  }
-
-  throw new Error(`Timed out waiting for file: ${path}`);
-}
-
-async function ensureDevToolsActivePortFile(filePath: string, browserHost: string): Promise<void> {
-  try {
-    await waitForFile(filePath, 1000);
-    return;
-  } catch {
-    const wsUrl = await getBrowserWebSocketUrlWithRetry(browserHost);
-    const parsed = new URL(wsUrl);
-    const port = parsed.port;
-    const path = parsed.pathname;
-    await writeFile(filePath, `${port}\n${path}\n`);
   }
 }
 
@@ -170,11 +131,8 @@ export async function createTestHarness(
   console.log(`  Fixture server started at ${baseUrl}`);
 
   // 2. Launch Chrome with debugging
-  const chromePath = options.chromePath ?? resolveChromePath();
-  // Omission lets chrome-launcher create and remove a private profile.
-  // Passing false instead shares the default profile across test processes.
-  const { userDataDir } = options;
-  const chrome = await chromeLauncher.launch({
+  const { chromePath, userDataDir } = options;
+  const chrome = await launchChrome({
     chromePath,
     chromeFlags: [
       '--headless=new',
@@ -191,19 +149,14 @@ export async function createTestHarness(
         ? ['--enable-features=WebMCPTesting']
         : []),
     ],
-    port: options.port,
     userDataDir,
   });
 
   console.log(`  Chrome launched on port ${chrome.port}`);
 
   const devToolsActivePortFile = userDataDir ? join(userDataDir, 'DevToolsActivePort') : undefined;
-  if (devToolsActivePortFile) {
-    await ensureDevToolsActivePortFile(devToolsActivePortFile, `localhost:${chrome.port}`);
-  }
-
   // 3. Connect browser-pilot
-  const wsUrl = await getBrowserWebSocketUrlWithRetry(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`127.0.0.1:${chrome.port}`);
   const browser = await connect({
     provider: 'generic',
     wsUrl,
@@ -247,16 +200,6 @@ export async function createAutoConnectHarness(
 }
 
 /**
- * Setup the test harness (singleton mode for backward compatibility)
- * Use createTestHarness() for isolated instances
- */
-export async function setupTestHarness(): Promise<TestHarness> {
-  if (globalHarness) return globalHarness;
-  globalHarness = await createTestHarness();
-  return globalHarness;
-}
-
-/**
  * Destroy a specific harness instance
  */
 export async function destroyHarness(h: TestHarness): Promise<void> {
@@ -274,41 +217,6 @@ export async function destroyHarness(h: TestHarness): Promise<void> {
   for (const path of h.cleanupPaths ?? []) {
     await rm(path, { recursive: true, force: true });
   }
-}
-
-/**
- * Teardown the global test harness (singleton mode)
- */
-export async function teardownTestHarness(): Promise<void> {
-  if (!globalHarness) return;
-  await destroyHarness(globalHarness);
-  globalHarness = null;
-}
-
-/**
- * Get the current global test harness
- */
-export function getHarness(): TestHarness {
-  if (!globalHarness) {
-    throw new Error('Test harness not initialized. Call setupTestHarness() first.');
-  }
-  return globalHarness;
-}
-
-/**
- * Check if global harness is initialized
- */
-export function isHarnessReady(): boolean {
-  return globalHarness !== null;
-}
-
-/**
- * Get a fresh page for each test
- */
-export async function getFreshPage(): Promise<{ page: Page; baseUrl: string }> {
-  const { browser, baseUrl } = getHarness();
-  const page = await browser.newPage();
-  return { page, baseUrl };
 }
 
 /**

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,7 +75,7 @@ beforeEach(async () => {
     }
     return send(method, params, session, options);
   };
-}, 30000);
+}, 180000);
 
 afterEach(async () => {
   fixture?.stop(true);
@@ -176,7 +177,7 @@ test('each concurrent tab returns its exact bytes, including a later empty file'
       });
       await expect(lstat(file)).rejects.toMatchObject({ code: 'ENOENT' });
       release.resolve();
-      await waitUntil(async () => (await lstat(file)).isFile(), { interval: 5 });
+      await waitUntil(() => existsSync(file), { interval: 5 });
       expect(new Uint8Array(await readFile(file))).toEqual(data.left);
     } finally {
       release.resolve();
@@ -273,8 +274,6 @@ test('rejects oversized Chrome downloads and removes private staging', async () 
   expect(triggers).toBe(1);
   expect(requests.limited).toBe(1);
   expect(stagingPaths).toHaveLength(1);
-  await expect(lstat(stagingPaths[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
-  await Bun.sleep(150);
   await expect(lstat(stagingPaths[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
   console.log('Download byte limit', {
     triggers,

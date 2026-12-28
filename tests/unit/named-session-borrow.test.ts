@@ -288,7 +288,7 @@ test('abort keeps readiness with a JavaScript predicate fenced between polls', a
     });
     process.once('SIGINT', () => cancel.abort());
     const ready = await loan.page.waitForReady({
-      any: [{ predicate: 'held' }], optional: true, timeout: 900,
+      any: [{ predicate: 'held' }], optional: true, timeout: 4000,
     }).catch(() => false);
     await loan.detach();
     console.log(JSON.stringify({ ready, disconnected: !loan.browser.isConnected }));
@@ -298,7 +298,7 @@ test('abort keeps readiness with a JavaScript predicate fenced between polls', a
   f.finish();
   expect(await child.result).toEqual({ ready: false, disconnected: true });
   await expect(f.nextBorrow()).rejects.toThrow('session_busy');
-}, 10000);
+}, 20000);
 
 test('signal, handback and detach share cleanup and drain the admitted page operation', async () => {
   const f = await fixture();

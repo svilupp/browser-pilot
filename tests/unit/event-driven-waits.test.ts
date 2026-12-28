@@ -1,274 +1,167 @@
 /**
- * Unit tests for event-driven wait edge cases NOT covered by wait-fastfail.test.ts.
+ * Unit tests for element, readiness and navigation waits.
  *
- * Covers:
- * - Exhaustive switch: invalid state throws
- * - isPageStatic error handling (CDP error -> treated as dynamic)
- * - attached state fast-fail on static page
- * - contextId forwarding to CDP calls
- * - Element found on final check after isPageStatic (second checkCondition in fast-fail block)
- * - waitForAnyElement timeout on dynamic page
- * - waitForAnyElement attached state fast-fail
- * - Default options (no options passed)
+ * waitForElement is a thin wrapper over waitForAnyElement, so element-wait
+ * behavior is tested on waitForAnyElement and only forwarding on the wrapper.
  */
 
 import { describe, expect, mock, test } from 'bun:test';
 import {
+  type WaitOptions,
+  type WaitState,
   waitForAnyElement,
   waitForElement,
   waitForNavigation,
   waitForReady,
 } from '../../src/wait/strategies.ts';
 
+type ElementState = 'visible' | 'css-hidden' | 'absent';
+
 /**
- * Create a mock CDP client.
+ * Mock CDP client answering the visibility, attachment and static-page probes.
  *
- * @param elementFound - whether element checks return true
- * @param pageStatic - whether isPageStatic returns true
- * @param options.throwOnStatic - if true, isPageStatic call throws (simulates CDP error)
- * @param options.elementFoundOnSecondCheck - element not found on first check, found after isPageStatic
- * @param options.contextIdCapture - array to capture contextId values passed to CDP
+ * @param element - element state for the nth check (1-based) of a selector
+ * @param pageStatic - static-page probe result; 'error' makes the probe fail
  */
 function createMockCDP(
-  elementFound: boolean,
-  pageStatic: boolean,
-  options: {
-    throwOnStatic?: boolean;
-    elementFoundOnSecondCheck?: boolean;
-    contextIdCapture?: Array<number | undefined>;
-  } = {}
+  element: (check: number, expression: string) => ElementState,
+  pageStatic: boolean | 'error' = false
 ) {
-  let elementCheckCount = 0;
-  const calls: Array<{ method: string; expression?: string; contextId?: number }> = [];
-
-  const cdp = {
-    calls,
-    send: mock((method: string, params?: Record<string, unknown>) => {
-      if (method === 'Runtime.evaluate') {
-        const expression = (params?.['expression'] as string) ?? '';
-        const contextId = params?.['contextId'] as number | undefined;
-        calls.push({ method, expression: expression.slice(0, 80), contextId });
-
-        if (options.contextIdCapture) {
-          options.contextIdCapture.push(contextId);
-        }
-
-        // isPageStatic check
-        if (expression.includes('MutationObserver')) {
-          if (options.throwOnStatic) {
-            return Promise.reject(new Error('CDP connection lost'));
-          }
-          return Promise.resolve({ result: { value: pageStatic } });
-        }
-
-        // Element check
-        elementCheckCount++;
-        if (options.elementFoundOnSecondCheck) {
-          // First check: not found. After isPageStatic, second check: found.
-          return Promise.resolve({ result: { value: elementCheckCount >= 2 } });
-        }
-
-        return Promise.resolve({ result: { value: elementFound } });
-      }
-      return Promise.resolve({});
-    }),
-    on: mock(() => {}),
-    off: mock(() => {}),
+  const calls = { checks: 0, staticProbes: 0, contextIds: [] as unknown[] };
+  const send = async (_method: string, params: Record<string, unknown>) => {
+    const expression = String(params['expression']);
+    calls.contextIds.push(params['contextId']);
+    if (expression.includes('MutationObserver')) {
+      calls.staticProbes++;
+      if (pageStatic === 'error') throw new Error('CDP connection lost');
+      return { result: { value: pageStatic } };
+    }
+    const state = element(++calls.checks, expression);
+    const value = expression.includes('bpElementVisible')
+      ? state === 'visible'
+      : state !== 'absent';
+    return { result: { value } };
   };
-
-  return cdp;
+  return { calls, cdp: { send } as never };
 }
 
-describe('waitForElement edge cases', () => {
-  test('throws on invalid state (exhaustive switch)', async () => {
-    const cdp = createMockCDP(false, false);
+describe('waitForAnyElement', () => {
+  test.each<[WaitState, ElementState[]]>([
+    ['visible', ['visible']],
+    ['attached', ['visible', 'css-hidden']],
+    ['hidden', ['css-hidden', 'absent']],
+    ['detached', ['absent']],
+  ])('state %s is satisfied only by %p', async (state, satisfiedBy) => {
+    for (const element of ['visible', 'css-hidden', 'absent'] as const) {
+      const { cdp } = createMockCDP(() => element);
+      const result = await waitForAnyElement(cdp, ['#el'], { state, timeout: 0 });
+      expect({ element, success: result.success }).toEqual({
+        element,
+        success: satisfiedBy.includes(element),
+      });
+    }
+  });
 
+  test('checks selectors in order and stops at the first match, with default options', async () => {
+    const { calls, cdp } = createMockCDP((_check, expression) =>
+      expression.includes('#first') ? 'absent' : 'visible'
+    );
+
+    const result = await waitForAnyElement(cdp, ['#first', '#second', '#third']);
+
+    expect(result).toMatchObject({ success: true, selector: '#second' });
+    expect(calls).toMatchObject({ checks: 2, staticProbes: 0 });
+  });
+
+  test('times out when nothing matches', async () => {
+    const { cdp } = createMockCDP(() => 'absent');
+    const result = await waitForAnyElement(cdp, ['#a', '#b'], { timeout: 30, pollInterval: 1 });
+    expect(result.success).toBe(false);
+    expect(result.waitedMs).toBeGreaterThanOrEqual(30);
+    expect(result.selector).toBeUndefined();
+  });
+
+  test('rejects an unknown state', async () => {
+    const { cdp } = createMockCDP(() => 'absent');
     await expect(
-      waitForElement(cdp as never, '#el', {
-        state: 'invalid-state' as never,
-        timeout: 300,
-      })
+      waitForAnyElement(cdp, ['#el'], { state: 'invalid-state' as never })
     ).rejects.toThrow('Unhandled wait state');
   });
 
-  test('isPageStatic CDP error treats page as dynamic (polls to timeout)', async () => {
-    const cdp = createMockCDP(false, true, { throwOnStatic: true });
+  test.each<WaitState>([
+    'visible',
+    'attached',
+  ])('fast-fail on a static page rechecks once and gives up for %s', async (state) => {
+    const { calls, cdp } = createMockCDP(() => 'absent', true);
 
-    const timeout = 400;
-    const start = Date.now();
-    const result = await waitForElement(cdp as never, '#missing', {
+    const result = await waitForAnyElement(cdp, ['#a', '#b'], {
       fastFail: true,
-      timeout,
-      pollInterval: 50,
-    });
-    const elapsed = Date.now() - start;
-
-    // isPageStatic threw, so it falls through to polling loop
-    expect(result.success).toBe(false);
-    expect(elapsed).toBeGreaterThanOrEqual(timeout - 50);
-  });
-
-  test('attached state fast-fails on static page when element missing', async () => {
-    const cdp = createMockCDP(false, true); // not attached, page static
-
-    const start = Date.now();
-    const result = await waitForElement(cdp as never, '#missing', {
-      fastFail: true,
-      state: 'attached',
-      timeout: 5000,
-      pollInterval: 100,
-    });
-    const elapsed = Date.now() - start;
-
-    expect(result.success).toBe(false);
-    // attached is a presence wait, so fast-fail applies
-    expect(elapsed).toBeLessThan(1000);
-  });
-
-  test('element found on second check after isPageStatic returns success', async () => {
-    // Element not found on first immediate check, but found on second check
-    // (the one inside the fast-fail block after isPageStatic)
-    const cdp = createMockCDP(false, true, { elementFoundOnSecondCheck: true });
-
-    const result = await waitForElement(cdp as never, '#appears', {
-      fastFail: true,
-      timeout: 5000,
-      pollInterval: 100,
-    });
-
-    expect(result.success).toBe(true);
-    expect(result.waitedMs).toBeLessThan(1000);
-  });
-
-  test('contextId is forwarded to all CDP calls', async () => {
-    const contextIds: Array<number | undefined> = [];
-    const cdp = createMockCDP(true, false, { contextIdCapture: contextIds });
-
-    await waitForElement(cdp as never, '#el', {
-      timeout: 1000,
+      state,
       contextId: 42,
+      timeout: 4000,
+      pollInterval: 1,
     });
 
-    // The element check should have received contextId 42
-    expect(contextIds.length).toBeGreaterThan(0);
-    expect(contextIds.every((id) => id === 42)).toBe(true);
+    expect(result.success).toBe(false);
+    expect(result.selector).toBeUndefined();
+    expect(calls).toEqual({ checks: 4, staticProbes: 1, contextIds: [42, 42, 42, 42, 42] });
   });
 
-  test('defaults work when no options provided', async () => {
-    const cdp = createMockCDP(true, false);
+  test('fast-fail accepts an element that appears during the static-page probe', async () => {
+    const { cdp } = createMockCDP((check) => (check >= 2 ? 'visible' : 'absent'), true);
+    const result = await waitForAnyElement(cdp, ['#appears'], { fastFail: true, timeout: 4000 });
+    expect(result).toMatchObject({ success: true, selector: '#appears' });
+  });
 
-    const result = await waitForElement(cdp as never, '#el');
+  // Each case matches only on the fourth check, so giving up after the probe fails it.
+  test.each<
+    [string, { pageStatic?: boolean | 'error'; probes?: number; wait?: Partial<WaitOptions> }]
+  >([
+    ['the page is dynamic', { pageStatic: false, probes: 1 }],
+    ['the static-page probe fails', { pageStatic: 'error', probes: 1 }],
+    ['fast-fail was not requested', { wait: { fastFail: false } }],
+    ['the timeout is below 300ms', { wait: { timeout: 299 } }],
+    ['waiting for hidden', { wait: { state: 'hidden' } }],
+    ['waiting for detached', { wait: { state: 'detached' } }],
+  ])('keeps polling when %s', async (_reason, { pageStatic = true, probes = 0, wait = {} }) => {
+    const waitsForAbsence = wait.state !== undefined;
+    const { calls, cdp } = createMockCDP(
+      (check) => (check >= 4 !== waitsForAbsence ? 'visible' : 'absent'),
+      pageStatic
+    );
 
-    expect(result.success).toBe(true);
-    expect(result.waitedMs).toBeLessThan(200);
+    const result = await waitForAnyElement(cdp, ['#el'], {
+      fastFail: true,
+      timeout: 4000,
+      pollInterval: 1,
+      ...wait,
+    });
+
+    expect(result).toMatchObject({ success: true, selector: '#el' });
+    expect(result.waitedMs).toBeGreaterThan(0);
+    expect(calls).toMatchObject({ checks: 4, staticProbes: probes });
   });
 });
 
-describe('waitForAnyElement edge cases', () => {
-  test('throws on invalid state (exhaustive switch)', async () => {
-    const cdp = createMockCDP(false, false);
+test('waitForElement forwards its selector and options', async () => {
+  const { calls, cdp } = createMockCDP((_check, expression) =>
+    expression.includes('"#el"') ? 'css-hidden' : 'absent'
+  );
+  const options = { state: 'attached', contextId: 42, fastFail: true, timeout: 4000 } as const;
 
-    await expect(
-      waitForAnyElement(cdp as never, ['#a', '#b'], {
-        state: 'invalid-state' as never,
-        timeout: 300,
-      })
-    ).rejects.toThrow('Unhandled wait state');
+  expect(await waitForElement(cdp, '#el', options)).toEqual({
+    success: true,
+    waitedMs: expect.any(Number),
   });
+  expect(calls).toEqual({ checks: 1, staticProbes: 0, contextIds: [42] });
 
-  test('attached state fast-fails on static page when no selector matches', async () => {
-    const cdp = createMockCDP(false, true); // not attached, page static
+  const missing = createMockCDP(() => 'absent', true);
+  expect((await waitForElement(missing.cdp, '#el', options)).success).toBe(false);
+  expect(missing.calls).toMatchObject({ checks: 2, staticProbes: 1 });
 
-    const start = Date.now();
-    const result = await waitForAnyElement(cdp as never, ['#a', '#b', '#c'], {
-      fastFail: true,
-      state: 'attached',
-      timeout: 5000,
-      pollInterval: 100,
-    });
-    const elapsed = Date.now() - start;
-
-    expect(result.success).toBe(false);
-    expect(result.selector).toBeUndefined();
-    // attached is a presence wait, so fast-fail applies
-    expect(elapsed).toBeLessThan(1000);
-  });
-
-  test('times out on dynamic page with no match', async () => {
-    const cdp = createMockCDP(false, false);
-
-    const timeout = 400;
-    const start = Date.now();
-    const result = await waitForAnyElement(cdp as never, ['#a', '#b'], {
-      timeout,
-      pollInterval: 50,
-    });
-    const elapsed = Date.now() - start;
-
-    expect(result.success).toBe(false);
-    expect(result.selector).toBeUndefined();
-    expect(elapsed).toBeGreaterThanOrEqual(timeout - 50);
-  });
-
-  test('fast-fail skipped for detached state with multiple selectors', async () => {
-    const cdp = createMockCDP(true, true); // elements attached, page static
-
-    const timeout = 500;
-    const start = Date.now();
-    const result = await waitForAnyElement(cdp as never, ['#a', '#b'], {
-      fastFail: true,
-      state: 'detached',
-      timeout,
-      pollInterval: 50,
-    });
-    const elapsed = Date.now() - start;
-
-    // detached: !isAttached => !true = false, should poll to timeout
-    expect(result.success).toBe(false);
-    expect(elapsed).toBeGreaterThanOrEqual(timeout - 50);
-  });
-
-  test('fast-fail skipped for short timeouts (< 300ms)', async () => {
-    const cdp = createMockCDP(false, true); // page static, no elements
-
-    const timeout = 200;
-    const start = Date.now();
-    const result = await waitForAnyElement(cdp as never, ['#a', '#b'], {
-      fastFail: true,
-      timeout,
-      pollInterval: 50,
-    });
-    const elapsed = Date.now() - start;
-
-    expect(result.success).toBe(false);
-    expect(elapsed).toBeGreaterThanOrEqual(timeout - 50);
-
-    // Verify no isPageStatic call
-    const mutationCalls = cdp.calls.filter((c) => c.expression?.includes('MutationObserver'));
-    expect(mutationCalls.length).toBe(0);
-  });
-
-  test('contextId is forwarded in waitForAnyElement', async () => {
-    const contextIds: Array<number | undefined> = [];
-    const cdp = createMockCDP(true, false, { contextIdCapture: contextIds });
-
-    await waitForAnyElement(cdp as never, ['#el'], {
-      timeout: 1000,
-      contextId: 99,
-    });
-
-    expect(contextIds.length).toBeGreaterThan(0);
-    expect(contextIds.every((id) => id === 99)).toBe(true);
-  });
-
-  test('defaults work when no options provided', async () => {
-    const cdp = createMockCDP(true, false);
-
-    const result = await waitForAnyElement(cdp as never, ['#el']);
-
-    expect(result.success).toBe(true);
-    expect(result.selector).toBe('#el');
-  });
+  // Without the caller's timeout this would poll for the 30s default.
+  const absent = createMockCDP(() => 'absent');
+  expect((await waitForElement(absent.cdp, '#el', { timeout: 0 })).success).toBe(false);
 });
 
 describe('semantic readiness and correlated navigation', () => {

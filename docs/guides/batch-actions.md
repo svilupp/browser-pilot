@@ -168,7 +168,7 @@ hydrated application has finished rendering.
 
 ```typescript
 { action: 'review' }   // Structured business state
-{ action: 'delta' }    // Page change detection
+{ action: 'delta' }    // Same page state as review
 ```
 
 ### JavaScript Evaluation
@@ -394,6 +394,10 @@ Chrome can take several seconds to acknowledge native pointer movement in a back
 | `urlChanged` | optional `from`, `mode` | URL changed from the prior state |
 | `fieldChanged` | `selector`, optional `from`, `to` | Field value changed |
 
+Condition selectors accept arrays. `elementVisible` matches if any selector is visible and `elementHidden` only if none is. Other conditions read the first selector that finds an element (for text, normally a visible one), including negative checks such as `checked: false`. `selectorUsed` in `matchedConditions` names it. To guard against errors in several places, use one `failIf` condition per place. If the selector that answered before the action no longer finds an element, a later selector that already had one cannot prove a change or a dangerous step. The same applies when a selector matches fewer elements than before, because it may now read a different one.
+
+`fieldChanged` needs a value before and after the action. A field that appears or disappears is inconclusive, not changed. `textChanges` accepts text that appears or is cleared, but not text whose element was removed or hidden. Use `elementHidden` to expect a removal.
+
 ### Evaluation order and deadlines
 
 A matching `failIf` ends verification with `failed`. Every `expectAll` condition and at least one condition in a supplied `expectAny` group must pass. A missing or unreadable document can leave the result inconclusive. A stale Saved label cannot prove a fresh `textChanges` transition.
@@ -418,9 +422,12 @@ When a write may have reached the browser and the evidence is inconclusive, stop
   action: 'chooseOption',
   trigger: '#country-select',  // or selector for the trigger
   value: 'United States',
+  option: '#country-list',  // optional listbox selector
   match: 'contains',  // 'exact' | 'contains' | 'startsWith'
 }
 ```
+
+Only visible options are chosen. With `option`, only options inside that listbox count. Name it when several lists can be open. An exact text match wins; otherwise the first match is used.
 
 ### File Upload
 

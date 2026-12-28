@@ -12,6 +12,7 @@
  *   - the CDP result is faithfully surfaced as an ElementState, and
  *   - special selectors (text:/role:) are wired through the special-selector
  *     lookup instead of the CSS path.
+ * Hidden, missing and repeated elements need a real DOM; they are covered in tests/integration/element-state.test.ts.
  */
 
 import { describe, expect, mock, test } from 'bun:test';
@@ -56,7 +57,7 @@ function makePage(cdp: ReturnType<typeof createMockCDP>): Page {
 }
 
 describe('Page.elementState', () => {
-  test('(a) present + visible element', async () => {
+  test('issues one shadow-piercing evaluate and returns its result', async () => {
     const canned: ElementState = {
       exists: true,
       visible: true,
@@ -87,66 +88,6 @@ describe('Page.elementState', () => {
     expect(call.params['contextId']).toBeUndefined();
   });
 
-  test('(b) present but hidden element', async () => {
-    const canned: ElementState = {
-      exists: true,
-      visible: false,
-      count: 1,
-      text: 'Hidden panel',
-      value: null,
-      boundingBox: null,
-    };
-    const cdp = createMockCDP(canned);
-    const page = makePage(cdp);
-
-    const state = await page.elementState('#dynamic');
-
-    expect(state.exists).toBe(true);
-    expect(state.visible).toBe(false);
-    expect(state.count).toBe(1);
-    expect(state.boundingBox).toBeNull();
-  });
-
-  test('(c) missing element', async () => {
-    const canned: ElementState = {
-      exists: false,
-      visible: false,
-      count: 0,
-      text: '',
-      value: null,
-      boundingBox: null,
-    };
-    const cdp = createMockCDP(canned);
-    const page = makePage(cdp);
-
-    const state = await page.elementState('.does-not-exist');
-
-    expect(state.exists).toBe(false);
-    expect(state.count).toBe(0);
-    expect(state.visible).toBe(false);
-    expect(state.text).toBe('');
-    expect(state.boundingBox).toBeNull();
-  });
-
-  test('(d) multiple matches', async () => {
-    const canned: ElementState = {
-      exists: true,
-      visible: true,
-      count: 3,
-      text: 'First row',
-      value: null,
-      boundingBox: { x: 0, y: 0, width: 200, height: 24 },
-    };
-    const cdp = createMockCDP(canned);
-    const page = makePage(cdp);
-
-    const state = await page.elementState('.row');
-
-    expect(state.exists).toBe(true);
-    expect(state.count).toBe(3);
-    expect(state.text).toBe('First row');
-  });
-
   test('special selectors (text:) route through the special-selector lookup', async () => {
     const canned: ElementState = {
       exists: true,
@@ -168,43 +109,31 @@ describe('Page.elementState', () => {
     expect(call.expression).not.toContain("deepQueryAll('text:Submit')");
   });
 
-  test('surfaces a form-control value for an <input>/<select>', async () => {
-    const canned: ElementState = {
-      exists: true,
-      visible: true,
-      count: 1,
-      text: '',
-      value: 'jane@example.com',
-      boundingBox: { x: 0, y: 0, width: 220, height: 32 },
+  test.each([
+    ['INPUT', 'jane@example.com', 'jane@example.com'],
+    ['SELECT', 'ca', 'ca'],
+    ['TEXTAREA', 'notes', 'notes'],
+    ['BUTTON', 'save', null],
+  ])('reads the value of <%s> as form state: %s', async (tagName, value, expected) => {
+    const cdp = createMockCDP(undefined);
+    await makePage(cdp).elementState('#field');
+    const field = {
+      tagName,
+      value,
+      innerText: '',
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 10, height: 10 }),
     };
-    const cdp = createMockCDP(canned);
-    const page = makePage(cdp);
-
-    const state = await page.elementState("input[name='email']");
-
-    expect(state.value).toBe('jane@example.com');
-    // The evaluate script feature-detects the form-control value.
-    const call = cdp.evalCalls[0]!;
-    expect(call.expression).toContain('INPUT|SELECT|TEXTAREA');
-    expect(call.expression).toContain("'value' in first");
-  });
-
-  test('value is null for a non-form element', async () => {
-    const canned: ElementState = {
-      exists: true,
-      visible: true,
-      count: 1,
-      text: 'Toolbar',
-      value: null,
-      boundingBox: { x: 0, y: 0, width: 300, height: 40 },
-    };
-    const cdp = createMockCDP(canned);
-    const page = makePage(cdp);
-
-    const state = await page.elementState("[data-testid='toolbar']");
-
-    expect(state.value).toBeNull();
-    expect(state.text).toBe('Toolbar');
+    // Run the page script itself against a document that contains one field.
+    const state = new Function(
+      'document',
+      'getComputedStyle',
+      `return ${cdp.evalCalls[0]!.expression}`
+    )({ querySelectorAll: (selector: string) => (selector === '#field' ? [field] : []) }, () => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+    }));
+    expect(state).toMatchObject({ exists: true, visible: true, count: 1, value: expected });
   });
 
   test('falls back to an empty state when evaluate yields no value', async () => {

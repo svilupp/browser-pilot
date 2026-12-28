@@ -165,15 +165,18 @@ describe('evaluateCondition', () => {
       expect(result.detail).toContain('not found');
     });
 
-    it('accepts optional selector', async () => {
-      const page = createMockPage({ text: 'Inside element' });
-      const condition: Condition = {
-        kind: 'textAppears',
-        selector: '#content',
-        text: 'Inside',
-      };
-      const result = await evaluateCondition(condition, page);
-      expect(result.matched).toBe(true);
+    it('reads the whole page for an empty selector list', async () => {
+      const condition: Condition = { kind: 'textAppears', selector: [], text: 'Hello' };
+      expect((await evaluateCondition(condition, createMockPage())).matched).toBe(true);
+    });
+
+    it('reads only the requested selector', async () => {
+      const page = createMockPage({ text: 'Order Paid' });
+      page.text = async (selector) => (selector === '#status' ? 'Invoice Unpaid' : 'Order Paid');
+      const matches = async (text: string) =>
+        (await evaluateCondition({ kind: 'textAppears', selector: '#status', text }, page)).matched;
+      expect(await matches('Unpaid')).toBe(true);
+      expect(await matches('Order')).toBe(false);
     });
   });
 
@@ -304,10 +307,234 @@ describe('evaluateCondition', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Field, tab, target and transition conditions
+// ---------------------------------------------------------------------------
+
+type Field = Record<string, unknown> & { aria?: Record<string, string> };
+
+/** Runs the real page script against `#field`; `field: null` means it is not on the page. */
+function createStatefulPage(state: {
+  field?: Field | null;
+  url?: string;
+  targets?: Array<Record<string, string>>;
+}) {
+  const document = {
+    querySelectorAll: (selector: string) => {
+      if (selector !== '#field' || !state.field) return [];
+      const { aria = {}, ...props } = state.field;
+      return [{ ...props, getAttribute: (name: string) => aria[name] ?? null }];
+    },
+  };
+  return {
+    url: async () => state.url ?? 'https://example.com/',
+    evaluate: async (expression: string) =>
+      new Function('document', `return ${expression}`)(document),
+    cdpClient: { send: async () => ({ targetInfos: state.targets }) },
+  } as unknown as Page;
+}
+
+describe('field state conditions', () => {
+  const selector = '#field';
+  it.each<[string, Condition, Field | null, boolean]>([
+    ['equal value', { kind: 'fieldValue', selector, value: '10' }, { value: '10' }, true],
+    ['longer value', { kind: 'fieldValue', selector, value: '10' }, { value: '100' }, false],
+    ['missing field', { kind: 'fieldValue', selector, value: '' }, null, false],
+    ['checked box', { kind: 'checkbox', selector, checked: true }, { checked: true }, true],
+    ['unchecked box', { kind: 'checkbox', selector, checked: true }, { checked: false }, false],
+    ['wanted unchecked', { kind: 'checkbox', selector, checked: false }, { checked: false }, true],
+    ['missing box', { kind: 'checkbox', selector, checked: false }, null, false],
+    [
+      'switch on',
+      { kind: 'switch', selector, checked: true },
+      { aria: { 'aria-checked': 'true' } },
+      true,
+    ],
+    [
+      'switch off',
+      { kind: 'switch', selector, checked: true },
+      { aria: { 'aria-checked': 'false' } },
+      false,
+    ],
+    [
+      'wanted switch off',
+      { kind: 'switch', selector, checked: false },
+      { aria: { 'aria-checked': 'false' } },
+      true,
+    ],
+    ['switch without state', { kind: 'switch', selector, checked: false }, {}, false],
+    ['enabled', { kind: 'elementEnabled', selector }, {}, true],
+    ['disabled', { kind: 'elementEnabled', selector }, { disabled: true }, false],
+    [
+      'aria-disabled',
+      { kind: 'elementEnabled', selector },
+      { aria: { 'aria-disabled': 'true' } },
+      false,
+    ],
+    [
+      'wanted disabled',
+      { kind: 'elementEnabled', selector, enabled: false },
+      { disabled: true },
+      true,
+    ],
+    ['missing element', { kind: 'elementEnabled', selector }, null, false],
+  ])('%s: %j', async (_name, condition, field, matched) => {
+    const result = await evaluateCondition(condition, createStatefulPage({ field }));
+    expect(result.incomplete).toBeUndefined();
+    expect(result.matched).toBe(matched);
+  });
+});
+
+describe('selectedTab', () => {
+  it.each<[string, boolean, string | undefined, boolean]>([
+    ['a visible selected tab', true, undefined, true],
+    ['no visible selected tab', false, undefined, false],
+    ['the named tab', true, 'Billing', true],
+    ['part of the tab name', true, 'Bill', false],
+  ])('%s', async (_name, visible, name, matched) => {
+    const page = createMockPage();
+    page.waitFor = async (selector) => visible && String(selector).includes('aria-selected="true"');
+    page.text = async (selector) =>
+      String(selector).includes('aria-selected="true"') ? ' Billing ' : 'Whole page';
+    expect((await evaluateCondition({ kind: 'selectedTab', name }, page)).matched).toBe(matched);
+  });
+
+  it('reads a custom tab selector', async () => {
+    const page = createMockPage();
+    page.waitFor = async (selector) => selector === '.tab.on';
+    page.text = async (selector) => (selector === '.tab.on' ? 'Billing' : 'Whole page');
+    const condition: Condition = { kind: 'selectedTab', selector: '.tab.on', name: 'Billing' };
+    expect((await evaluateCondition(condition, page)).matched).toBe(true);
+  });
+});
+
+describe('target conditions', () => {
+  const opened = {
+    targetId: 'popup',
+    type: 'page',
+    url: 'https://example.com/receipt/42',
+    openerId: 'main',
+  };
+  const existing = { targetId: 'main', type: 'page', url: 'https://example.com/' };
+  const worker = { targetId: 'worker', type: 'service_worker', url: 'https://example.com/sw.js' };
+
+  it.each<[number, string | undefined, boolean]>([
+    [2, undefined, true],
+    [1, undefined, false],
+    [3, undefined, false],
+    [1, 'service_worker', true],
+  ])('targetCount %d of type %s', async (count, type, matched) => {
+    const page = createStatefulPage({ targets: [existing, opened, worker] });
+    expect((await evaluateCondition({ kind: 'targetCount', count, type }, page)).matched).toBe(
+      matched
+    );
+  });
+
+  it('newTarget accepts only a target opened since the capture that meets every filter', async () => {
+    const before = createStatefulPage({ targets: [existing] });
+    const after = createStatefulPage({ targets: [existing, opened] });
+    const beforeState = await captureBeforeState(before, [{ kind: 'newTarget' }]);
+    const matches = async (filter: Partial<Condition>, page = after) =>
+      (
+        await evaluateCondition({ ...filter, kind: 'newTarget' } as Condition, page, {
+          beforeState,
+        })
+      ).matched;
+
+    expect(await matches({}, before)).toBe(false);
+    expect(await matches({})).toBe(true);
+    const filters = { targetId: 'popup', openerTargetId: 'main', type: 'page', url: '/receipt/42' };
+    expect(await matches(filters)).toBe(true);
+    for (const key of Object.keys(filters)) {
+      expect(await matches({ ...filters, [key]: 'other' })).toBe(false);
+    }
+  });
+
+  it('newTarget is incomplete when earlier targets are unknown', async () => {
+    const page = createStatefulPage({ targets: [existing, opened] });
+    const condition: Condition = { kind: 'newTarget' };
+    const failedCapture = await captureBeforeState(createStatefulPage({}), [condition]);
+    for (const beforeState of [undefined, failedCapture]) {
+      const result = await evaluateCondition(condition, page, { beforeState });
+      expect(result).toMatchObject({ matched: false, incomplete: true });
+    }
+  });
+});
+
+describe('urlChanged and fieldChanged', () => {
+  const start = 'https://example.com/a';
+  const selector = '#field';
+  it.each<[string, Condition, string, boolean]>([
+    ['same URL', { kind: 'urlChanged' }, start, false],
+    ['new URL', { kind: 'urlChanged' }, 'https://example.com/b', true],
+    ['expected origin', { kind: 'urlChanged', from: '/a' }, 'https://example.com/b', true],
+    ['other origin', { kind: 'urlChanged', from: '/z' }, 'https://example.com/b', false],
+    ['same value', { kind: 'fieldChanged', selector }, '10', false],
+    ['new value', { kind: 'fieldChanged', selector }, '20', true],
+    ['expected values', { kind: 'fieldChanged', selector, from: '10', to: '20' }, '20', true],
+    ['other previous value', { kind: 'fieldChanged', selector, from: '5' }, '20', false],
+    ['other new value', { kind: 'fieldChanged', selector, to: '30' }, '20', false],
+  ])('%s: %j', async (_name, condition, now, matched) => {
+    const pageAt = (value: string) => createStatefulPage({ url: value, field: { value } });
+    const before = pageAt(condition.kind === 'urlChanged' ? start : '10');
+    const beforeState = await captureBeforeState(before, [condition]);
+    const result = await evaluateCondition(condition, pageAt(now), { beforeState });
+    expect(result.incomplete).toBeUndefined();
+    expect(result.matched).toBe(matched);
+  });
+
+  it.each<[string, Field | null, Field | null, string | undefined, boolean | undefined]>([
+    ['disappeared', { value: '10' }, null, undefined, true],
+    ['appeared', null, { value: '20' }, undefined, true],
+    ['appeared with the wanted value', null, { value: '20' }, '20', true],
+    ['disappeared instead of reaching a value', { value: '10' }, null, '20', undefined],
+    ['was never there', null, null, undefined, undefined],
+  ])('a field that %s did not change', async (_name, before, after, to, incomplete) => {
+    const condition: Condition = { kind: 'fieldChanged', selector, to };
+    const beforeState = await captureBeforeState(createStatefulPage({ field: before }), [
+      condition,
+    ]);
+    const page = createStatefulPage({ field: after });
+    const result = await evaluateCondition(condition, page, { beforeState });
+    expect(result.matched).toBe(false);
+    expect(result.incomplete).toBe(incomplete);
+  });
+
+  it('are incomplete without a captured state', async () => {
+    const page = createStatefulPage({ field: { value: '20' } });
+    for (const condition of [
+      { kind: 'urlChanged' },
+      { kind: 'fieldChanged', selector },
+    ] satisfies Condition[]) {
+      const result = await evaluateCondition(condition, page);
+      expect(result).toMatchObject({ matched: false, incomplete: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // evaluateOutcome
 // ---------------------------------------------------------------------------
 
 describe('evaluateOutcome', () => {
+  it('does not trust a fallback whose earlier state could not be read', async () => {
+    const condition: Condition = { kind: 'textAppears', selector: ['#a', '#b'], text: 'Paid' };
+    const before = createMockPage();
+    before.text = async (selector) => {
+      if (selector === '#b') throw new Error('read failed');
+      return 'Pending';
+    };
+    const after = createMockPage();
+    after.text = async (selector) => (selector === '#b' ? 'Paid' : '');
+    const result = await evaluateOutcome(after, {
+      dangerous: true,
+      expectAny: [condition],
+      beforeState: await captureBeforeState(before, [condition]),
+      beforeMatches: new Map([[condition, false]]),
+    });
+    expect(result.matchedConditions[0]?.matched).toBe(true);
+    expect(result.outcomeStatus).toBe('unsafe_to_retry');
+  });
+
   it('returns failed when any failIf condition matches', async () => {
     const page = createMockPage({ url: 'https://example.com/error' });
     const result = await evaluateOutcome(page, {
@@ -343,7 +570,7 @@ describe('evaluateOutcome', () => {
   });
 
   it('returns ambiguous when expectAll has unmet conditions', async () => {
-    const page = createMockPage({ url: 'https://example.com/loading', text: 'Loading...' });
+    const page = createMockPage({ url: 'https://example.com/dashboard', text: 'Loading...' });
     const result = await evaluateOutcome(page, {
       expectAll: [
         { kind: 'urlMatches', pattern: '*dashboard*' },
@@ -358,8 +585,9 @@ describe('evaluateOutcome', () => {
     const page = createMockPage({ text: 'Success!' });
     const result = await evaluateOutcome(page, {
       expectAny: [
-        { kind: 'textAppears', text: 'Success!' },
         { kind: 'textAppears', text: 'Completed' },
+        { kind: 'textAppears', text: 'Success!' },
+        { kind: 'textAppears', text: 'Receipt sent' },
       ],
     });
     expect(result.outcomeStatus).toBe('success');
@@ -405,6 +633,7 @@ describe('evaluateOutcome', () => {
     });
     expect(result.outcomeStatus).toBe('success');
     expect(result.matchedConditions).toEqual([]);
+    expect(result.retrySafe).toBe(true);
   });
 
   it('collects all matched conditions for reporting', async () => {

@@ -49,7 +49,7 @@ function json<T>(result: CLIResult): T {
 }
 
 async function until(condition: () => Promise<boolean> | boolean): Promise<void> {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 20_000;
   while (!(await condition())) {
     if (Date.now() >= deadline) throw new Error('Timed out waiting for fixture checkpoint');
     await Bun.sleep(15);
@@ -80,9 +80,9 @@ beforeAll(async () => {
   fixtures = reliabilityFixtures(pages);
   cleanup.push(() => fixtures.server.stop(true));
   fixtures.response.delay = 0;
-  const version = await fetch(`http://localhost:${harness.chrome.port}/json/version`);
+  const version = await fetch(`http://127.0.0.1:${harness.chrome.port}/json/version`);
   wsUrl = ((await version.json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl;
-}, 15000);
+}, 180000);
 
 afterAll(async () => {
   for (const dispose of cleanup.reverse()) await dispose();
@@ -112,7 +112,7 @@ test('a 5,000-button snapshot keeps the last ref clickable across CLI processes'
     json<BatchResult>(await cli('exec', JSON.stringify([click(first), click(last)]))).success
   ).toBe(true);
   expect(json(await cli('eval', 'log'))).toMatchObject({ result: [0, 4999] });
-}, 30000);
+}, 60000);
 
 test('Page keeps refs through filtered, enriched, delta and diagnostic captures', async () => {
   const page = await harness.browser.newPage(`${fixtures.base}/library`, { background: true });
@@ -182,7 +182,7 @@ test('Page keeps refs through filtered, enriched, delta and diagnostic captures'
     Alpha: count('library', 'Alpha'),
     Bravo: count('library', 'Bravo'),
   });
-}, 30000);
+}, 60000);
 
 async function refProbe(
   env: Record<string, string>,

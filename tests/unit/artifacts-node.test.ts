@@ -1,6 +1,4 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { Buffer } from 'node:buffer';
-import * as crypto from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,6 +24,7 @@ function makeCtx(overrides: Partial<OperationContext> = {}): OperationContext {
 // open() errno (including EACCES) into a generic `failed` result via
 // `errnoCode()`, exercised indirectly by the other failure-path tests.
 
+// Shared behavior lives in artifacts-contract.test.ts.
 describe('NodeArtifactSink', () => {
   let root: string;
 
@@ -35,87 +34,6 @@ describe('NodeArtifactSink', () => {
 
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
-  });
-
-  test('writes a file and returns correct sha256/size/type', async () => {
-    const sink = NodeArtifactSink({ root });
-    const bytes = new TextEncoder().encode('hello world');
-    const ctx = makeCtx();
-
-    const result = await sink.put(bytes, { path: 'a/b/file.txt', type: 'text/plain', ctx });
-
-    expect(result.status).toBe('written');
-    if (result.status !== 'written') throw new Error('expected written');
-    const expectedHash = `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
-    expect(result.hash).toBe(expectedHash);
-    expect(result.size).toBe(bytes.byteLength);
-    expect(result.type).toBe('text/plain');
-    expect(result.ref).toBe(`file://${join(root, 'a/b/file.txt')}`);
-
-    const onDisk = await readFile(join(root, 'a/b/file.txt'));
-    expect(Array.from(onDisk)).toEqual(Array.from(bytes));
-  });
-
-  test('snapshots a Buffer view before returning the put promise', async () => {
-    const sink = NodeArtifactSink({ root });
-    const backing = Buffer.from([0, 1, 2, 3, 4]);
-    const original = Uint8Array.of(1, 2, 3);
-    const hash = crypto.createHash('sha256').update(original).digest('hex');
-
-    const put = sink.put(backing.subarray(1, 4), {
-      path: 'view.bin',
-      type: 'application/octet-stream',
-      ctx: makeCtx(),
-    });
-    backing.fill(9);
-
-    expect(await put).toMatchObject({
-      status: 'written',
-      size: original.byteLength,
-      hash: `sha256:${hash}`,
-    });
-    expect(new Uint8Array(await readFile(join(root, 'view.bin')))).toEqual(original);
-  });
-
-  test('fails before dispatch when the input view is detached', async () => {
-    const sink = NodeArtifactSink({ root });
-    const bytes = Uint8Array.of(1);
-    structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
-
-    const result = await sink.put(bytes, {
-      path: 'new-dir/detached.bin',
-      type: 'application/octet-stream',
-      ctx: makeCtx(),
-    });
-
-    expect(result).toMatchObject({ status: 'failed', dispatched: false });
-    expect(await readdir(root)).toEqual([]);
-  });
-
-  test('rejects ../ traversal', async () => {
-    const sink = NodeArtifactSink({ root });
-    const ctx = makeCtx();
-    const result = await sink.put(new Uint8Array([1]), {
-      path: '../escape.txt',
-      type: 'text/plain',
-      ctx,
-    });
-    expect(result.status).toBe('failed');
-    if (result.status !== 'failed') throw new Error('expected failed');
-    expect(result.dispatched).toBe(false);
-  });
-
-  test('rejects absolute path', async () => {
-    const sink = NodeArtifactSink({ root });
-    const ctx = makeCtx();
-    const result = await sink.put(new Uint8Array([1]), {
-      path: '/etc/passwd',
-      type: 'text/plain',
-      ctx,
-    });
-    expect(result.status).toBe('failed');
-    if (result.status !== 'failed') throw new Error('expected failed');
-    expect(result.dispatched).toBe(false);
   });
 
   test('rejects dangling symlink as final entry and does not create target', async () => {
@@ -167,68 +85,6 @@ describe('NodeArtifactSink', () => {
     expect(result.status).toBe('failed');
     if (result.status !== 'failed') throw new Error('expected failed');
     expect(result.error).toContain('symlinked parent');
-  });
-
-  test('existing regular file: failed without overwrite, written with overwrite', async () => {
-    const sink = NodeArtifactSink({ root });
-    const ctx1 = makeCtx();
-    await Bun.write(join(root, 'exists.txt'), 'old');
-
-    const failResult = await sink.put(new TextEncoder().encode('new'), {
-      path: 'exists.txt',
-      type: 'text/plain',
-      ctx: ctx1,
-    });
-    expect(failResult.status).toBe('failed');
-
-    const ctx2 = makeCtx();
-    const okResult = await sink.put(new TextEncoder().encode('new'), {
-      path: 'exists.txt',
-      type: 'text/plain',
-      ctx: ctx2,
-      overwrite: true,
-    });
-    expect(okResult.status).toBe('written');
-    const content = await readFile(join(root, 'exists.txt'), 'utf8');
-    expect(content).toBe('new');
-  });
-
-  test('concurrent no-overwrite puts publish only one winner and clean temp files', async () => {
-    const sink = NodeArtifactSink({ root });
-    const ctx = makeCtx();
-    const [first, second] = await Promise.all([
-      sink.put(new TextEncoder().encode('first'), {
-        path: 'collision.txt',
-        type: 'text/plain',
-        ctx,
-      }),
-      sink.put(new TextEncoder().encode('second'), {
-        path: 'collision.txt',
-        type: 'text/plain',
-        ctx,
-      }),
-    ]);
-
-    expect([first.status, second.status].sort()).toEqual(['failed', 'written']);
-    const content = await readFile(join(root, 'collision.txt'), 'utf8');
-    expect(['first', 'second']).toContain(content);
-    expect((await readdir(root)).filter((name) => name.startsWith('.artifact-tmp-'))).toEqual([]);
-  });
-
-  test('deadline already expired -> failed dispatched:false, nothing written', async () => {
-    const sink = NodeArtifactSink({ root });
-    const ctx = makeCtx({ clock: new FakeClock(1000), deadline: 500 });
-
-    const result = await sink.put(new Uint8Array([1]), {
-      path: 'never.txt',
-      type: 'text/plain',
-      ctx,
-    });
-    expect(result.status).toBe('failed');
-    if (result.status !== 'failed') throw new Error('expected failed');
-    expect(result.dispatched).toBe(false);
-
-    await expect(readFile(join(root, 'never.txt'))).rejects.toThrow();
   });
 
   test('does not create a parent directory if the deadline expires during preparation', async () => {
@@ -302,7 +158,7 @@ describe('NodeArtifactSink', () => {
         const files = await readdir(root);
         return files.length === 1 && files[0] === name;
       },
-      { timeout: 2000, interval: 10, message: 'Expected the late artifact to finish publishing' }
+      { timeout: 20000, interval: 10, message: 'Expected the late artifact to finish publishing' }
     );
     expect(new Uint8Array(await readFile(target))).toEqual(original);
     expect(result.status).toBe('write_pending_after_deadline');
@@ -347,29 +203,30 @@ describe('NodeArtifactSink', () => {
     expect(calls).toEqual([`lstat:${join(root, 'evil')}`, 'mkdir', `lstat:${join(root, 'evil')}`]);
   });
 
-  test('abort via ctx.signal mid-write does not delete destination', async () => {
-    const sink = NodeArtifactSink({ root });
-    const controller = new AbortController();
-    const ctx = makeCtx({ signal: controller.signal });
-    const bytes = new Uint8Array(1024);
-
-    const putPromise = sink.put(bytes, {
-      path: 'abort-mid.txt',
-      type: 'application/octet-stream',
-      ctx,
+  test('abort mid-write returns pending and the write still publishes', async () => {
+    const writing = Promise.withResolvers<void>();
+    const write = Promise.withResolvers<void>();
+    const sink = NodeArtifactSink({
+      root,
+      beforeWriteFile: () => {
+        writing.resolve();
+        return write.promise;
+      },
     });
-    controller.abort();
-    const result = await putPromise;
+    const controller = new AbortController();
+    const put = sink.put(Uint8Array.of(9), {
+      path: 'abort-mid.bin',
+      type: 'application/octet-stream',
+      ctx: makeCtx({ signal: controller.signal }),
+    });
 
-    // Depending on how far pre-dispatch checks got before abort() fired,
-    // this can legitimately resolve as failed (not yet dispatched), pending
-    // (dispatched, cancelled mid-flight), or written (finished first).
-    expect(['write_pending_after_deadline', 'written', 'failed']).toContain(result.status);
-    if (result.status === 'write_pending_after_deadline') {
-      expect(result.error).toBeTruthy();
-    }
-    if (result.status === 'failed') {
-      expect(result.dispatched).toBe(false);
-    }
+    await writing.promise;
+    controller.abort();
+    const result = await put;
+    write.resolve();
+    expect(result).toMatchObject({ status: 'write_pending_after_deadline' });
+
+    await waitUntil(async () => (await readdir(root)).join() === 'abort-mid.bin', { interval: 10 });
+    expect(new Uint8Array(await readFile(join(root, 'abort-mid.bin')))).toEqual(Uint8Array.of(9));
   });
 });

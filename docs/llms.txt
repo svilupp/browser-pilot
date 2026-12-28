@@ -149,7 +149,7 @@ bp exec -s dev '[
 - `chooseOption`: custom combobox/dropdown selection
 - `upload`: file upload with verification
 - `review`: structured page state extraction
-- `delta`: page change detection
+- `delta`: same page state as `review`
 
 ## Anti-rules
 

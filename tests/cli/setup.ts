@@ -5,6 +5,9 @@
  * to avoid conflicts when tests run in parallel.
  */
 
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createTestHarness, destroyHarness, type TestHarness } from '../utils/harness.ts';
 
 export interface CLIResult {
@@ -20,6 +23,13 @@ interface RunCLIOptions {
 
 // Each CLI test file gets its own isolated harness
 let fileHarness: TestHarness | null = null;
+// Without setup(), commands share the temporary HOME created by tests/preload.ts.
+let fileHome: string | null = null;
+
+/** Directory where the commands started by runCLI() keep their sessions. */
+export function getSessionDir(): string {
+  return join(fileHome ?? homedir(), '.browser-pilot', 'sessions');
+}
 
 /**
  * Run the CLI with given arguments
@@ -30,7 +40,7 @@ let fileHarness: TestHarness | null = null;
 export async function runCLI(args: string[], options: RunCLIOptions = {}): Promise<CLIResult> {
   const cliEntry = process.env['BROWSER_PILOT_TEST_CLI_ENTRY'] ?? './src/cli/index.ts';
   const proc = Bun.spawn(['bun', cliEntry, ...args], {
-    env: { ...process.env, ...options.env },
+    env: { ...process.env, HOME: fileHome ?? homedir(), ...options.env },
     stdout: 'pipe',
     stderr: 'pipe',
     stdin: 'ignore', // Critical: don't wait for stdin in CI
@@ -65,6 +75,7 @@ export async function runCLI(args: string[], options: RunCLIOptions = {}): Promi
  */
 export async function setup() {
   console.log('\n  Setting up CLI test harness...');
+  fileHome = await mkdtemp(join(homedir(), 'cli-'));
   fileHarness = await createTestHarness();
   return fileHarness;
 }
@@ -77,6 +88,10 @@ export async function teardown() {
   if (fileHarness) {
     await destroyHarness(fileHarness);
     fileHarness = null;
+  }
+  if (fileHome) {
+    await rm(fileHome, { recursive: true, force: true, maxRetries: 5 });
+    fileHome = null;
   }
 }
 
@@ -109,7 +124,7 @@ export async function getWebSocketUrl(): Promise<string> {
     throw new Error('CLI test harness not initialized. Call setup() in beforeAll.');
   }
   const port = fileHarness.chrome.port;
-  const response = await fetch(`http://localhost:${port}/json/version`);
+  const response = await fetch(`http://127.0.0.1:${port}/json/version`);
   const info = (await response.json()) as { webSocketDebuggerUrl: string };
   return info.webSocketDebuggerUrl;
 }
@@ -119,4 +134,17 @@ export async function getWebSocketUrl(): Promise<string> {
  */
 export function generateSessionName(): string {
   return `test-session-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+}
+
+/** Connect a new session to the file's browser and open a page. Returns the session name. */
+export async function openSession(url: string): Promise<string> {
+  const name = generateSessionName();
+  for (const args of [
+    ['connect', '--provider', 'generic', '--url', await getWebSocketUrl(), '--name', name],
+    ['exec', '-s', name, JSON.stringify({ action: 'goto', url })],
+  ]) {
+    const result = await runCLI(args);
+    if (result.exitCode !== 0) throw new Error(`bp ${args[0]} failed: ${result.stderr}`);
+  }
+  return name;
 }

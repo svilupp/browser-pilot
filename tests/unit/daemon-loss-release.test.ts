@@ -46,15 +46,15 @@ mock.module(${JSON.stringify(source)}, () => ({ connect: async () => {
     try {
       if (mode !== 'loss') {
         let daemon: { socketPath: string; pid: number } | undefined;
-        for (let i = 0; i < 100 && !daemon; i++) {
+        while (!daemon && child.exitCode === null) {
           const saved = JSON.parse(
             await readFile(join(home, '.browser-pilot', 'sessions', 'review.json'), 'utf8')
           );
           daemon = saved.daemon;
           if (!daemon) await Bun.sleep(20);
         }
-        expect(daemon).toBeDefined();
-        if (mode === 'recovery') await stopDaemonForRecovery({ ...daemon! });
+        if (!daemon) throw new Error(`daemon exited: ${await new Response(child.stderr).text()}`);
+        if (mode === 'recovery') await stopDaemonForRecovery({ ...daemon });
         else if (mode === 'explicit') child.kill('SIGTERM');
         else {
           const command = mode === 'close-force' ? 'close' : 'clean';
@@ -89,4 +89,4 @@ mock.module(${JSON.stringify(source)}, () => ({ connect: async () => {
       child.kill();
       await rm(home, { recursive: true, force: true });
     }
-  }, 10000);
+  }, 60000);

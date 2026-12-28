@@ -10,7 +10,8 @@ const browser = await connect({
 });
 let p;
 try {
-  p = await browser.newPage(process.argv[3]);
+  p = await browser.newPage();
+  await p.goto(process.argv[3]);
   const s = await p.snapshot();
   const ref = s.interactiveElements.find((e) => e.role === 'textbox').ref;
   await p.evaluate('history.pushState({},"","?spa=1");true');
@@ -23,7 +24,7 @@ try {
     if (p) {
       await p.close();
       await browser.cdpClient.send('Target.closeTarget', { targetId: p.targetId }, null);
-      const deadline = Date.now() + 1000;
+      const deadline = Date.now() + 5000;
       let exists = true;
       while (exists && Date.now() < deadline) {
         exists = (await browser.listTargets()).some((t) => t.targetId === p.targetId);

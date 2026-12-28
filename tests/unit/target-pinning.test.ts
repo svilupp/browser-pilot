@@ -16,90 +16,41 @@ function makeTarget(overrides: Partial<TargetInfo> = {}): TargetInfo {
   };
 }
 
-describe('createTargetFingerprint', () => {
-  test('creates correct structure', () => {
-    const fp = createTargetFingerprint('t1', 'https://example.com', 'Example');
-    expect(fp.originalTargetId).toBe('t1');
-    expect(fp.url).toBe('https://example.com');
-    expect(fp.title).toBe('Example');
-    expect(typeof fp.pinnedAt).toBe('number');
-    expect(fp.pinnedAt).toBeGreaterThan(0);
-  });
-});
-
 describe('recoverPinnedTarget', () => {
-  test('exact match by target ID', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
-    const targets = [makeTarget({ targetId: 't1' })];
-    const result = recoverPinnedTarget(pin, targets);
-    expect(result).not.toBeNull();
-    expect(result!.targetId).toBe('t1');
-    expect(result!.method).toBe('exact');
-    expect(result!.confidence).toBe(1.0);
+  const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
+  const byId = makeTarget({ targetId: 't1', url: 'https://other.com', title: 'Other' });
+  const byUrl = makeTarget({ targetId: 't2', title: 'Different' });
+  const byTitle = makeTarget({ targetId: 't3', url: 'https://other.com' });
+  const byUrlAndTitle = makeTarget({ targetId: 't5' });
+  const unrelated = makeTarget({ targetId: 't4', url: 'https://other.com', title: 'Other' });
+
+  // A title-only match scores 0.3, below the default threshold of 0.4.
+  test.each([
+    [
+      'exact ID over URL and title',
+      [byUrlAndTitle, byTitle, byUrl, byId],
+      undefined,
+      't1',
+      'exact',
+      1,
+    ],
+    ['URL over title', [byTitle, byUrl], undefined, 't2', 'url_match', 0.6],
+    ['title below the default threshold', [byTitle], 0.25, 't3', 'title_match', 0.3],
+  ] as const)('matches %s', (_name, targets, threshold, targetId, method, confidence) => {
+    expect(recoverPinnedTarget(pin, [...targets], threshold)).toEqual({
+      targetId,
+      method,
+      confidence,
+    });
   });
 
-  test('URL match when target ID differs', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Old Title');
-    const targets = [
-      makeTarget({ targetId: 't2', url: 'https://example.com', title: 'New Title' }),
-    ];
-    const result = recoverPinnedTarget(pin, targets);
-    expect(result).not.toBeNull();
-    expect(result!.targetId).toBe('t2');
-    expect(result!.method).toBe('url_match');
-    expect(result!.confidence).toBeGreaterThanOrEqual(0.6);
-  });
-
-  test('title match when URL and ID differ', () => {
-    const pin = createTargetFingerprint('t1', 'https://old.com', 'My App');
-    const targets = [makeTarget({ targetId: 't2', url: 'https://new.com', title: 'My App' })];
-    // Title-only score is 0.3, so use a lower threshold
-    const result = recoverPinnedTarget(pin, targets, 0.25);
-    expect(result).not.toBeNull();
-    expect(result!.method).toBe('title_match');
-  });
-
-  test('no match below threshold returns null', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
-    const targets = [
-      makeTarget({ targetId: 't2', url: 'https://totally-different.com', title: 'Other' }),
-    ];
-    const result = recoverPinnedTarget(pin, targets);
-    expect(result).toBeNull();
-  });
-
-  test('empty target list returns null', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
-    const result = recoverPinnedTarget(pin, []);
-    expect(result).toBeNull();
-  });
-
-  test('prefers exact match over URL match', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
-    const targets = [
-      makeTarget({ targetId: 't2', url: 'https://example.com', title: 'Example' }),
-      makeTarget({ targetId: 't1', url: 'https://other.com', title: 'Other' }),
-    ];
-    const result = recoverPinnedTarget(pin, targets);
-    expect(result).not.toBeNull();
-    expect(result!.targetId).toBe('t1');
-    expect(result!.method).toBe('exact');
-  });
-
-  test('prefers URL match over title match', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
-    const targets = [
-      makeTarget({ targetId: 't3', url: 'https://other.com', title: 'Example' }),
-      makeTarget({ targetId: 't2', url: 'https://example.com', title: 'Different' }),
-    ];
-    const result = recoverPinnedTarget(pin, targets);
-    expect(result).not.toBeNull();
-    expect(result!.targetId).toBe('t2');
-    expect(result!.method).toBe('url_match');
+  test('returns null when no target reaches the threshold', () => {
+    expect(recoverPinnedTarget(pin, [])).toBeNull();
+    expect(recoverPinnedTarget(pin, [unrelated])).toBeNull();
+    expect(recoverPinnedTarget(pin, [byTitle])).toBeNull();
   });
 
   test('non-page types get penalized', () => {
-    const pin = createTargetFingerprint('t1', 'https://example.com', 'Example');
     const pageTarget = makeTarget({
       targetId: 't2',
       url: 'https://example.com',

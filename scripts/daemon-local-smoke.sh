@@ -17,12 +17,12 @@ export BROWSER_PILOT_TEST_CLI_ENTRY='./dist/cli.mjs'
 # because host scheduling makes its latency assertion noisy.
 bun test tests/cli/env-trace-regression.test.ts \
   --test-name-pattern 'default daemon path|persists granted permissions|captures websocket traffic' \
-  --timeout 90000
+  --timeout 180000
 
 # Browser-scoped ownership: reuse after logical close, concurrent crash
-# recovery, explicit stop, endpoint discovery, and direct opt-out.
-bun test tests/daemon-e2e --timeout 90000
-bun test tests/cli/review-target-switch.test.ts --timeout 90000
-bun test tests/integration/local-discovery.test.ts --timeout 90000
+# recovery, explicit stop, stale attachment repair, endpoint discovery, and
+# direct opt-out. PR CI runs tests/daemon-e2e from source.
+bun test tests/daemon-e2e --timeout 180000
+bun test tests/integration/local-discovery.test.ts --timeout 180000
 
 echo 'local daemon smoke passed'

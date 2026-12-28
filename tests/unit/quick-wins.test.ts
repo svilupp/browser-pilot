@@ -1,11 +1,12 @@
 /**
- * Unit tests for Phase 1 Quick Wins:
+ * BatchExecutor step dispatch and failure policy:
+ * - Step forwarding, stop/continue, optional steps
  * - Simple timeout wait
  * - Page-level scroll
  * - Ref-based selectors
  */
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import { BatchExecutor } from '../../src/actions/executor.ts';
 import type { ActionType, Step } from '../../src/actions/types.ts';
 import type { Page } from '../../src/browser/page.ts';
@@ -202,39 +203,141 @@ function createMockPage() {
   return page;
 }
 
-describe('Simple Timeout Wait', () => {
-  test('should execute simple timeout wait without selector', async () => {
+describe('Step forwarding', () => {
+  test('calls the matching Page method with the step arguments, in order', async () => {
     const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    const startTime = Date.now();
-    const result = await executor.execute([{ action: 'wait', timeout: 100 }]);
-    const elapsed = Date.now() - startTime;
+    const result = await new BatchExecutor(page as unknown as Page).execute([
+      { action: 'goto', url: 'https://example.com' },
+      { action: 'click', selector: ['#primary', '.fallback'] },
+      { action: 'fill', selector: '#input', value: 'text' },
+      { action: 'type', selector: '#search', value: 'query', delay: 7 },
+      { action: 'select', selector: '#dropdown', value: 'option1' },
+      { action: 'check', selector: '#on' },
+      { action: 'uncheck', selector: '#off' },
+      { action: 'submit', selector: '#form', waitForNavigation: 'auto' },
+      { action: 'press', key: 'Enter' },
+      { action: 'snapshot' },
+      { action: 'screenshot', format: 'png', fullPage: true },
+      { action: 'evaluate', value: 'document.title' },
+    ]);
 
     expect(result.success).toBe(true);
-    expect(result.steps).toHaveLength(1);
-    expect(result.steps[0]?.success).toBe(true);
-    // Should have waited approximately 100ms
-    expect(elapsed).toBeGreaterThanOrEqual(90);
-    expect(elapsed).toBeLessThan(500);
-    // Should NOT have called any page methods
-    expect(page.calls).toHaveLength(0);
+    const options = expect.any(Object);
+    expect(page.calls.map(({ method, args }) => [method, ...args])).toEqual([
+      ['goto', 'https://example.com', options],
+      ['click', ['#primary', '.fallback'], options],
+      ['fill', '#input', 'text', options],
+      ['type', '#search', 'query', expect.objectContaining({ delay: 7 })],
+      ['select', '#dropdown', 'option1', options],
+      ['check', '#on', options],
+      ['uncheck', '#off', options],
+      ['submit', '#form', expect.objectContaining({ waitForNavigation: 'auto' })],
+      ['press', 'Enter'],
+      ['snapshot'],
+      ['screenshot', expect.objectContaining({ format: 'png', fullPage: true })],
+      ['evaluate', 'document.title'],
+    ]);
   });
 
-  test('should use default 1000ms timeout when not specified', async () => {
+  test('gives each step its own timeout, or the batch timeout', async () => {
+    jest.useFakeTimers(); // The clock stands still, so no time is spent before dispatch.
+    try {
+      const page = createMockPage();
+      await new BatchExecutor(page as unknown as Page).execute(
+        [
+          { action: 'click', selector: '#a', timeout: 1234 },
+          { action: 'click', selector: '#b' },
+        ],
+        { timeout: 5000 }
+      );
+      expect(page.calls.map(({ args }) => args[1])).toMatchObject([
+        { timeout: 1234 },
+        { timeout: 5000 },
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('Failure policy', () => {
+  test.each([
+    ['stops at a failed step by default', {}, undefined, ['goto'], 1],
+    ['stops when an optional step throws', { optional: true }, undefined, ['goto'], 1],
+    ['runs later steps with onFail: continue', {}, 'continue', ['goto', 'fill'], undefined],
+  ] as const)('%s', async (_name, step, onFail, methods, stoppedAtIndex) => {
     const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
+    page.click = async () => {
+      throw new Error('Click failed');
+    };
+    const result = await new BatchExecutor(page as unknown as Page).execute(
+      [
+        { action: 'goto', url: 'https://example.com' },
+        { action: 'click', selector: '#button', ...step },
+        { action: 'fill', selector: '#input', value: 'hello' },
+      ],
+      { onFail }
+    );
+    expect(result.success).toBe(false);
+    expect(result.stoppedAtIndex).toBe(stoppedAtIndex);
+    expect(page.calls.map(({ method }) => method)).toEqual([...methods]);
+    expect(result.steps.map(({ success }) => success)).toEqual(
+      onFail === 'continue' ? [true, false, true] : [true, false]
+    );
+  });
 
-    const startTime = Date.now();
-    const result = await executor.execute([
-      { action: 'wait' }, // No timeout, no selector, no waitFor
+  test('an optional step that finds nothing is skipped and the batch succeeds', async () => {
+    const page = createMockPage();
+    page.click = async (_selector, options) => {
+      if (!(options as { optional?: boolean }).optional) throw new Error('Element not found');
+      return false;
+    };
+    const result = await new BatchExecutor(page as unknown as Page).execute([
+      { action: 'click', selector: '#banner', optional: true },
+      { action: 'fill', selector: '#input', value: 'hello' },
     ]);
-    const elapsed = Date.now() - startTime;
-
     expect(result.success).toBe(true);
-    // Should have waited approximately 1000ms (default)
-    expect(elapsed).toBeGreaterThanOrEqual(950);
-    expect(elapsed).toBeLessThan(1500);
+    expect(result.stoppedAtIndex).toBeUndefined();
+    expect(page.calls.map(({ method }) => method)).toEqual(['fill']);
+
+    // Nothing was clicked, so the page state must not count as this step's outcome.
+    const expected = await new BatchExecutor(page as unknown as Page).execute([
+      {
+        action: 'click',
+        selector: '#banner',
+        optional: true,
+        observeTimeoutMs: 0,
+        expectAny: [{ kind: 'elementVisible', selector: '#saved' }],
+      },
+    ]);
+    expect(expected.steps[0]!.observation?.samples).toBe(0);
+  });
+});
+
+describe('Simple Timeout Wait', () => {
+  test.each([
+    ['the given timeout', { action: 'wait', timeout: 100 }, 100],
+    ['1000ms by default', { action: 'wait' }, 1000],
+  ] satisfies Array<[string, Step, number]>)('waits for %s', async (_name, step, delay) => {
+    jest.useFakeTimers();
+    try {
+      const page = createMockPage();
+      let settled = false;
+      const pending = new BatchExecutor(page as unknown as Page).execute([step]).finally(() => {
+        settled = true;
+      });
+      for (let tick = 0; tick < 80 && jest.getTimerCount() === 0; tick++) await Promise.resolve();
+      jest.advanceTimersByTime(delay - 1);
+      for (let tick = 0; tick < 80; tick++) await Promise.resolve();
+      expect(settled).toBe(false);
+      jest.advanceTimersByTime(1);
+      const result = await pending;
+      expect(result.success).toBe(true);
+      expect(result.steps).toHaveLength(1);
+      expect(page.calls).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('should still support navigation wait', async () => {
@@ -275,62 +378,20 @@ describe('Simple Timeout Wait', () => {
 });
 
 describe('Page-Level Scroll', () => {
-  test('should execute page-level scroll with direction', async () => {
+  test.each([
+    [{ direction: 'down', amount: 300 }, 'window.scrollBy(0, 300)'],
+    [{ direction: 'up', amount: 300 }, 'window.scrollBy(0, -300)'],
+    [{ direction: 'left', amount: 200 }, 'window.scrollBy(-200, 0)'],
+    [{ direction: 'right', amount: 200 }, 'window.scrollBy(200, 0)'],
+    [{ direction: 'down' }, 'window.scrollBy(0, 500)'],
+    [{ amount: 1000 }, 'window.scrollBy(0, 1000)'],
+  ] satisfies Array<[Partial<Step>, string]>)('scrolls the page for %j', async (step, script) => {
     const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    const result = await executor.execute([{ action: 'scroll', direction: 'down', amount: 500 }]);
-
+    const result = await new BatchExecutor(page as unknown as Page).execute([
+      { action: 'scroll', ...step },
+    ]);
     expect(result.success).toBe(true);
-    expect(result.steps).toHaveLength(1);
-    expect(page.calls).toHaveLength(1);
-    expect(page.calls[0]?.method).toBe('evaluate');
-    expect(page.calls[0]?.args[0]).toBe('window.scrollBy(0, 500)');
-  });
-
-  test('should scroll up', async () => {
-    const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    await executor.execute([{ action: 'scroll', direction: 'up', amount: 300 }]);
-
-    expect(page.calls[0]?.args[0]).toBe('window.scrollBy(0, -300)');
-  });
-
-  test('should scroll left', async () => {
-    const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    await executor.execute([{ action: 'scroll', direction: 'left', amount: 200 }]);
-
-    expect(page.calls[0]?.args[0]).toBe('window.scrollBy(-200, 0)');
-  });
-
-  test('should scroll right', async () => {
-    const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    await executor.execute([{ action: 'scroll', direction: 'right', amount: 200 }]);
-
-    expect(page.calls[0]?.args[0]).toBe('window.scrollBy(200, 0)');
-  });
-
-  test('should use default amount of 500px', async () => {
-    const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    await executor.execute([{ action: 'scroll', direction: 'down' }]);
-
-    expect(page.calls[0]?.args[0]).toBe('window.scrollBy(0, 500)');
-  });
-
-  test('should use default direction of down', async () => {
-    const page = createMockPage();
-    const executor = new BatchExecutor(page as unknown as Page);
-
-    await executor.execute([{ action: 'scroll', amount: 1000 }]);
-
-    expect(page.calls[0]?.args[0]).toBe('window.scrollBy(0, 1000)');
+    expect(page.calls).toEqual([{ method: 'evaluate', args: [script] }]);
   });
 
   test('should still support scroll to element', async () => {

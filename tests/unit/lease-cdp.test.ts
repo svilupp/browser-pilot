@@ -61,25 +61,25 @@ function fixture() {
   };
 }
 
-test('review: detached lease rejects attachToTarget before any CDP dispatch', async () => {
+test('a detached lease rejects attach and debugger helpers before any CDP dispatch', async () => {
   const f = fixture();
   const client = await createCDPClient('wss://fixture.test', {
     transportFactory: async () => f.transport,
   });
   const lease = createLeaseCDP(client, f.ctx);
   await lease.close();
-  const count = f.sent.length;
+  const stale = { capability: 'stale_handle' };
   try {
-    await expect(lease.attachToTarget('page')).rejects.toMatchObject({
-      capability: 'stale_handle',
-    });
-    expect(f.sent.length).toBe(count);
+    await expect(lease.attachToTarget('page')).rejects.toMatchObject(stale);
+    await expect(lease.setAutoAttach()).rejects.toMatchObject(stale);
+    await expect(lease.runIfWaitingForDebugger('attached')).rejects.toMatchObject(stale);
+    expect(f.sent).toEqual([]);
   } finally {
     await client.close();
   }
 });
 
-test('review: detach does not free owner while a dispatched command remains unsettled', async () => {
+test('detach does not free owner while a dispatched command remains unsettled', async () => {
   const f = fixture();
   const client = await createCDPClient('wss://fixture.test', {
     transportFactory: async () => f.transport,
@@ -118,7 +118,7 @@ test('review: detach does not free owner while a dispatched command remains unse
   }
 });
 
-test('review: first owner page selection obeys the borrowing context deadline', async () => {
+test('first owner page selection obeys the borrowing context deadline', async () => {
   const f = fixture();
   const client = await createCDPClient('wss://fixture.test', {
     transportFactory: async () => f.transport,
@@ -126,45 +126,20 @@ test('review: first owner page selection obeys the borrowing context deadline', 
   const browser = Browser.fromCDP(client, { wsUrl: '' });
   const owner = new ConnectionSessionOwner({ connect: async () => browser });
   const handle = await owner.open({ provider: 'generic', wsUrl: 'wss://fixture.test' }, f.ctx);
-  const lease = await owner.acquire(handle, { ...f.ctx, deadline: Date.now() + 15 });
+  // A frozen clock leaves the held command its full 15 ms budget, however slow the host is.
+  const clock = { ...f.ctx.clock, now: () => 0 };
+  const lease = await owner.acquire(handle, { ...f.ctx, clock, deadline: 15 });
   f.hold('Target.getTargets');
-  const page = lease.browser.page().then(
-    () => 'resolved',
-    (error) => error.capability ?? 'rejected'
-  );
   try {
-    const outcome = await Promise.race([
-      page,
-      new Promise((resolve) => setTimeout(() => resolve('unbounded'), 40)),
-    ]);
-    expect(['deadline', 'rejected']).toContain(outcome);
+    await expect(lease.browser.page()).rejects.toThrow('timed out after 15ms');
   } finally {
     f.settle();
-    await page;
     await lease.detach();
     await owner.release(handle, f.ctx);
   }
 });
 
-test('review: detached lease also fences auto-attach and debugger helper dispatch', async () => {
-  const f = fixture();
-  const client = await createCDPClient('wss://fixture.test', {
-    transportFactory: async () => f.transport,
-  });
-  const lease = createLeaseCDP(client, f.ctx);
-  await lease.close();
-  try {
-    await expect(lease.setAutoAttach()).rejects.toMatchObject({ capability: 'stale_handle' });
-    await expect(lease.runIfWaitingForDebugger('attached')).rejects.toMatchObject({
-      capability: 'stale_handle',
-    });
-    expect(f.sent).toEqual([]);
-  } finally {
-    await client.close();
-  }
-});
-
-test('review: caller cancellation remains effective through a borrowed CDP view', async () => {
+test('caller cancellation remains effective through a borrowed CDP view', async () => {
   const f = fixture();
   const client = await createCDPClient('wss://fixture.test', {
     transportFactory: async () => f.transport,
@@ -178,12 +153,7 @@ test('review: caller cancellation remains effective through a borrowed CDP view'
   );
   caller.abort();
   try {
-    expect(
-      await Promise.race([
-        outcome,
-        new Promise((resolve) => setTimeout(() => resolve('ignored'), 20)),
-      ])
-    ).toBe('cancelled');
+    expect(await outcome).toBe('cancelled');
     const count = f.sent.length;
     await expect(
       Promise.resolve().then(() =>
@@ -199,7 +169,7 @@ test('review: caller cancellation remains effective through a borrowed CDP view'
   }
 });
 
-test('review: combined cancellation listeners are removed on success and synchronous send failure', async () => {
+test('combined cancellation listeners are removed on success and synchronous send failure', async () => {
   const f = fixture();
   const caller = new AbortController();
   let added = 0,

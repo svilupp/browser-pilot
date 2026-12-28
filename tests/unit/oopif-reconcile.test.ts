@@ -29,10 +29,8 @@ interface MockOptions {
 function createMockCDPClient(opts: MockOptions): {
   client: CDPClient;
   enabledSessions: Set<string>;
-  attachedTargetIds: string[];
 } {
   const enabledSessions = new Set<string>();
-  const attachedTargetIds: string[] = [];
 
   const client: CDPClient = {
     send: mock((method: string, _params?: Record<string, unknown>, sessionId?: string | null) => {
@@ -84,7 +82,6 @@ function createMockCDPClient(opts: MockOptions): {
     onTargetAttached: mock(() => () => {}),
     close: mock(() => Promise.resolve()),
     attachToTarget: mock((targetId: string) => {
-      attachedTargetIds.push(targetId);
       return Promise.resolve(`session-for-${targetId}`);
     }),
     setAutoAttach: mock(() => Promise.resolve()),
@@ -95,7 +92,7 @@ function createMockCDPClient(opts: MockOptions): {
     setSessionId: mock(() => {}),
     isConnected: true,
   };
-  return { client, enabledSessions, attachedTargetIds };
+  return { client, enabledSessions };
 }
 
 /** Read the private `oopifFrames` registry for assertions. */
@@ -117,7 +114,8 @@ describe('OOPIF daemon-gap reconciliation (fix #4)', () => {
     await page.init();
 
     expect(oopifFrameIds(page)).toContain('own-iframe');
-    // handleTargetAttached enables Page/DOM/Runtime on the resolved session.
+    // Only attachToTarget returns this session id (re-attaching is a no-op), and
+    // handleTargetAttached enables Page/DOM/Runtime on it.
     expect(enabledSessions.has('session-for-own-iframe')).toBe(true);
   });
 
@@ -132,18 +130,6 @@ describe('OOPIF daemon-gap reconciliation (fix #4)', () => {
     await page.init();
 
     expect(oopifFrameIds(page)).not.toContain('foreign-iframe');
-  });
-
-  it('resolves the session for an already-attached target via attachToTarget (re-attach is a no-op)', async () => {
-    const { client, attachedTargetIds } = createMockCDPClient({
-      targets: [{ targetId: 'own-iframe', attached: true }],
-      ownFrameIds: ['own-iframe'],
-    });
-
-    const page = new Page(client, 'target-1');
-    await page.init();
-
-    expect(attachedTargetIds).toContain('own-iframe');
   });
 
   it('attaches (not just resolves) a NOT-yet-attached own-tree iframe target', async () => {

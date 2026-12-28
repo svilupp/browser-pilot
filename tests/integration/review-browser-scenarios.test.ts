@@ -5,6 +5,7 @@ import {
   createCrossOriginHarness,
   destroyCrossOriginHarness,
 } from '../utils/cross-origin-harness.ts';
+import { waitUntil } from '../utils/retry.ts';
 import { checkFillDeadline } from '../utils/review-deadline.ts';
 
 let h: CrossOriginHarness;
@@ -20,13 +21,37 @@ async function closeOwnedPage(page: Page): Promise<void> {
   if (!page.cdpClient.isConnected) return;
   if (!(await h.browser.listTargets()).some((t) => t.targetId === page.targetId)) return;
   await page.cdpClient.send('Target.closeTarget', { targetId: page.targetId }, null);
-  const deadline = Date.now() + 1000;
-  while (Date.now() < deadline) {
-    const targets = await h.browser.listTargets();
-    if (!targets.some((t) => t.targetId === page.targetId)) return;
-    await Bun.sleep(20);
+  await waitUntil(
+    async () => !(await h.browser.listTargets()).some((t) => t.targetId === page.targetId),
+    { interval: 20, message: 'Owned review target failed to disappear' }
+  );
+}
+
+/** newPage(url) returns before the document has loaded, so navigate explicitly. */
+async function openLeaf(): Promise<Page> {
+  const page = await h.browser.newPage();
+  await page.goto(`${h.parentOrigin}/review-frame-leaf.html`);
+  return page;
+}
+
+/** Remove the selected frame, and return once Chrome has reported it gone. */
+async function detachSelectedFrame(page: Page): Promise<void> {
+  const cdp = h.browser.cdpClient;
+  const detached = Promise.withResolvers<string | undefined>();
+  const onEvent: Parameters<typeof cdp.onAny>[0] = (method, params, sessionId) => {
+    if (method === 'Page.frameDetached' && params['reason'] === 'remove')
+      detached.resolve(sessionId);
+  };
+  cdp.onAny(onEvent);
+  try {
+    // Reply first: removing the frame destroys the context this runs in.
+    await page.evaluate<unknown>('setTimeout(() => frameElement.remove()); true');
+    // Children detach before the selected frame. Chrome sends every removal event
+    // before it answers a later command on the same session.
+    await cdp.send('Page.getFrameTree', undefined, await detached.promise);
+  } finally {
+    cdp.offAny(onEvent);
   }
-  throw new Error('Owned review target failed to disappear');
 }
 
 test('review nested OOPIF and delayed frame identity and isolation', async () => {
@@ -44,6 +69,18 @@ test('review nested OOPIF and delayed frame identity and isolation', async () =>
     expect(await p.evaluate<string>('document.querySelector("#value").value')).toBe(
       'parent original'
     );
+    // Selecting a frame while its first document commits can fail identity verification.
+    await waitUntil(() =>
+      p.evaluate<boolean>(
+        '!!document.querySelector("#late")?.contentDocument?.querySelector("#identity")'
+      )
+    );
+    // Expose the selector only after the first lookup has missed.
+    await p.evaluate<unknown>(`(() => {
+      const frame = document.querySelector('#late');
+      frame.removeAttribute('id');
+      setTimeout(() => { frame.id = 'late'; }, 300);
+    })()`);
     await p.switchToFrame('#late', { timeout: 3000 });
     expect(await p.text('#identity')).toBe('review child');
   } finally {
@@ -60,8 +97,7 @@ test('review detached same-origin selected evaluate must fail closed', async () 
     expect(await p.evaluate<string>('document.querySelector("#identity").textContent')).toBe(
       'review child'
     );
-    await p.evaluate<unknown>('setTimeout(() => frameElement.remove(), 30); true');
-    await Bun.sleep(150);
+    await detachSelectedFrame(p);
     await expect(
       p.evaluate<unknown>('document.querySelector("#value").value = "WRONG PARENT"')
     ).rejects.toThrow();
@@ -75,8 +111,8 @@ test('review detached same-origin selected evaluate must fail closed', async () 
 }, 15000);
 
 test('review storage reload history and simultaneous target isolation', async () => {
-  const a = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
-  const b = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
+  const a = await openLeaf();
+  const b = await openLeaf();
   try {
     await Promise.all([a.fill('#value', 'target A'), b.fill('#value', 'target B')]);
     expect(await a.evaluate<string>('document.querySelector("#value").value')).toBe('target A');
@@ -110,8 +146,7 @@ test('review detached nested document within OOPIF fails closed and recovers exp
     await p.goto(`${h.parentOrigin}/review-frame-parent.html`);
     await p.switchToFrame('#cross');
     await p.switchToFrame('#nested');
-    await p.evaluate<unknown>('setTimeout(() => frameElement.remove(), 30); true');
-    await Bun.sleep(150);
+    await detachSelectedFrame(p);
     await expect(
       p.evaluate<unknown>('document.querySelector("#value").value = "WRONG CHILD"')
     ).rejects.toThrow();
@@ -130,7 +165,7 @@ test('review detached nested document within OOPIF fails closed and recovers exp
 (process.env['BP_REVIEW_NATIVE_WS'] === '1' ? test : test.skip)(
   'review stale refs after SPA URL transition fail before changing input',
   async () => {
-    const p = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
+    const p = await openLeaf();
     try {
       const snapshot = await p.snapshot();
       const ref = snapshot.interactiveElements.find((e) => e.role === 'textbox')?.ref;
@@ -150,7 +185,7 @@ test('review detached nested document within OOPIF fails closed and recovers exp
 (process.env['BP_REVIEW_NATIVE_WS'] === '1' ? test : test.skip)(
   'review slow DOM action stays within total action deadline',
   async () => {
-    const p = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
+    const p = await openLeaf();
     try {
       await checkFillDeadline(p);
     } finally {
@@ -175,7 +210,7 @@ const nodeTypeTransformAvailable =
         'node',
         '--experimental-transform-types',
         'tests/integration/review-node-control.mjs',
-        await getBrowserWebSocketUrl(`localhost:${h.chrome.port}`),
+        await getBrowserWebSocketUrl(`127.0.0.1:${h.chrome.port}`),
         `${h.parentOrigin}/review-frame-leaf.html`,
       ],
       { stdout: 'pipe', stderr: 'pipe' }
@@ -192,8 +227,8 @@ const nodeTypeTransformAvailable =
 );
 
 test('review IndexedDB survives reload and separate targets; exact close removes only owned target', async () => {
-  const a = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
-  const b = await h.browser.newPage(`${h.parentOrigin}/review-frame-leaf.html`);
+  const a = await openLeaf();
+  const b = await openLeaf();
   const read = `new Promise((resolve,reject)=>{const r=indexedDB.open('review-storage',1);r.onsuccess=()=>{const db=r.result;const g=db.transaction('values').objectStore('values').get('key');g.onsuccess=()=>{resolve(g.result);db.close()};g.onerror=()=>reject(g.error)};r.onerror=()=>reject(r.error)})`;
   try {
     await a.evaluate<unknown>(

@@ -42,8 +42,9 @@
  * separate OOPIF session or any other mechanism.
  */
 
-import * as chromeLauncher from 'chrome-launcher';
-import { type Browser, connect, getBrowserWebSocketUrl, type Page } from '../../src/index.ts';
+import { type Browser, connect, type Page } from '../../src/index.ts';
+import { launchChrome, type TestChrome } from './chrome.ts';
+import { waitForDevTools } from './harness.ts';
 
 const FIXTURE_DIR = './tests/fixtures/pages';
 const CHILD_ORIGIN_PLACEHOLDER = '%%CHILD_ORIGIN%%';
@@ -77,13 +78,13 @@ const CROSS_ORIGIN_CHROME_FLAGS = [
 
 interface CreateCrossOriginHarnessOptions {
   chromePath?: string;
-  /** Extra Chrome flags appended after the defaults (e.g. to tweak isolation). */
-  extraChromeFlags?: string[];
+  /** Profile to use; a temporary one is created by default. */
+  userDataDir?: string;
 }
 
 export interface CrossOriginHarness {
   browser: Browser;
-  chrome: chromeLauncher.LaunchedChrome;
+  chrome: TestChrome;
   /** Origin A — serves the top-level parent page. */
   parentOrigin: string;
   /** Origin B — serves the in-frame child form page. */
@@ -92,10 +93,6 @@ export interface CrossOriginHarness {
   parentUrl: string;
   parentServer: ReturnType<typeof Bun.serve>;
   childServer: ReturnType<typeof Bun.serve>;
-}
-
-function resolveChromePath(): string | undefined {
-  return process.env['BROWSER_PILOT_CHROME_PATH'] ?? process.env['CHROME_PATH'];
 }
 
 function getContentType(path: string): string {
@@ -168,14 +165,15 @@ export async function createCrossOriginHarness(
   console.log(`  Cross-origin fixture servers: parent=${parentOrigin} child=${childOrigin}`);
 
   // 3. Launch Chrome with site isolation forced on.
-  const chrome = await chromeLauncher.launch({
-    chromePath: options.chromePath ?? resolveChromePath(),
-    chromeFlags: [...CROSS_ORIGIN_CHROME_FLAGS, ...(options.extraChromeFlags ?? [])],
+  const chrome = await launchChrome({
+    chromePath: options.chromePath,
+    chromeFlags: CROSS_ORIGIN_CHROME_FLAGS,
+    userDataDir: options.userDataDir,
   });
   console.log(`  Chrome launched on port ${chrome.port} (--site-per-process)`);
 
   // 4. Connect browser-pilot.
-  const wsUrl = await getBrowserWebSocketUrl(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`127.0.0.1:${chrome.port}`);
   const browser = await connect({ provider: 'generic', wsUrl, debug: false });
   console.log('  Browser connected');
 

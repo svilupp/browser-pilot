@@ -310,17 +310,27 @@ describe('Page OOPIF detach (BUG C: stale frame state)', () => {
       parentSessionId: 'page-A-session',
       targetId: 'frame-A1',
     });
+    emitAttach(mockClient.anyHandlers, {
+      childSessionId: 'child-A2',
+      parentSessionId: 'page-A-session',
+      targetId: 'frame-A2',
+    });
     await flush();
+    expect([...oopifFrames(page).keys()]).toEqual(['frame-A1', 'frame-A2']);
 
     (page as unknown as { currentFrameSession: string | null }).currentFrameSession = 'child-A1';
     (page as unknown as { rootNodeId: number | null }).rootNodeId = 42;
 
-    // A DIFFERENT (non-active) session detaches.
+    // A session of another page on the shared connection detaches: nothing changes.
     emitDetach(mockClient.anyHandlers, 'some-other-session');
+    expect([...oopifFrames(page).keys()]).toEqual(['frame-A1', 'frame-A2']);
 
-    // Active state untouched.
+    // A DIFFERENT (non-active) session of this page detaches.
+    emitDetach(mockClient.anyHandlers, 'child-A2');
+
+    // Only the detached frame is dropped; active state is untouched.
     expect(currentFrameSession(page)).toBe('child-A1');
     expect(rootNodeId(page)).toBe(42);
-    expect(oopifFrames(page).has('frame-A1')).toBe(true);
+    expect([...oopifFrames(page).keys()]).toEqual(['frame-A1']);
   });
 });

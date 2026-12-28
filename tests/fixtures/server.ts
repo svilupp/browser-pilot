@@ -36,7 +36,6 @@ export function createFixtureServer(port = DEFAULT_PORT) {
         const pages = [
           '/basic.html',
           '/form.html',
-          '/cookie-banner.html',
           '/modal.html',
           '/dropdown.html',
           '/checkboxes.html',

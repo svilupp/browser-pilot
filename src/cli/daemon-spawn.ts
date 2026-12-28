@@ -68,26 +68,30 @@ export function spawnDaemon(sessionId: string, idleTimeoutMs?: number): SpawnedD
  * Wait for the daemon to become ready by polling the session file
  * for the `daemon` field.
  *
- * @returns true if daemon is ready, false if timeout
+ * @throws when the daemon exits or does not become ready in time
  */
 export async function waitForDaemonReady(
   sessionId: string,
   spawned: SpawnedDaemon,
   timeoutMs: number = DAEMON_READY_TIMEOUT_MS
-): Promise<boolean> {
+): Promise<void> {
   const sessionFilePath = getSessionFilePath(sessionId);
   const deadline = Date.now() + timeoutMs;
   const pollInterval = 100;
 
   while (Date.now() < deadline) {
-    if (spawned.child.exitCode !== null || spawned.child.signalCode !== null) return false;
+    const exit = spawned.child.exitCode ?? spawned.child.signalCode;
+    if (exit !== null) {
+      const reason = daemonStartFailure(sessionId, spawned.pid);
+      throw new Error(`Daemon exited during startup (${exit})${reason ? `: ${reason}` : ''}`);
+    }
     try {
       const raw = fs.readFileSync(sessionFilePath, 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) continue;
       const daemon = isRecord(parsed['daemon']) ? parsed['daemon'] : null;
       if (daemon?.['pid'] === spawned.pid && typeof daemon['socketPath'] === 'string') {
-        return true;
+        return;
       }
     } catch {
       // File might not be ready yet
@@ -96,7 +100,22 @@ export async function waitForDaemonReady(
   }
 
   await stopSpawnedDaemonIfIdle(sessionId, spawned, true);
-  return false;
+  throw new Error(`Daemon did not become ready within ${timeoutMs}ms (pid ${spawned.pid})`);
+}
+
+/** The last error that this daemon process logged. */
+function daemonStartFailure(sessionId: string, pid: number): string | undefined {
+  try {
+    const logPath = join(dirname(getSessionFilePath(sessionId)), sessionId, 'daemon.log');
+    const log = fs.readFileSync(logPath, 'utf8');
+    const own = log.slice(log.lastIndexOf(`(PID: ${pid})`));
+    return own
+      .split('\n')
+      .findLast((line) => line.includes(' [ERROR] '))
+      ?.split(' [ERROR] ')[1];
+  } catch {
+    return undefined;
+  }
 }
 
 /** Stop a failed startup before publishing, or ask a published daemon to shut down while idle. */

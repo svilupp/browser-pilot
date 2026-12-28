@@ -239,6 +239,11 @@ function lastJson(text: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/** The session's WebSocket URL carries the credential, so neither stream may show it. */
+function expectNoSecret({ stdout, stderr }: { stdout: string; stderr: string }): void {
+  expect(stdout + stderr).not.toMatch(/wss?:|topsecret/);
+}
+
 // ---------- tests ----------
 
 describe('bp session', () => {
@@ -602,10 +607,14 @@ describe('capabilities and handle guards', () => {
     for (const [cmd, capability] of [
       [`bp eval ${h.handleArg} '1'`, 'evaluate'],
       [`bp click ${h.handleArg} '#go'`, 'action'],
+      [`bp type ${h.handleArg} '#pw' hunter2`, 'action'],
+      [`bp press ${h.handleArg} Enter`, 'action'],
       [`bp webmcp list ${h.handleArg}`, 'webmcp'],
+      [`bp webmcp call ${h.handleArg} get_cart --confirm-mutation`, 'webmcp'],
     ] as const) {
       const res = await h.bash.exec(cmd);
       expect(res.exitCode).toBe(3);
+      expectNoSecret(res);
       const err = lastJson(res.stderr);
       expect(err['error']).toBe('capability_denied');
       expect(err['capability']).toBe(capability);
@@ -614,11 +623,20 @@ describe('capabilities and handle guards', () => {
   });
 
   test('stale generation exits 2 without resolving the session', async () => {
-    const h = makeHarness();
+    let resolves = 0;
+    const h = makeHarness({
+      owner: {
+        resolve: async () => {
+          resolves++;
+          return { wsUrl: SECRET_WS };
+        },
+      },
+    });
     const stale = `'${JSON.stringify(makeHandle({ generation: 'gen-0' }))}'`;
     const res = await h.bash.exec(`bp text ${stale}`);
     expect(res.exitCode).toBe(2);
     expect(lastJson(res.stderr)['error']).toBe('stale_generation');
+    expect(resolves).toBe(0);
     expect(h.connects).toHaveLength(0);
   });
 
@@ -854,19 +872,25 @@ describe('bp actions', () => {
     const h = makeHarness({ preAborted: true });
     const res = await h.bash.exec(`bp click ${h.handleArg} '#go'`);
     expect(res.exitCode).toBe(130);
+    expectNoSecret(res);
     const err = lastJson(res.stderr);
     expect(err['error']).toBe('cancelled');
     expect(err['dispatchState']).toBe('not_dispatched');
+    expect(h.connects).toHaveLength(0);
   });
 
   test('signal firing after dispatch reports uncertain state with exit 130', async () => {
     const h = makeHarness();
+    let clicks = 0;
     h.page.onClick = () => {
+      clicks++;
       h.controller.abort();
       return true;
     };
     const res = await h.bash.exec(`bp click ${h.handleArg} '#go'`);
     expect(res.exitCode).toBe(130);
+    expectNoSecret(res);
+    expect(clicks).toBe(1);
     const out = lastJson(res.stdout);
     expect(out['dispatchState']).toBe('uncertain');
     expect(out['retrySafe']).toBe(false);
@@ -876,12 +900,16 @@ describe('bp actions', () => {
 
   test('action throw after abort is cancelled + uncertain', async () => {
     const h = makeHarness();
+    let clicks = 0;
     h.page.onClick = () => {
+      clicks++;
       h.controller.abort();
-      throw new Error('socket closed');
+      throw new Error(`socket closed ${SECRET_WS}`);
     };
     const res = await h.bash.exec(`bp click ${h.handleArg} '#go'`);
     expect(res.exitCode).toBe(130);
+    expectNoSecret(res);
+    expect(clicks).toBe(1);
     const err = lastJson(res.stderr);
     expect(err['error']).toBe('cancelled');
     expect(err['dispatchState']).toBe('uncertain');
@@ -941,10 +969,14 @@ describe('bp webmcp', () => {
 });
 
 describe('output contract', () => {
-  for (const maxOutputBytes of [32, 64]) {
+  for (const [maxOutputBytes, text] of [
+    [32, 'x'.repeat(100)],
+    // Under the cap in UTF-16 units, over it in bytes.
+    [64, '🌍'.repeat(20)],
+  ] as const) {
     test(`output above ${maxOutputBytes} bytes fails with bounded JSON and propagates through pipefail`, async () => {
       const h = makeHarness({ limits: { maxOutputBytes } });
-      h.page.text = 'x'.repeat(100);
+      h.page.text = text;
       const res = await h.bash.exec(`set -o pipefail; bp text ${h.handleArg} | jq .`);
       expect(res.exitCode).toBe(1);
       expect(res.stdout).toBe('');

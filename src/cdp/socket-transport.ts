@@ -9,49 +9,87 @@ export interface MessageSocket {
   removeEventListener(type: string, listener: (event: unknown) => void): void;
 }
 
-/** Decode binary CDP messages in arrival order, including asynchronous Blobs. */
-export function transportFromSocket(socket: MessageSocket): Transport {
+type Defer = (task: () => void) => void;
+type Item = string | (() => void);
+
+const INVALID_PAYLOAD = 'Invalid CDP message payload';
+
+/**
+ * `expect(promise).rejects` in bun:test runs a nested event loop. Started from a
+ * WebSocket listener, that loop makes Bun read newer bytes before it has finished the
+ * current chunk, which corrupts the stream. Tests therefore handle messages in a timer
+ * task (a nested loop started from `setImmediate` receives no messages). Elsewhere
+ * messages are delivered directly: a timer adds milliseconds to every round trip.
+ */
+const hostDefer: Defer | null =
+  globalThis.Bun?.env['NODE_ENV'] === 'test' ? (task) => setTimeout(task, 0) : null;
+
+/**
+ * Deliver CDP messages in arrival order, including asynchronous Blobs. Messages
+ * received before a socket error or close are delivered before it is reported.
+ */
+export function transportFromSocket(
+  socket: MessageSocket,
+  defer: Defer | null = hostDefer
+): Transport {
   const messages = new Set<(message: string) => void>();
   const closes = new Set<() => void>();
   const errors = new Set<(error: Error) => void>();
-  const queue: Array<string | Promise<string>> = [];
-  let decoding = false;
+  // A function is an error or close report, kept in line behind earlier messages.
+  const queue: Array<Item | Promise<Item>> = [];
+  let waiting = false; // for a Blob to decode
+  let scheduled = false; // a deferred drain
   let terminated = false;
-  const invalidPayload = () => {
-    for (const handler of errors) handler(new Error('Invalid CDP message payload'));
+  const reportError = (message: string) => () => {
+    for (const handler of errors) handler(new Error(message));
   };
-  const deliver = (text: string) => {
-    if (!terminated) for (const handler of messages) handler(text);
+  const deliver = (item: Item) => {
+    if (typeof item === 'function') item();
+    else for (const handler of messages) handler(item);
   };
   const drain = () => {
-    if (decoding || terminated) return;
-    while (queue.length) {
-      const next = queue.shift()!;
-      if (typeof next === 'string') deliver(next);
-      else {
-        decoding = true;
-        void next.then(deliver, invalidPayload).finally(() => {
-          decoding = false;
-          drain();
+    while (queue.length && !waiting && !terminated) {
+      const next = queue[0]!;
+      if (typeof next === 'object') {
+        waiting = true;
+        void next.then((item) => {
+          if (terminated) return;
+          queue[0] = item;
+          waiting = false;
+          schedule();
         });
-        return;
+      } else {
+        void queue.shift();
+        // One task delivers all waiting messages, but a nested event loop may depend on
+        // the next one, so another task must be ready to take over.
+        if (defer && queue.length) schedule();
+        deliver(next);
       }
     }
   };
-  const onMessage = (event: unknown) => {
-    // Decode synchronous payloads immediately; queue Blobs without reordering.
-    const data = (event as { data: unknown }).data;
-    if (typeof data === 'string') queue.push(data);
-    else if (data instanceof ArrayBuffer) queue.push(new TextDecoder().decode(data));
-    else if (ArrayBuffer.isView(data)) queue.push(new TextDecoder().decode(data));
-    else if (data instanceof Blob) queue.push(data.text());
-    else {
-      invalidPayload();
-      return;
+  const schedule = () => {
+    if (!defer) drain();
+    else if (!scheduled) {
+      scheduled = true;
+      defer(() => {
+        scheduled = false;
+        drain();
+      });
     }
-    drain();
   };
-  const onClose = () => {
+  const enqueue = (item: Item | Promise<Item>) => {
+    queue.push(item);
+    schedule();
+  };
+  const onMessage = (event: unknown) => {
+    const data = (event as { data: unknown }).data;
+    if (typeof data === 'string') enqueue(data);
+    else if (data instanceof ArrayBuffer) enqueue(new TextDecoder().decode(data));
+    else if (ArrayBuffer.isView(data)) enqueue(new TextDecoder().decode(data));
+    else if (data instanceof Blob) enqueue(data.text().catch(() => reportError(INVALID_PAYLOAD)));
+    else enqueue(reportError(INVALID_PAYLOAD));
+  };
+  const terminate = () => {
     if (terminated) return;
     terminated = true;
     for (const handler of closes) handler();
@@ -63,9 +101,8 @@ export function transportFromSocket(socket: MessageSocket): Transport {
     closes.clear();
     errors.clear();
   };
-  const onError = () => {
-    for (const handler of errors) handler(new Error('CDP socket error'));
-  };
+  const onClose = () => enqueue(terminate);
+  const onError = () => enqueue(reportError('CDP socket error'));
   socket.addEventListener('message', onMessage);
   socket.addEventListener('close', onClose);
   socket.addEventListener('error', onError);
@@ -78,7 +115,7 @@ export function transportFromSocket(socket: MessageSocket): Transport {
       try {
         socket.close();
       } finally {
-        onClose();
+        terminate();
       }
     },
     onMessage(handler) {

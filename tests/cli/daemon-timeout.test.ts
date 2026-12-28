@@ -13,6 +13,7 @@ import {
   optionalJson,
   parseJson,
 } from '../../src/utils/json.ts';
+import { runCLI } from './setup.ts';
 
 const LEASE_DELAY_MS = 1300;
 let server: Server | undefined;
@@ -87,4 +88,21 @@ test('invalid daemon timeout is reported before health checking', async () => {
     'BROWSER_PILOT_DAEMON_TIMEOUT_MS must be a positive integer'
   );
   expect(pingBudgets).toEqual([]);
+});
+
+test('a daemon that cannot start reports why', async () => {
+  const result = await runCLI(
+    [
+      'connect',
+      '--provider',
+      'generic',
+      '--browser-url',
+      'ws://127.0.0.1:1/devtools/browser/gone',
+      '--name',
+      'no-browser',
+    ],
+    { env: { BROWSER_PILOT_NO_DAEMON: undefined } }
+  );
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain('Daemon exited during startup (1): Failed to connect to Chrome');
 });

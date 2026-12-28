@@ -7,7 +7,10 @@
  *   --info            Show detailed session info with log stats
  */
 
+import { inspectDaemonControl } from '../../daemon/control.ts';
 import { isDaemonAlive } from '../../daemon/lifecycle.ts';
+import { readDaemonDescriptor } from '../../daemon/registry.ts';
+import { isRecord } from '../../utils/json.ts';
 import { output } from '../output.ts';
 import {
   deleteSessionFull,
@@ -21,6 +24,10 @@ import { getSessionLogger, type LogEntry } from '../session-logger.ts';
 
 const HELP = `
 bp list - List sessions and view action logs
+
+Listing removes the local records and logs of sessions unused for more than 2
+days, unless their browser or daemon is still running. Hosted browsers and
+remote launch URLs are not checked.
 
 Usage:
   bp list                          List all active sessions
@@ -49,6 +56,60 @@ Examples:
   # AI agent debugging workflow:
   cat $(bp list -s voice-agent --log-path)   # Read full action log
 `.trimEnd();
+
+const LIVENESS_TIMEOUT_MS = 1000;
+
+/** True unless the daemon is certainly gone; a silent one may hold a lease. */
+async function hasRunningDaemon(session: SessionData): Promise<boolean> {
+  const daemonId = session.transport?.mode === 'daemon' ? session.transport.daemonId : undefined;
+  const registered = daemonId ? await readDaemonDescriptor(daemonId) : null;
+  for (const daemon of [session.daemon, registered]) {
+    if (!daemon || !isDaemonAlive(daemon.pid)) continue;
+    const { socketPath, pid } = daemon;
+    if (
+      (await inspectDaemonControl({ socketPath, pid }, { timeout: LIVENESS_TIMEOUT_MS })) !== 'gone'
+    )
+      return true;
+  }
+  return false;
+}
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const REFUSED = new Set(['ECONNREFUSED', 'ConnectionRefused']);
+
+/**
+ * Check a browser endpoint over HTTP. Opening its WebSocket could prompt the user.
+ * Hosted sessions are not checked: their providers end them well within two days.
+ * Other remote URLs without /devtools/ usually launch a browser, so they always answer.
+ * An unclear answer counts as running, because cleanup cannot be undone.
+ */
+async function hasRunningBrowser(session: SessionData): Promise<boolean> {
+  if (session.provider !== 'generic') return false;
+  let local = false;
+  try {
+    const endpoint = new URL(session.wsUrl);
+    const browserPath = endpoint.pathname;
+    local = LOCAL_HOSTS.has(endpoint.hostname);
+    if (!browserPath.includes('/devtools/') && !local) return false;
+    // Another program may have taken this local port, so send it no token.
+    if (local) endpoint.search = '';
+    endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
+    endpoint.pathname = `${browserPath.split('/devtools/')[0]!.replace(/\/$/, '')}/json/version`;
+    const response = await fetch(endpoint, { signal: AbortSignal.timeout(LIVENESS_TIMEOUT_MS) });
+    // Chrome's own remote-debugging setting answers 404 here, so keep the session.
+    if (!response.ok || !browserPath.includes('/devtools/browser/')) return true;
+    const info: unknown = await response.json();
+    const current = isRecord(info) ? String(info['webSocketDebuggerUrl']) : '';
+    // Chrome picks a new browser id at each start.
+    const id = /\/devtools\/browser\/([^/?#]+)/;
+    const currentId = id.exec(current)?.[1];
+    return currentId === undefined || currentId === id.exec(browserPath)?.[1];
+  } catch (error) {
+    // A remote host can also be unreachable because this machine is offline.
+    const { code, cause } = error as NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException };
+    return !local || !REFUSED.has(String(cause?.code ?? code));
+  }
+}
 
 interface ListOptions {
   logPath?: boolean;
@@ -200,10 +261,19 @@ export async function listCommand(
   const stale = sessions.filter((s) => now - new Date(s.lastActivity).getTime() > TWO_DAYS_MS);
   const fresh = sessions.filter((s) => now - new Date(s.lastActivity).getTime() <= TWO_DAYS_MS);
 
+  const running = await Promise.all(
+    stale.map(async (s) => (await hasRunningDaemon(s)) || (await hasRunningBrowser(s)))
+  );
+
   let cleaned = 0;
-  for (const s of stale) {
+  for (const [index, s] of stale.entries()) {
+    if (running[index]) {
+      fresh.push(s);
+      continue;
+    }
     try {
-      await deleteSessionFull(s.id, { expected: s });
+      // Another command may have used the session since it was listed.
+      await deleteSessionFull(s.id, { expected: s, ifUnchanged: true });
       cleaned++;
     } catch (error) {
       if (!(error instanceof SessionCleanupDeferredError)) throw error;

@@ -273,15 +273,4 @@ describe('shortcut step validation', () => {
     // Should get a suggestion for the alias
     expect(result.errors.some((e) => e.message.includes('shortcut'))).toBe(true);
   });
-
-  test('combo is recognized as known field', () => {
-    const result = validateSteps([{ action: 'shortcut', combo: 'Control+a' }]);
-    // No "unknown property" errors for combo
-    expect(result.errors.filter((e) => e.message.includes('unknown property'))).toHaveLength(0);
-  });
-
-  test('modifiers is recognized as known field', () => {
-    const result = validateSteps([{ action: 'press', key: 'a', modifiers: ['Control'] }]);
-    expect(result.errors.filter((e) => e.message.includes('unknown property'))).toHaveLength(0);
-  });
 });

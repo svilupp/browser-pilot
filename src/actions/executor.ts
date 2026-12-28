@@ -1312,9 +1312,12 @@ export class BatchExecutor {
         const usedSelector = this.getUsedSelector(step.selector);
         const actual = step.landmark
           ? (await readScopedElementState(this.page, usedSelector, step.landmark)).value
-          : await this.page.evaluate(
-              `(function() { var el = document.querySelector(${JSON.stringify(usedSelector)}); return el ? el.value : null; })()`
-            );
+          : // Debug output masks a returned `value` field, but not a bare result.
+            (
+              await this.page.evaluate<{ value: string | null }>(
+                `(function() { var el = document.querySelector(${JSON.stringify(usedSelector)}); return { value: el ? el.value : null }; })()`
+              )
+            ).value;
         if (actual !== expected) {
           throw new Error(
             `Assertion failed: value of ${JSON.stringify(usedSelector)} is ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`

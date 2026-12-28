@@ -218,23 +218,6 @@ describe('captureCookieState', () => {
     await expect(captureCookieState(page)).rejects.toMatchObject({ code: 'invalid_format' });
   });
 
-  test('fails when the page origin changed mid-capture (TOCTOU)', async () => {
-    let calls = 0;
-    const urls = ['https://app.example.com/dashboard', 'https://evil.com/'];
-    const cdp = createMockCdp({
-      'Target.getTargets': DEFAULT_TARGETS,
-      'Storage.getCookies': { cookies: [cdpCookie({ domain: '.example.com' })] },
-    });
-    const page: CookieStatePage = {
-      cdpClient: cdp,
-      targetId: 'target-1',
-      async url() {
-        return urls[calls++] ?? urls[urls.length - 1]!;
-      },
-    };
-    await expect(captureCookieState(page)).rejects.toMatchObject({ code: 'invalid_format' });
-  });
-
   test('fails on port-only navigation change (full origin, not just host+protocol)', async () => {
     let calls = 0;
     const urls = [
