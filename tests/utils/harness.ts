@@ -3,10 +3,9 @@
  * Manages Chrome lifecycle and fixture server
  */
 
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as chromeLauncher from 'chrome-launcher';
 import {
   type Browser,
   type ChromeChannel,
@@ -14,10 +13,10 @@ import {
   getBrowserWebSocketUrl,
   resolveChromeUserDataDirs,
 } from '../../src/index.ts';
+import { launchChrome, type TestChrome } from './chrome.ts';
 
 interface CreateTestHarnessOptions {
   chromePath?: string;
-  port?: number;
   userDataDir?: string;
   discoveryEnv?: Record<string, string>;
   cleanupPaths?: string[];
@@ -26,17 +25,13 @@ interface CreateTestHarnessOptions {
 export interface TestHarness {
   browser: Browser;
   baseUrl: string;
-  chrome: chromeLauncher.LaunchedChrome;
+  chrome: TestChrome;
   server: ReturnType<typeof Bun.serve>;
   userDataDir?: string;
   devToolsActivePortFile?: string;
   discoveryEnv?: Record<string, string>;
   homeDir?: string;
   cleanupPaths?: string[];
-}
-
-function resolveChromePath(): string | undefined {
-  return process.env['BROWSER_PILOT_CHROME_PATH'] ?? process.env['CHROME_PATH'];
 }
 
 function buildDiscoveryEnv(homeDir: string): Record<string, string> {
@@ -72,34 +67,6 @@ export async function waitForDevTools(
       }
       await Bun.sleep(intervalMs);
     }
-  }
-}
-
-async function waitForFile(path: string, timeoutMs = 5000): Promise<void> {
-  const started = Date.now();
-
-  while (Date.now() - started < timeoutMs) {
-    try {
-      await stat(path);
-      return;
-    } catch {
-      await Bun.sleep(100);
-    }
-  }
-
-  throw new Error(`Timed out waiting for file: ${path}`);
-}
-
-async function ensureDevToolsActivePortFile(filePath: string, browserHost: string): Promise<void> {
-  try {
-    await waitForFile(filePath, 1000);
-    return;
-  } catch {
-    const wsUrl = await waitForDevTools(browserHost);
-    const parsed = new URL(wsUrl);
-    const port = parsed.port;
-    const path = parsed.pathname;
-    await writeFile(filePath, `${port}\n${path}\n`);
   }
 }
 
@@ -164,11 +131,8 @@ export async function createTestHarness(
   console.log(`  Fixture server started at ${baseUrl}`);
 
   // 2. Launch Chrome with debugging
-  const chromePath = options.chromePath ?? resolveChromePath();
-  // Omission lets chrome-launcher create and remove a private profile.
-  // Passing false instead shares the default profile across test processes.
-  const { userDataDir } = options;
-  const chrome = await chromeLauncher.launch({
+  const { chromePath, userDataDir } = options;
+  const chrome = await launchChrome({
     chromePath,
     chromeFlags: [
       '--headless=new',
@@ -185,19 +149,14 @@ export async function createTestHarness(
         ? ['--enable-features=WebMCPTesting']
         : []),
     ],
-    port: options.port,
     userDataDir,
   });
 
   console.log(`  Chrome launched on port ${chrome.port}`);
 
   const devToolsActivePortFile = userDataDir ? join(userDataDir, 'DevToolsActivePort') : undefined;
-  if (devToolsActivePortFile) {
-    await ensureDevToolsActivePortFile(devToolsActivePortFile, `localhost:${chrome.port}`);
-  }
-
   // 3. Connect browser-pilot
-  const wsUrl = await waitForDevTools(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`127.0.0.1:${chrome.port}`);
   const browser = await connect({
     provider: 'generic',
     wsUrl,

@@ -37,7 +37,7 @@ beforeAll(async () => {
   );
   site = reliabilityFixtures(pages);
   page = await harness.browser.page();
-}, 15000);
+}, 180000);
 
 afterAll(async () => {
   site?.server.stop(true);
@@ -332,7 +332,7 @@ test('dispatch baseline leaves the receiver check after the observation read', a
 });
 
 test('O2 a lost CDP release reply preserves the uncertain receipt through reconciliation', async () => {
-  const wsUrl = await getBrowserWebSocketUrl(`localhost:${harness.chrome.port}`);
+  const wsUrl = await getBrowserWebSocketUrl(`127.0.0.1:${harness.chrome.port}`);
   for (const reconcile of [true, false]) {
     await startOrder({ loseReply: !reconcile, delay: 240 });
     let lostReplyCount = 0;

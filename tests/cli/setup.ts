@@ -124,7 +124,7 @@ export async function getWebSocketUrl(): Promise<string> {
     throw new Error('CLI test harness not initialized. Call setup() in beforeAll.');
   }
   const port = fileHarness.chrome.port;
-  const response = await fetch(`http://localhost:${port}/json/version`);
+  const response = await fetch(`http://127.0.0.1:${port}/json/version`);
   const info = (await response.json()) as { webSocketDebuggerUrl: string };
   return info.webSocketDebuggerUrl;
 }

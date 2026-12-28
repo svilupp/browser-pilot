@@ -76,7 +76,7 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
     harness = await createTestHarness({ userDataDir: profile });
     page = await harness.browser.page();
     console.log('Release regression browser', await page.evaluate('navigator.userAgent'));
-  }, 15000);
+  }, 180000);
 
   afterAll(async () => {
     try {
@@ -263,7 +263,7 @@ describe('release refuses a changed order after mousedown in Chrome', () => {
         '--name',
         'release',
         '--browser-url',
-        await getBrowserWebSocketUrl(`localhost:${harness!.chrome.port}`),
+        await getBrowserWebSocketUrl(`127.0.0.1:${harness!.chrome.port}`),
         '--target-url',
         site.base,
         '--no-daemon',

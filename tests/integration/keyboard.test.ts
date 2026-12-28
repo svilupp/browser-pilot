@@ -18,5 +18,5 @@ describe('Native keyboard behavior through maintained Node transport', () => {
     ]);
     expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
     expect(stdout).toContain('Native Enter form submission');
-  }, 30000);
+  }, 180000);
 });

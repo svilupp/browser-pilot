@@ -63,7 +63,7 @@ jobs:
           # WebMCP moved to document.modelContext in Chrome 150. Keep the
           # integration contract on that API generation.
           chrome-version: 150
-      - run: bun test tests/integration --timeout 30000
+      - run: bun test tests/integration --timeout 180000
         env:
           CI: true
           # Direct connections keep these suites independent of a background
@@ -72,14 +72,14 @@ jobs:
           BROWSER_PILOT_NATIVE_WEBMCP: '1'
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
           BROWSER_PILOT_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-      - run: bun test tests/cli --timeout 30000
+      - run: bun test tests/cli --timeout 180000
         env:
           CI: true
           BROWSER_PILOT_NO_DAEMON: '1'
           BROWSER_PILOT_NATIVE_WEBMCP: '1'
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
           BROWSER_PILOT_CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-      - run: bun test tests/daemon-e2e --timeout 90000
+      - run: bun test tests/daemon-e2e --timeout 180000
         env:
           CI: true
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}

@@ -82,6 +82,53 @@ describe('observation with a failure guard', () => {
     expect(reads).toBe(1);
   });
 
+  it('keeps a confirmed success when the deadline cuts off the next read', async () => {
+    let reads = 0;
+    const page = createMockPage();
+    // The first sample completes. The next guard read never answers.
+    page.text = () => (++reads <= 2 ? Promise.resolve('Saved') : new Promise(() => {}));
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 200,
+        pollInterval: 5,
+        expectAll: [{ kind: 'textAppears', selector: '#status', text: 'Saved' }],
+        failIf: [{ kind: 'textAppears', selector: '#status', text: 'Rejected' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(reads).toBe(3);
+    expect(result.outcome?.outcomeStatus).toBe('success');
+    expect(result.observation.incomplete).toBe(true);
+  });
+
+  it('a completed contradiction wins over a success when another read is cut off', async () => {
+    let checks = 0;
+    const page = createMockPage();
+    page.text = (selector) => {
+      if (selector === '#first') return Promise.resolve(++checks === 1 ? 'Saved' : 'Idle');
+      return checks === 1 ? Promise.resolve('Saved') : new Promise(() => {});
+    };
+    const observation = prepareObservation(
+      page,
+      {
+        observeTimeoutMs: 200,
+        pollInterval: 5,
+        expectAll: ['#first', '#second'].map((selector) => ({
+          kind: 'textAppears' as const,
+          selector,
+          text: 'Saved',
+        })),
+        failIf: [{ kind: 'urlMatches', pattern: '*error*' }],
+      },
+      Infinity
+    )!;
+    const result = await observation.observe(Infinity, true);
+    expect(checks).toBe(2);
+    expect(result.outcome?.outcomeStatus).toBe('ambiguous');
+  });
+
   it('a later explicit rejection still wins over a successful sample', async () => {
     let reads = 0;
     const page = createMockPage({ text: 'Saved' });

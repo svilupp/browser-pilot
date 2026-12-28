@@ -9,7 +9,7 @@ describe('CLI saved ref limits', () => {
   beforeAll(async () => {
     await setup();
     session = await openSession(`${getBaseUrl()}/form.html`);
-  }, 30000);
+  }, 180000);
   afterAll(teardown);
 
   const fieldValue = async (selector: string) =>

@@ -9,7 +9,7 @@ describe('bp snapshot --diff', () => {
   beforeAll(async () => {
     await setup();
     session = await openSession(`${getBaseUrl()}/basic.html`);
-  }, 30000);
+  }, 180000);
   afterAll(teardown);
 
   test('reports exactly what changed since the saved snapshot', async () => {

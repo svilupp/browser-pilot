@@ -210,7 +210,7 @@ const nodeTypeTransformAvailable =
         'node',
         '--experimental-transform-types',
         'tests/integration/review-node-control.mjs',
-        await getBrowserWebSocketUrl(`localhost:${h.chrome.port}`),
+        await getBrowserWebSocketUrl(`127.0.0.1:${h.chrome.port}`),
         `${h.parentOrigin}/review-frame-leaf.html`,
       ],
       { stdout: 'pipe', stderr: 'pipe' }

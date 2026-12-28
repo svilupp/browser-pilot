@@ -7,7 +7,7 @@ describe('CLI --dialog Flag', () => {
   beforeAll(async () => {
     await setup();
     session = await openSession(`${getBaseUrl()}/dialogs.html`);
-  }, 30000);
+  }, 180000);
   afterAll(teardown);
 
   for (const [name, flags, button, output, expected] of [

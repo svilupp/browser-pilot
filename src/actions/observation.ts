@@ -150,6 +150,7 @@ export function prepareObservation(
       let completedReadMs = 0;
       let guardReadMs = 1;
       let outcome: Outcome | undefined;
+      let cutOff = false;
       const networkMayChangeVerdict = (conditions: Condition[]) => {
         const network = conditions.filter((c) => c.kind === 'networkResponse');
         return (
@@ -181,6 +182,22 @@ export function prepareObservation(
           budget: { deadline, signal },
         });
         const readMs = Math.max(1, clockNow() - sampleStart);
+        // A page read cut off by the deadline says nothing against the last complete proof.
+        // A completed contradiction or ambiguous network evidence in this sample still does.
+        const unmet = result.matchedConditions
+          .slice(failIf.length)
+          .filter((match) => !match.matched);
+        if (
+          outcome?.outcomeStatus === 'success' &&
+          result.outcomeStatus !== 'failed' &&
+          result.matchedConditions.some((match) => match.incomplete) &&
+          unmet.every((match) => match.incomplete && match.condition.kind !== 'networkResponse') &&
+          remainingTime(deadline) === 0 &&
+          !signal?.aborted
+        ) {
+          cutOff = true;
+          break;
+        }
         if (guardsOnly) {
           guardReadMs = Math.max(guardReadMs, readMs);
           // A clean guard check preserves the last complete positive proof.
@@ -234,6 +251,7 @@ export function prepareObservation(
 
       const diagnostics = window?.diagnostics() ?? emptyDiagnostics();
       const observationIncomplete =
+        cutOff ||
         diagnostics.incomplete ||
         signal?.aborted === true ||
         (sample && hasConditions && samples === 0) ||

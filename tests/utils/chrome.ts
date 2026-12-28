@@ -61,7 +61,8 @@ export async function launchChrome(
     if (!options.userDataDir) await rm(profile, { recursive: true, force: true, maxRetries: 20 });
   };
 
-  const deadline = Date.now() + 60_000;
+  // macOS can hold a new process for over a minute while it checks Chrome's code signature.
+  const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
     if (startError) throw startError;
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -74,5 +75,5 @@ export async function launchChrome(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   await kill();
-  throw new Error('Chrome did not open its debugging port within 60s');
+  throw new Error('Chrome did not open its debugging port within 120s');
 }

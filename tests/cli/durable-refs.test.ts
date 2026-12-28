@@ -80,9 +80,9 @@ beforeAll(async () => {
   fixtures = reliabilityFixtures(pages);
   cleanup.push(() => fixtures.server.stop(true));
   fixtures.response.delay = 0;
-  const version = await fetch(`http://localhost:${harness.chrome.port}/json/version`);
+  const version = await fetch(`http://127.0.0.1:${harness.chrome.port}/json/version`);
   wsUrl = ((await version.json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl;
-}, 60000);
+}, 180000);
 
 afterAll(async () => {
   for (const dispose of cleanup.reverse()) await dispose();

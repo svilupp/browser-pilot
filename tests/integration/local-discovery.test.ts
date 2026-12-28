@@ -23,7 +23,7 @@ describe('Local discovery integration', () => {
     } finally {
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('library connect waits for a named profile whose Chrome is slow to answer', async () => {
     const harness = await createAutoConnectHarness('beta');
@@ -41,7 +41,7 @@ describe('Local discovery integration', () => {
       process.kill(pid, 'SIGCONT');
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('auto-discovered connect supports session reuse across follow-up CLI commands', async () => {
     const harness = await createAutoConnectHarness('beta');
@@ -78,7 +78,7 @@ describe('Local discovery integration', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('auto-discovered connect still supports fresh-tab creation', async () => {
     const harness = await createAutoConnectHarness('beta');
@@ -110,7 +110,7 @@ describe('Local discovery integration', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('stale DevToolsActivePort files fail deterministically', async () => {
     const userDataDir = await mkdtemp(join(tmpdir(), 'browser-pilot-stale-devtools-'));

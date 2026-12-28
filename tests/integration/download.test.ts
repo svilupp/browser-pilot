@@ -75,7 +75,7 @@ beforeEach(async () => {
     }
     return send(method, params, session, options);
   };
-}, 30000);
+}, 180000);
 
 afterEach(async () => {
   fixture?.stop(true);

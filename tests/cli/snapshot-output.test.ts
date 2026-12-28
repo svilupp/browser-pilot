@@ -8,7 +8,7 @@ describe('CLI Snapshot Output', () => {
   beforeAll(async () => {
     await setup();
     session = await openSession(`${getBaseUrl()}/form.html`);
-  }, 30000);
+  }, 180000);
   afterAll(teardown);
 
   /** The page heading appears in every complete snapshot of form.html. */

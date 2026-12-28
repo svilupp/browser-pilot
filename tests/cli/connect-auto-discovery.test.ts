@@ -28,7 +28,7 @@ describe('CLI connect auto-discovery', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('bp connect --channel narrows local discovery', async () => {
     const harness = await createAutoConnectHarness('beta');
@@ -51,7 +51,7 @@ describe('CLI connect auto-discovery', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('bp connect --user-data-dir attaches via an explicit profile path', async () => {
     const harness = await createAutoConnectHarness('beta');
@@ -83,7 +83,7 @@ describe('CLI connect auto-discovery', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('BROWSER_PILOT_NO_DAEMON persists an explicit direct transport policy', async () => {
     const harness = await createAutoConnectHarness('beta');
@@ -116,7 +116,7 @@ describe('CLI connect auto-discovery', () => {
       await runCLI(['close', '-s', sessionName], { env }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 
   test('plain bp connect still falls back to localhost:9222 /json/version when local discovery is empty', async () => {
     const homeDir = await mkdtemp(join(tmpdir(), 'browser-pilot-legacy-fallback-'));
@@ -134,7 +134,7 @@ describe('CLI connect auto-discovery', () => {
       discoveryEnv: env,
       cleanupPaths: [homeDir],
     });
-    const info = (await fetch(`http://localhost:${legacyHarness.chrome.port}/json/version`).then(
+    const info = (await fetch(`http://127.0.0.1:${legacyHarness.chrome.port}/json/version`).then(
       (response) => response.json()
     )) as { webSocketDebuggerUrl: string };
     const legacyStub = Bun.serve({
@@ -167,5 +167,5 @@ describe('CLI connect auto-discovery', () => {
       legacyStub.stop();
       await destroyHarness(legacyHarness);
     }
-  }, 60000);
+  }, 180000);
 });

@@ -2,12 +2,12 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { launch } from 'chrome-launcher';
 import { stopDaemon } from '../../src/daemon/lifecycle.ts';
+import { launchChrome } from '../utils/chrome.ts';
 
 test('use-target repairs a stale daemon attachment across CLI processes', async () => {
   const home = await mkdtemp(join(tmpdir(), 'bp-switch-'));
-  const chrome = await launch({
+  const chrome = await launchChrome({
     chromeFlags: ['--headless=new', '--disable-gpu', '--no-sandbox'],
   });
   const bun = process.execPath;
@@ -29,10 +29,10 @@ test('use-target repairs a stale daemon attachment across CLI processes', async 
   }
   try {
     const version = (await (
-      await fetch(`http://localhost:${chrome.port}/json/version`)
+      await fetch(`http://127.0.0.1:${chrome.port}/json/version`)
     ).json()) as { webSocketDebuggerUrl: string };
     const targets = (await (
-      await fetch(`http://localhost:${chrome.port}/json/list`)
+      await fetch(`http://127.0.0.1:${chrome.port}/json/list`)
     ).json()) as Array<{ id: string; type: string }>;
     const blank = targets.find((target) => target.type === 'page')!.id;
     await cli([
@@ -74,4 +74,4 @@ test('use-target repairs a stale daemon attachment across CLI processes', async 
     await chrome.kill();
     await rm(home, { recursive: true, force: true });
   }
-}, 30000);
+}, 180000);

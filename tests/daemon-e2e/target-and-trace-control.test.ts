@@ -181,5 +181,5 @@ describe('Daemon target and trace control', () => {
       await runCLI(['close', '-s', sessionName], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 90000);
+  }, 180000);
 });

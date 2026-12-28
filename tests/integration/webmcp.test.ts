@@ -57,5 +57,5 @@ describe('WebMCP CLI', () => {
       await runCLI(['close', '-s', session], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 60000);
+  }, 180000);
 });

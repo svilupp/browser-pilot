@@ -23,7 +23,7 @@ test('cloud CLI daemon keeps its bootstrap identity across repeated commands and
   let allocations = 0;
   let releases = 0;
   try {
-    const response = await fetch(`http://localhost:${harness.chrome.port}/json/version`);
+    const response = await fetch(`http://127.0.0.1:${harness.chrome.port}/json/version`);
     const endpoint = (await response.json()) as { webSocketDebuggerUrl: string };
     BrowserBaseProvider.prototype.createSession = async (options) => {
       expect(options?.['keepAlive']).toBe(true);
@@ -93,4 +93,4 @@ test('cloud CLI daemon keeps its bootstrap identity across repeated commands and
     await deleteSession(name).catch(() => {});
     await destroyHarness(harness);
   }
-}, 30_000);
+}, 180000);

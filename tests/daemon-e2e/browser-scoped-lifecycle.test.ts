@@ -106,5 +106,5 @@ describe('Packaged browser-scoped daemon lifecycle', () => {
       await runCLI(['close', '-s', thirdSession], { env: harness.discoveryEnv }).catch(() => {});
       await destroyHarness(harness);
     }
-  }, 90000);
+  }, 180000);
 });

@@ -18,7 +18,7 @@ describe('bp list session log', () => {
       ]),
     ]);
     expect(filled.exitCode).toBe(0);
-  }, 60000);
+  }, 180000);
   afterAll(teardown);
 
   test('--log-path prints the trace file of the session', async () => {

@@ -259,7 +259,7 @@ test('clean holds the registry lock until the session record and runtime are del
   } finally {
     await destroyHarness(harness);
   }
-}, 90000);
+}, 180000);
 
 async function checkCleanupDuringRebind(pauseShutdown: boolean): Promise<void> {
   const original = await createTestHarness();
@@ -631,7 +631,7 @@ test('a dead descriptor cannot remove a replacement daemon’s socket or heartbe
   } finally {
     await destroyHarness(original);
   }
-}, 90000);
+}, 300000);
 
 test('a failed daemon connect rolls back only its provisional session', async () => {
   const harness = await createTestHarness();
@@ -662,7 +662,7 @@ test('a failed daemon connect rolls back only its provisional session', async ()
   } finally {
     await destroyHarness(harness);
   }
-}, 90000);
+}, 180000);
 
 test('failed cookie restore rollback preserves a replacement session and its trace', async () => {
   const harness = await createTestHarness();
@@ -723,7 +723,7 @@ test('failed cookie restore rollback preserves a replacement session and its tra
   } finally {
     await destroyHarness(harness);
   }
-}, 90000);
+}, 180000);
 
 test('clean retains a failed requested drain and its Browserbase session', async () => {
   await withFixture(async (fixture) => {
@@ -949,7 +949,7 @@ test('registry clean drains a trace before stopping a reused daemon with a tempo
   } finally {
     await destroyHarness(harness);
   }
-}, 90000);
+}, 180000);
 
 test('concurrent starts serialize the empty admission check and stop leaves no writer', async () => {
   await withFixture(async (fixture) => {

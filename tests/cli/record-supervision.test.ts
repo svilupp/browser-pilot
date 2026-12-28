@@ -41,7 +41,7 @@ for (const mode of ['direct', 'daemon'] as const) {
     let browser: Browser | undefined;
     try {
       const version = (await (
-        await fetch(`http://localhost:${chrome.port}/json/version`)
+        await fetch(`http://127.0.0.1:${chrome.port}/json/version`)
       ).json()) as { webSocketDebuggerUrl: string };
       browser = await Browser.connect({ provider: 'generic', wsUrl: version.webSocketDebuggerUrl });
       const first = await browser.newPage();
@@ -214,7 +214,7 @@ for (const mode of ['direct', 'daemon'] as const) {
       expect(await second.evaluate(() => innerWidth)).toBe(320);
 
       const protocol = (await (
-        await fetch(`http://localhost:${chrome.port}/json/protocol`)
+        await fetch(`http://127.0.0.1:${chrome.port}/json/protocol`)
       ).json()) as {
         domains: Array<{ domain: string; commands?: Array<{ name: string }> }>;
       };
@@ -276,5 +276,5 @@ for (const mode of ['direct', 'daemon'] as const) {
       server.stop(true);
       await rm(home, { recursive: true, force: true });
     }
-  }, 120000);
+  }, 180000);
 }

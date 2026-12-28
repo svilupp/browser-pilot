@@ -3,9 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launch } from 'chrome-launcher';
 import { createNodeTransportFactory } from '../../src/adapters/node/transport.ts';
 import { connect, getBrowserWebSocketUrl } from '../../src/index.ts';
+import { launchChrome } from '../utils/chrome.ts';
 
 const requests = [];
 const server = createServer((request, response) => {
@@ -25,8 +25,7 @@ let chrome;
 let browser;
 let page;
 try {
-  chrome = await launch({
-    chromePath: process.env.BROWSER_PILOT_CHROME_PATH ?? process.env.CHROME_PATH,
+  chrome = await launchChrome({
     userDataDir: profile,
     chromeFlags: [
       '--headless=new',
@@ -36,7 +35,6 @@ try {
       '--no-first-run',
       '--no-default-browser-check',
     ],
-    logLevel: 'silent',
   });
   browser = await connect({
     provider: 'generic',

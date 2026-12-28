@@ -12,17 +12,17 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import * as chromeLauncher from 'chrome-launcher';
 import { captureCookieState, restoreCookieState } from '../../src/auth/cookie-state.ts';
 import { Page } from '../../src/browser/page.ts';
 import { createSessionScopedCDP } from '../../src/cdp/session-scope.ts';
 import { type Browser, connect } from '../../src/index.ts';
+import { launchChrome, type TestChrome } from '../utils/chrome.ts';
 import { waitForDevTools } from '../utils/harness.ts';
 
 const APEX_HOST = 'bpauth.test';
 const SUB_HOST = `app.${APEX_HOST}`;
 
-let chrome: chromeLauncher.LaunchedChrome;
+let chrome: TestChrome;
 let browser: Browser;
 let protectedServer: ReturnType<typeof Bun.serve>;
 let baseUrl: string;
@@ -50,7 +50,7 @@ beforeAll(async () => {
   });
   baseUrl = `http://${SUB_HOST}:${protectedServer.port}`;
 
-  chrome = await chromeLauncher.launch({
+  chrome = await launchChrome({
     chromeFlags: [
       '--headless=new',
       '--disable-gpu',
@@ -66,7 +66,7 @@ beforeAll(async () => {
     ],
   });
 
-  const wsUrl = await waitForDevTools(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`127.0.0.1:${chrome.port}`);
   browser = await connect({ provider: 'generic', wsUrl, debug: false });
 });
 
