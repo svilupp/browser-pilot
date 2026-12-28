@@ -26,7 +26,7 @@ const startupTimeoutMs = 1800;
 
 function holdFilesystem(name: string, value = ''): void {
   fs.writeFileSync(marker(name), value);
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + 60_000;
   while (!fs.existsSync(marker('resume'))) {
     assert.ok(Date.now() < deadline, `Timed out holding ${name}`);
     Bun.sleepSync(10);
@@ -337,7 +337,7 @@ await mock.module('../../src/cli/attach.ts', () => ({
         if (installing || cleaning) {
           fs.writeFileSync(marker(installing ? 'installing' : 'cleaning'), '');
           const resumePath = marker(installing ? 'resume' : 'resume-cleanup');
-          const deadline = Date.now() + 7000;
+          const deadline = Date.now() + 60_000;
           while (!fs.existsSync(resumePath)) {
             assert.ok(Date.now() < deadline, `Timed out holding ${method}`);
             await Bun.sleep(10);

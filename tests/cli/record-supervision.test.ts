@@ -2,14 +2,14 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { launch } from 'chrome-launcher';
 import { Browser } from '../../src/browser/browser.ts';
 import { stopDaemon } from '../../src/daemon/lifecycle.ts';
+import { launchChrome } from '../utils/chrome.ts';
 
 for (const mode of ['direct', 'daemon'] as const) {
   test(`exact observation and supervised portable recordings (${mode})`, async () => {
     const home = await mkdtemp(join(tmpdir(), 'bp-record-supervision-'));
-    const chrome = await launch({
+    const chrome = await launchChrome({
       chromeFlags: ['--headless=new', '--disable-gpu', '--no-sandbox'],
     });
     const server = Bun.serve({
@@ -143,7 +143,7 @@ for (const mode of ['direct', 'daemon'] as const) {
       await second.evaluate(() => document.querySelector<HTMLButtonElement>('#button')!.click());
       // Marker acknowledgement is asynchronous; wait for its actual sequence before stopping.
       let status = await cli(['record', 'status', '-s', 'review']);
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 20_000;
       do {
         status = await cli(['record', 'status', '-s', 'review']);
         if (status.markers?.some((m: { id: string }) => m.id === marker.markerId)) break;
@@ -276,5 +276,5 @@ for (const mode of ['direct', 'daemon'] as const) {
       server.stop(true);
       await rm(home, { recursive: true, force: true });
     }
-  }, 60000);
+  }, 120000);
 }

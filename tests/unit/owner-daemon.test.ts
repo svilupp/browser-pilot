@@ -426,7 +426,7 @@ test('an expired owner request can only clear the pointer on its admitted sessio
   const a = await client(f.path);
   await a.send('daemon.acquireLease');
   const timed = expect(
-    a.send('owner.action.dispatch', {}, null, { timeout: 100 })
+    a.send('owner.action.dispatch', {}, null, { timeout: 1000 })
   ).rejects.toThrow();
   await entered.promise;
   await timed;

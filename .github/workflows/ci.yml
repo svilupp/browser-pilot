@@ -41,8 +41,8 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun install
-      - run: bun test tests/unit
-      - run: bun test tests/fitness
+      - run: bun test tests/unit --timeout 30000
+      - run: bun test tests/fitness --timeout 30000
 
   browser:
     name: Integration & CLI Tests

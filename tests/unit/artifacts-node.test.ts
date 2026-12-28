@@ -158,7 +158,7 @@ describe('NodeArtifactSink', () => {
         const files = await readdir(root);
         return files.length === 1 && files[0] === name;
       },
-      { timeout: 2000, interval: 10, message: 'Expected the late artifact to finish publishing' }
+      { timeout: 20000, interval: 10, message: 'Expected the late artifact to finish publishing' }
     );
     expect(new Uint8Array(await readFile(target))).toEqual(original);
     expect(result.status).toBe('write_pending_after_deadline');

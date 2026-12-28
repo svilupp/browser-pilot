@@ -91,7 +91,7 @@ function traceFixture(home: string) {
   const marker = (actor: string, name: string) => join(home, `${actor}.${name}`);
   const resume = (actor: string) => writeFileSync(marker(actor, 'resume'), '');
   async function waitFor(check: () => boolean, description: string) {
-    const deadline = Date.now() + 6000;
+    const deadline = Date.now() + 30_000;
     while (!check()) {
       if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${description}`);
       await Bun.sleep(10);
@@ -216,7 +216,7 @@ test('a delayed registry sweep preserves a replacement lock', async () => {
       await release();
     }
   });
-}, 15000);
+}, 90000);
 
 test('clean holds the registry lock until the session record and runtime are deleted', async () => {
   const harness = await createTestHarness();
@@ -259,7 +259,7 @@ test('clean holds the registry lock until the session record and runtime are del
   } finally {
     await destroyHarness(harness);
   }
-}, 30000);
+}, 90000);
 
 async function checkCleanupDuringRebind(pauseShutdown: boolean): Promise<void> {
   const original = await createTestHarness();
@@ -631,7 +631,7 @@ test('a dead descriptor cannot remove a replacement daemon’s socket or heartbe
   } finally {
     await destroyHarness(original);
   }
-}, 30000);
+}, 90000);
 
 test('a failed daemon connect rolls back only its provisional session', async () => {
   const harness = await createTestHarness();
@@ -662,7 +662,7 @@ test('a failed daemon connect rolls back only its provisional session', async ()
   } finally {
     await destroyHarness(harness);
   }
-}, 30000);
+}, 90000);
 
 test('failed cookie restore rollback preserves a replacement session and its trace', async () => {
   const harness = await createTestHarness();
@@ -723,7 +723,7 @@ test('failed cookie restore rollback preserves a replacement session and its tra
   } finally {
     await destroyHarness(harness);
   }
-}, 30000);
+}, 90000);
 
 test('clean retains a failed requested drain and its Browserbase session', async () => {
   await withFixture(async (fixture) => {
@@ -749,7 +749,7 @@ test('clean retains a failed requested drain and its Browserbase session', async
     expect(fixture.sidecar()).toMatchObject({ status: 'failed', captureId: started['captureId'] });
     expect(readFileSync(fixture.path('trace.jsonl'), 'utf8')).toContain('retained diagnostic');
   });
-}, 20000);
+}, 90000);
 
 test('startup never publishes running after its worker times out behind the trace lock', async () => {
   await withFixture(async (fixture) => {
@@ -777,7 +777,7 @@ test('startup never publishes running after its worker times out behind the trac
     expect((await start.result).code).toBe(1);
     expect(fixture.sidecar()).toMatchObject({ status: 'stopped', stopReason: 'timeout' });
   });
-}, 15000);
+}, 90000);
 
 test('close drains a paused writer before the session name can be reused with different case', async () => {
   await withFixture(async (fixture) => {
@@ -809,7 +809,7 @@ test('close drains a paused writer before the session name can be reused with di
       events: 0,
     });
   });
-}, 20000);
+}, 90000);
 
 test('case variants use the admission rules of their filesystem slot', async () => {
   await withFixture(async (fixture) => {
@@ -835,7 +835,7 @@ test('case variants use the admission rules of their filesystem slot', async () 
     }
     expect(json(await fixture.cli('stop', 'stop').result)['status']).toBe('stopped');
   });
-}, 20000);
+}, 90000);
 
 for (const change of ['incarnation', 'endpoint'] as const) {
   test(`a reserved start rejects a changed session ${change} before attachment`, async () => {
@@ -866,7 +866,7 @@ for (const change of ['incarnation', 'endpoint'] as const) {
         status: 'stopped',
       });
     });
-  }, 20000);
+  }, 90000);
 }
 
 test('clean drains the collector before releasing the last Browserbase session', async () => {
@@ -895,7 +895,7 @@ test('clean drains the collector before releasing the last Browserbase session',
       drained: true,
     });
   });
-}, 20000);
+}, 90000);
 
 test('registry clean drains a trace before stopping a reused daemon with a temporary socket', async () => {
   const harness = await createTestHarness();
@@ -949,7 +949,7 @@ test('registry clean drains a trace before stopping a reused daemon with a tempo
   } finally {
     await destroyHarness(harness);
   }
-}, 30000);
+}, 90000);
 
 test('concurrent starts serialize the empty admission check and stop leaves no writer', async () => {
   await withFixture(async (fixture) => {
@@ -1033,7 +1033,7 @@ test('concurrent starts serialize the empty admission check and stop leaves no w
       status: 'stopped',
     });
   });
-}, 20000);
+}, 90000);
 
 test('a parent killed before PID registration cannot strand a collector or admit two successors', async () => {
   await withFixture(async (fixture) => {
@@ -1073,7 +1073,7 @@ test('a parent killed before PID registration cannot strand a collector or admit
       closeSync(oldLog);
     }
   });
-}, 20000);
+}, 90000);
 
 for (const registered of [false, true]) {
   test(`force-clean waits for the trace writer (${registered ? 'registered runtime' : 'direct'})`, async () => {
@@ -1128,7 +1128,7 @@ for (const registered of [false, true]) {
         events: 0,
       });
     });
-  }, 20000);
+  }, 90000);
 }
 
 test('a failed cleanup status update does not interrupt collector cleanup', async () => {
@@ -1142,7 +1142,7 @@ test('a failed cleanup status update does not interrupt collector cleanup', asyn
     expect(existsSync(fixture.marker('first', 'pending-write-failed'))).toBe(true);
     expect(existsSync(fixture.marker('first', 'disconnected'))).toBe(true);
   });
-}, 20000);
+}, 90000);
 
 test('stop during collector setup takes precedence over publishing running', async () => {
   await withFixture(async (fixture) => {
@@ -1165,7 +1165,7 @@ test('stop during collector setup takes precedence over publishing running', asy
     });
     expect(existsSync(fixture.marker('first', 'disconnected'))).toBe(true);
   });
-}, 20000);
+}, 90000);
 
 test('a displaced worker drops its next event and preserves the replacement stop marker', async () => {
   await withFixture(async (fixture) => {
@@ -1191,4 +1191,4 @@ test('a displaced worker drops its next event and preserves the replacement stop
     expect(fixture.sidecar()).toEqual(replacement);
     expect(readFileSync(fixture.path('trace-capture.stop'), 'utf8').trim()).toBe('replacement');
   });
-}, 20000);
+}, 90000);

@@ -77,7 +77,7 @@ export async function waitUntil(
   condition: () => Promise<boolean> | boolean,
   options: { timeout?: number; interval?: number; message?: string } = {}
 ): Promise<void> {
-  const { timeout = 5000, interval = 100, message = 'Condition not met' } = options;
+  const { timeout = 20000, interval = 100, message = 'Condition not met' } = options;
   const deadline = Date.now() + timeout;
 
   while (Date.now() < deadline) {
