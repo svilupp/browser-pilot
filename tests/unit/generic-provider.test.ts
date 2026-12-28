@@ -61,4 +61,25 @@ describe('getBrowserWebSocketUrl', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  test('retries when a browser accepts the request but never answers', async () => {
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      idleTimeout: 0,
+      fetch: () =>
+        ++requests === 1
+          ? new Promise<Response>(() => {})
+          : Response.json({ webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/x' }),
+    });
+    try {
+      expect(await getBrowserWebSocketUrl(`127.0.0.1:${server.port}`)).toBe(
+        'ws://127.0.0.1/devtools/browser/x'
+      );
+      expect(requests).toBe(2);
+    } finally {
+      void server.stop(true);
+    }
+  }, 30_000);
 });

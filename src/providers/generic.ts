@@ -9,6 +9,9 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** A browser can accept a connection and never answer, so each attempt is bounded. */
+const DEVTOOLS_REQUEST_TIMEOUT_MS = 5000;
+
 async function fetchDevToolsJson<T>(
   host: string,
   path: string,
@@ -23,7 +26,9 @@ async function fetchDevToolsJson<T>(
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const response = await fetch(`${protocol}${host}${path}`);
+      const response = await fetch(`${protocol}${host}${path}`, {
+        signal: AbortSignal.timeout(DEVTOOLS_REQUEST_TIMEOUT_MS),
+      });
       if (response.ok) {
         return (await response.json()) as T;
       }
