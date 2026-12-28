@@ -166,19 +166,18 @@ function observe(socket: FakeSocket, deferred: boolean) {
 }
 
 describe('CDP message delivery', () => {
-  test('deferred delivery leaves the socket callback and hands over one message per task', () => {
+  test('deferred delivery leaves the socket callback and hands over all waiting messages', () => {
     const socket = new FakeSocket();
     const { log, tasks, turn } = observe(socket, true);
     socket.receive('1');
     socket.receive(new TextEncoder().encode('2'));
     expect(log).toEqual([]);
     turn();
-    expect(log).toEqual(['1']);
+    expect(log).toEqual(['1', '2']);
     socket.receive('3');
-    turn();
-    turn();
+    expect(log).toEqual(['1', '2']);
+    while (tasks.length) turn();
     expect(log).toEqual(['1', '2', '3']);
-    expect(tasks).toEqual([]);
   });
 
   test('a handler that runs a nested event loop still receives later messages in order', () => {

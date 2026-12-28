@@ -15,12 +15,14 @@ type Item = string | (() => void);
 const INVALID_PAYLOAD = 'Invalid CDP message payload';
 
 /**
- * Bun parses a received chunk in place while it calls the message listener. If
- * code resumed by that listener runs a nested event loop (`expect(promise).rejects`
- * in bun:test does), Bun reads newer bytes first and corrupts the stream. Bun
- * therefore handles messages in their own task; other hosts deliver directly.
+ * `expect(promise).rejects` in bun:test runs a nested event loop. Started from a
+ * WebSocket listener, that loop makes Bun read newer bytes before it has finished the
+ * current chunk, which corrupts the stream. Tests therefore handle messages in a timer
+ * task (a nested loop started from `setImmediate` receives no messages). Elsewhere
+ * messages are delivered directly: a timer adds milliseconds to every round trip.
  */
-const hostDefer: Defer | null = typeof globalThis.Bun === 'undefined' ? null : setImmediate;
+const hostDefer: Defer | null =
+  globalThis.Bun?.env['NODE_ENV'] === 'test' ? (task) => setTimeout(task, 0) : null;
 
 /**
  * Deliver CDP messages in arrival order, including asynchronous Blobs. Messages
@@ -35,7 +37,8 @@ export function transportFromSocket(
   const errors = new Set<(error: Error) => void>();
   // A function is an error or close report, kept in line behind earlier messages.
   const queue: Array<Item | Promise<Item>> = [];
-  let waiting = false;
+  let waiting = false; // for a Blob to decode
+  let scheduled = false; // a deferred drain
   let terminated = false;
   const reportError = (message: string) => () => {
     for (const handler of errors) handler(new Error(message));
@@ -53,27 +56,30 @@ export function transportFromSocket(
           if (terminated) return;
           queue[0] = item;
           waiting = false;
-          drain();
-        });
-      } else if (defer) {
-        waiting = true;
-        defer(() => {
-          if (terminated) return;
-          waiting = false;
-          void queue.shift();
-          // Schedule the next item first: a nested event loop may depend on it.
-          drain();
-          deliver(next);
+          schedule();
         });
       } else {
         void queue.shift();
+        // One task delivers all waiting messages, but a nested event loop may depend on
+        // the next one, so another task must be ready to take over.
+        if (defer && queue.length) schedule();
         deliver(next);
       }
     }
   };
+  const schedule = () => {
+    if (!defer) drain();
+    else if (!scheduled) {
+      scheduled = true;
+      defer(() => {
+        scheduled = false;
+        drain();
+      });
+    }
+  };
   const enqueue = (item: Item | Promise<Item>) => {
     queue.push(item);
-    drain();
+    schedule();
   };
   const onMessage = (event: unknown) => {
     const data = (event as { data: unknown }).data;
