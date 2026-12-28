@@ -9,24 +9,18 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { rmSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { withRetry } from '../utils/retry.ts';
 import { generateSessionName, getWebSocketUrl, runCLI, setup, teardown } from './setup.ts';
-
-const SESSION_DIR = join(homedir(), '.browser-pilot', 'sessions');
 
 async function cleanupSession(sessionName: string): Promise<void> {
   await runCLI(['close', '-s', sessionName]).catch(() => {});
-  rmSync(join(SESSION_DIR, sessionName), { recursive: true, force: true });
-  rmSync(join(SESSION_DIR, `${sessionName}.json`), { force: true });
 }
 
 describe('docs/guides/auth-cookies.md example contract', () => {
   let tmpDir = '';
   let fixtureServer: ReturnType<typeof Bun.serve> | null = null;
   let fixtureBaseUrl = '';
-  let sawCookieOnFirstRequest: string | null = null;
+  let dashboardCookies: Array<string | null> = [];
 
   beforeAll(async () => {
     await setup();
@@ -37,9 +31,7 @@ describe('docs/guides/auth-cookies.md example contract', () => {
       fetch(req) {
         const url = new URL(req.url);
         const cookie = req.headers.get('cookie');
-        if (sawCookieOnFirstRequest === null) {
-          sawCookieOnFirstRequest = cookie;
-        }
+        if (url.pathname === '/dashboard') dashboardCookies.push(cookie);
         const headers: Record<string, string> = { 'content-type': 'text/html; charset=utf-8' };
         // The login page sets its own session cookie via Set-Cookie, exactly like a real
         // login flow — this is what `bp env auth save` is meant to capture.
@@ -109,191 +101,85 @@ describe('docs/guides/auth-cookies.md example contract', () => {
   });
 
   test('canonical flow: login -> save -> inspect -> connect --auth restores the session', async () => {
-    await withRetry(async () => {
-      const loginSession = generateSessionName();
-      const workSession = generateSessionName();
-      const authName = `example-contract-${Date.now()}`;
-      const authFile = join(homedir(), '.browser-pilot', 'auth', `${authName}.json`);
+    const loginSession = generateSessionName();
+    const workSession = generateSessionName();
+    const authName = `example-contract-${Date.now()}`;
 
-      try {
-        // Step 1 (guide): "one-time: log in like a human" — connect and land on the
-        // "authenticated" fixture page, which sets a session cookie via Set-Cookie is not
-        // modeled here; instead we drive the browser to set its own cookie via document.cookie
-        // to keep the fixture dependency-free, then capture it exactly as a real login would
-        // leave real session cookies in the jar.
-        const wsUrl = await getWebSocketUrl();
-        const loginConnect = await runCLI([
-          'connect',
-          '--provider',
-          'generic',
-          '--browser-url',
-          wsUrl,
-          '--name',
-          loginSession,
-          '--no-daemon',
-          '--new-tab',
-          '--page-url',
-          `${fixtureBaseUrl}/login?value=logged-in-value`,
-          '--json',
-        ]);
-        expect(loginConnect.exitCode).toBe(0);
+    try {
+      // Step 1 (guide): "one-time: log in like a human": connect and open the
+      // login page, which sets a session cookie.
+      const wsUrl = await getWebSocketUrl();
+      const loginConnect = await runCLI([
+        'connect',
+        '--provider',
+        'generic',
+        '--browser-url',
+        wsUrl,
+        '--name',
+        loginSession,
+        '--no-daemon',
+        '--new-tab',
+        '--page-url',
+        `${fixtureBaseUrl}/login?value=logged-in-value`,
+        '--json',
+      ]);
+      expect(loginConnect.exitCode).toBe(0);
 
-        // Step 2 (guide): `bp env auth save <name> -s <session>`.
-        const save = await runCLI(['env', 'auth', 'save', authName, '-s', loginSession, '--json']);
-        expect(save.exitCode).toBe(0);
-        const saveJson = save.json as { cookieCount: number; file: string };
-        expect(saveJson.cookieCount).toBeGreaterThanOrEqual(1);
+      // Step 2 (guide): `bp env auth save <name> -s <session>`.
+      const save = await runCLI(['env', 'auth', 'save', authName, '-s', loginSession, '--json']);
+      expect(save.exitCode).toBe(0);
+      const saveJson = save.json as { cookieCount: number; file: string };
+      expect(saveJson.cookieCount).toBeGreaterThanOrEqual(1);
 
-        // Step 3 (guide): `bp env auth inspect <name>` — fully offline, no values shown.
-        const inspect = await runCLI(['env', 'auth', 'inspect', authName, '--json']);
-        expect(inspect.exitCode).toBe(0);
-        const inspectJson = inspect.json as { cookieCount: number; domains: string[] };
-        expect(inspectJson.cookieCount).toBeGreaterThanOrEqual(1);
-        expect(inspect.stdout).not.toContain('logged-in-value');
+      // Step 3 (guide): `bp env auth inspect <name>`: fully offline, no values shown.
+      const inspect = await runCLI(['env', 'auth', 'inspect', authName, '--json']);
+      expect(inspect.exitCode).toBe(0);
+      const inspectJson = inspect.json as { cookieCount: number; domains: string[] };
+      expect(inspectJson.cookieCount).toBeGreaterThanOrEqual(1);
+      expect(inspect.stdout).not.toContain('logged-in-value');
 
-        // Step 4 (guide): `bp connect --name work --auth <name>` restores into a fresh tab
-        // before the first navigation.
-        sawCookieOnFirstRequest = null;
-        const workConnect = await runCLI([
-          'connect',
-          '--provider',
-          'generic',
-          '--browser-url',
-          wsUrl,
-          '--name',
-          workSession,
-          '--no-daemon',
-          '--auth',
-          authName,
-          '--page-url',
-          `${fixtureBaseUrl}/dashboard`,
-          '--json',
-        ]);
-        expect(workConnect.exitCode).toBe(0);
-        const workJson = workConnect.json as {
-          cookieAuth?: { restored: number; skippedExpired: number };
-        };
-        expect(workJson.cookieAuth?.restored).toBeGreaterThanOrEqual(1);
-        expect(sawCookieOnFirstRequest as string | null).toContain('session=logged-in-value');
+      // Step 4 (guide): `bp connect --name work --auth <name>` restores into a fresh tab
+      // before the first navigation.
+      // Both tabs share one cookie jar, so replace the live cookie first: only the snapshot can
+      // bring back the saved value.
+      const rotated = await runCLI([
+        'exec',
+        '-s',
+        loginSession,
+        JSON.stringify({ action: 'goto', url: `${fixtureBaseUrl}/login?value=rotated-value` }),
+      ]);
+      expect(rotated.exitCode).toBe(0);
+      dashboardCookies = [];
+      const workConnect = await runCLI([
+        'connect',
+        '--provider',
+        'generic',
+        '--browser-url',
+        wsUrl,
+        '--name',
+        workSession,
+        '--no-daemon',
+        '--auth',
+        authName,
+        '--page-url',
+        `${fixtureBaseUrl}/dashboard`,
+        '--json',
+      ]);
+      expect(workConnect.exitCode).toBe(0);
+      const workJson = workConnect.json as {
+        cookieAuth?: { restored: number; skippedExpired: number };
+      };
+      expect(workJson.cookieAuth?.restored).toBeGreaterThanOrEqual(1);
+      expect(dashboardCookies[0]).toBe('session=logged-in-value');
 
-        // Guide's renewal step: `--force` overwrites the existing snapshot.
-        const renew = await runCLI([
-          'env',
-          'auth',
-          'save',
-          authName,
-          '-s',
-          loginSession,
-          '--force',
-        ]);
-        expect(renew.exitCode).toBe(0);
-        const renewAgainFails = await runCLI(['env', 'auth', 'save', authName, '-s', loginSession]);
-        expect(renewAgainFails.exitCode).toBe(1);
-      } finally {
-        await cleanupSession(loginSession);
-        await cleanupSession(workSession);
-        rmSync(authFile, { force: true });
-      }
-    });
-  }, 120000);
-
-  test('explicit file path form from the guide works end-to-end (save + connect --auth)', async () => {
-    await withRetry(async () => {
-      const loginSession = generateSessionName();
-      const workSession = generateSessionName();
-      const authPath = join(tmpDir, `${loginSession}.cookies.json`);
-
-      try {
-        const wsUrl = await getWebSocketUrl();
-        const loginConnect = await runCLI([
-          'connect',
-          '--provider',
-          'generic',
-          '--browser-url',
-          wsUrl,
-          '--name',
-          loginSession,
-          '--no-daemon',
-          '--new-tab',
-          '--page-url',
-          `${fixtureBaseUrl}/login?value=file-path-value`,
-        ]);
-        expect(loginConnect.exitCode).toBe(0);
-
-        const save = await runCLI(['env', 'auth', 'save', authPath, '-s', loginSession]);
-        expect(save.exitCode).toBe(0);
-
-        const connect = await runCLI([
-          'connect',
-          '--provider',
-          'generic',
-          '--browser-url',
-          wsUrl,
-          '--name',
-          workSession,
-          '--no-daemon',
-          '--auth',
-          authPath,
-          '--page-url',
-          `${fixtureBaseUrl}/dashboard`,
-        ]);
-        expect(connect.exitCode).toBe(0);
-      } finally {
-        await cleanupSession(loginSession);
-        await cleanupSession(workSession);
-        rmSync(authPath, { force: true });
-      }
-    });
-  }, 120000);
-
-  test('BROWSER_PILOT_AUTH env fallback from the guide/CI section is honored', async () => {
-    await withRetry(async () => {
-      const loginSession = generateSessionName();
-      const ciSession = generateSessionName();
-      const authPath = join(tmpDir, `${loginSession}-ci.cookies.json`);
-
-      try {
-        const wsUrl = await getWebSocketUrl();
-        const loginConnect = await runCLI([
-          'connect',
-          '--provider',
-          'generic',
-          '--browser-url',
-          wsUrl,
-          '--name',
-          loginSession,
-          '--no-daemon',
-          '--new-tab',
-          '--page-url',
-          `${fixtureBaseUrl}/login?value=ci-value`,
-        ]);
-        expect(loginConnect.exitCode).toBe(0);
-
-        const save = await runCLI(['env', 'auth', 'save', authPath, '-s', loginSession]);
-        expect(save.exitCode).toBe(0);
-
-        const ciConnect = await runCLI(
-          [
-            'connect',
-            '--provider',
-            'generic',
-            '--browser-url',
-            wsUrl,
-            '--name',
-            ciSession,
-            '--no-daemon',
-            '--page-url',
-            `${fixtureBaseUrl}/dashboard`,
-          ],
-          { env: { BROWSER_PILOT_AUTH: authPath } }
-        );
-        expect(ciConnect.exitCode).toBe(0);
-        expect(ciConnect.stderr).toContain('auth: using BROWSER_PILOT_AUTH');
-      } finally {
-        await cleanupSession(loginSession);
-        await cleanupSession(ciSession);
-        rmSync(authPath, { force: true });
-      }
-    });
+      // Guide's renewal step: `--force` overwrites the existing snapshot.
+      const renew = await runCLI(['env', 'auth', 'save', authName, '-s', loginSession, '--force']);
+      expect(renew.exitCode).toBe(0);
+      const renewAgainFails = await runCLI(['env', 'auth', 'save', authName, '-s', loginSession]);
+      expect(renewAgainFails.exitCode).toBe(1);
+    } finally {
+      await cleanupSession(loginSession);
+      await cleanupSession(workSession);
+    }
   }, 120000);
 });

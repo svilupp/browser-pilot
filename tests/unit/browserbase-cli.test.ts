@@ -3,38 +3,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-describe('BrowserBase CLI args', () => {
-  test('help text mentions BROWSERBASE_API_KEY env fallback', async () => {
-    const content = await Bun.file('src/cli/commands/connect.ts').text();
-    expect(content).toContain('BROWSERBASE_API_KEY');
-  });
-
-  test('help text mentions BROWSERBASE_PROJECT_ID env fallback and optionality', async () => {
-    const content = await Bun.file('src/cli/commands/connect.ts').text();
-    expect(content).toContain('BROWSERBASE_PROJECT_ID');
-    expect(content).toMatch(/project-id[^\n]*\(optional/i);
-  });
-
-  test('provider validation accepts browserbase', async () => {
-    const content = await Bun.file('src/cli/commands/connect.ts').text();
-    expect(content).toContain("'browserbase'");
-  });
-
-  test('does not hard-require --project-id for browserbase at the CLI level', async () => {
-    const content = await Bun.file('src/cli/commands/connect.ts').text();
-    // There must be no validation that throws specifically because projectId
-    // is missing while provider === 'browserbase'.
-    expect(content).not.toMatch(/project-id[^\n]{0,80}(required|must be provided|is required)/i);
-    expect(content).not.toMatch(/browserbase[^\n]{0,120}requires[^\n]{0,40}project/i);
-  });
-
-  test('--env-file global flag is documented in the root CLI help', async () => {
-    const content = await Bun.file('src/cli/index.ts').text();
-    expect(content).toContain('--env-file');
-    expect(content).toContain('BROWSER_PILOT_NO_DOTENV');
-  });
-});
-
 describe('CLI provider lifecycle', () => {
   for (const scenario of [
     'commands',

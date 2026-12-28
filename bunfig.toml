@@ -1,0 +1,3 @@
+[test]
+# Gives every test process a temporary HOME. See tests/preload.ts.
+preload = ["./tests/preload.ts"]

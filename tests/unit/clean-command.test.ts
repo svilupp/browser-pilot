@@ -89,6 +89,7 @@ async function captureJsonOutput(fn: () => Promise<void>): Promise<Record<string
 }
 
 describe('bp clean --force', () => {
+  // Without --force, the record is kept: see cli-provider-cleanup.test.ts, `missing-key`.
   const STUCK_SESSION_ID = `bp-clean-stuck-${SESSION_SUFFIX}`;
   let originalApiKey: string | undefined;
 
@@ -111,16 +112,6 @@ describe('bp clean --force', () => {
   afterEach(() => {
     if (originalApiKey === undefined) Reflect.deleteProperty(process.env, 'BROWSERBASE_API_KEY');
     else process.env['BROWSERBASE_API_KEY'] = originalApiKey;
-  });
-
-  test('without --force, a keyless browserbase record is retained (not deleted)', async () => {
-    const payload = await captureJsonOutput(() => cleanCommand(['--all'], { format: 'json' }));
-
-    expect(deleteCalls).toEqual([]);
-    expect((payload['retained'] as Array<{ sessionId: string }>)[0]?.sessionId).toBe(
-      STUCK_SESSION_ID
-    );
-    process.exitCode = 0;
   });
 
   test('--force deletes the local record without provider release and warns', async () => {

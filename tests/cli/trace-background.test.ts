@@ -362,7 +362,7 @@ async function checkCleanupDuringRebind(pauseShutdown: boolean): Promise<void> {
           captureId: trace['captureId'],
         });
         json(await fixture.run('teardown', ['clean', '--all', '--force', '--json']).result);
-      });
+      }, '/tmp'); // A longer HOME moves the socket out of the session directory.
     } finally {
       await destroyHarness(replacement);
     }
