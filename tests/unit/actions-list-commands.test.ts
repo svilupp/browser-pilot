@@ -95,8 +95,9 @@ describe('bp list cleanup', () => {
     const chrome = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
+      // The whole address: a local probe must not carry the session's token.
       fetch: (request) =>
-        new URL(request.url).pathname === '/json/version'
+        request.url.endsWith('/json/version')
           ? Response.json({
               webSocketDebuggerUrl: `ws://${request.headers.get('host')}/devtools/browser/current`,
             })
@@ -112,7 +113,7 @@ describe('bp list cleanup', () => {
         wsUrl: `ws://127.0.0.1:${chrome.port}/devtools/browser/current`,
       });
       await save('restarted-browser', 72, {
-        wsUrl: `ws://127.0.0.1:${chrome.port}/devtools/browser/previous`,
+        wsUrl: `ws://127.0.0.1:${chrome.port}/devtools/browser/previous?token=secret`,
       });
       await save('no-discovery', 72, {
         wsUrl: `ws://127.0.0.1:${chromeWithoutDiscovery.port}/devtools/browser/any`,

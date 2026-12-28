@@ -251,22 +251,23 @@ export function prepareObservation(
             break;
           }
         }
-        // A second matching request makes it unclear which one the action caused.
-        const repeated =
-          options.dangerous && outcome?.outcomeStatus === 'success'
-            ? outcome.matchedConditions.flatMap(({ condition, matched }) => {
-                if (condition.kind !== 'networkResponse' || !matched) return [];
-                const verdict = sampleNetworkCondition(condition, context, true);
-                return verdict.incomplete ? [verdict] : [];
-              })
-            : [];
-        if (repeated.length > 0) {
-          outcome = {
-            outcomeStatus: ambiguous,
-            matchedConditions: repeated,
-            retrySafe: false,
-          };
-        }
+      }
+
+      // A second matching request makes it unclear which one the action caused.
+      const repeated =
+        sample && options.dangerous && outcome?.outcomeStatus === 'success'
+          ? outcome.matchedConditions.flatMap(({ condition, matched }) => {
+              if (condition.kind !== 'networkResponse' || !matched) return [];
+              const verdict = sampleNetworkCondition(condition, context, true);
+              return verdict.incomplete ? [verdict] : [];
+            })
+          : [];
+      if (repeated.length > 0) {
+        outcome = {
+          outcomeStatus: ambiguous,
+          matchedConditions: repeated,
+          retrySafe: false,
+        };
       }
 
       const diagnostics = window?.diagnostics() ?? emptyDiagnostics();

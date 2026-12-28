@@ -301,6 +301,19 @@ describe('Audio injection', () => {
     expect(await page.evaluate<boolean>('player.paused')).toBe(false);
   });
 
+  test('captures a preloaded sound that is rewound before it plays', async () => {
+    const { page } = ctx.get();
+    await page.evaluate((url: string) => {
+      const beep = Object.assign(new Audio(url), { loop: true, preload: 'auto' });
+      Object.assign(window, { beep });
+      return new Promise((resolve) => beep.addEventListener('canplaythrough', () => resolve(null)));
+    }, toneUrl(520));
+    const audio = await captureWhile(() =>
+      page.evaluate('beep.currentTime = 0; beep.play()').then(() => undefined)
+    );
+    expectTone(audio, 520, 48000);
+  });
+
   test.each([
     ['replayed', 520],
     ['given another file', 880],

@@ -4,12 +4,12 @@
 
 ### Fixed
 
-- `--debug` output masks header values, cookies, request bodies, HTTP auth and secrets in URLs.
+- `--debug` output masks header values other than common public ones, cookies, request bodies, HTTP auth and secrets in URLs.
 - The dialog auto-dismiss timer no longer dismisses a later dialog.
 - `bp diagnose` suggests the test attribute the element has, such as `data-test`.
 - `bp list` keeps old sessions whose browser or daemon is still running.
 - `bp actions` lists every action.
-- `--debug` output shows only the length of typed text and `Runtime.callFunctionOn` arguments. Script source and page content stay visible.
+- `--debug` output shows only the length of typed text and of text passed to `Runtime.callFunctionOn`. Script source and page content stay visible.
 - `bp diagnose` suggests a ref instead of `[data-backend-node-id=...]`, which matches nothing.
 - A removed field or text no longer counts as a change. Such steps now report `ambiguous` instead of success.
 - Outcome conditions try every selector in an array.
@@ -18,7 +18,7 @@
 - CDP connections no longer break under `bun test` when a test awaits `expect(...).rejects`. An unreadable CDP message now fails the connection.
 - Stopping a recording or trace keeps the last events.
 - Finding a local browser no longer waits forever when it accepts a request and does not answer.
-- Audio capture records AudioContexts wired before it starts and files played with `new Audio(url).play()`, mixes simultaneous sounds that share a sample rate, and reports media Chrome will not let it record.
+- Audio capture records AudioContexts wired between audio setup and the start of a capture, and files played with `new Audio(url).play()`, mixes simultaneous sounds that share a sample rate, and reports media Chrome will not let it record.
 - Mocked responses and rewritten POST bodies accept any text and are sent as UTF-8.
 
 ## [0.11.0] - 2026-12-25

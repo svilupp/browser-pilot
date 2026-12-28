@@ -214,7 +214,7 @@ const LOGGED_HEADERS = new Set(
 
 /** Up to the last literal "@" of a URL, or the encoded "@" of a URL-encoded URL. */
 const URL_USERINFO =
-  /(\/\/)[^\s/?#"'`<>]{1,512}(@)|(%2f%2f)(?:(?!%2f|%3f|%23)[^\s/?#@"'`<>]){1,512}?(@|%40)/gi;
+  /(\/\/)[^\s/?#"<>]+(@)|(%2f%2f)(?:(?!%2f|%3f|%23)[^\s/?#@"'`<>]){1,512}?(@|%40)/gi;
 /** A query or fragment parameter name, also inside a URL-encoded URL. */
 const URL_PARAM_NAME = /(?:[?&#]|%3f|%26|%23)([^=&#?\s"'`<>\\]{1,200}?)(?:=|%3d)/gi;
 const URL_PARAM_VALUE = /[^&#\s"'`<>\\]*/y;
@@ -342,6 +342,12 @@ export function redactCdpMessage(
       };
     } else if (message['method'] === 'Input.dispatchKeyEvent') {
       out['params'] = redactKeyEvent(out['params'] as Record<string, unknown>);
+    } else if (message['method'] === 'Runtime.bindingCalled') {
+      // Recorder scripts report typed values this way.
+      out['params'] = {
+        ...(out['params'] as Record<string, unknown>),
+        payload: maskText(params['payload']),
+      };
     } else if (message['method'] === 'Runtime.callFunctionOn') {
       const call = out['params'] as Record<string, unknown>;
       if (Array.isArray(call['arguments'])) {

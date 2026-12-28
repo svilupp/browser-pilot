@@ -165,10 +165,18 @@ describe('observation with a failure guard', () => {
     expect(result.outcome?.outcomeStatus).toBe('ambiguous');
   });
 
-  it('a second matching write after the last sample makes a dangerous success unsafe', async () => {
-    const page = createMockPage();
+  it.each([
+    ['after the last sample', true],
+    ['while the last sample reads the page', false],
+  ])('a second matching write %s makes a dangerous success unsafe', async (_name, guarded) => {
+    const page = createMockPage({ text: 'Saved' });
     const write = { url: 'https://example.com/orders', method: 'POST', status: 201 };
     const responses = [write];
+    if (!guarded)
+      page.text = async () => {
+        responses.push(write);
+        return 'Saved';
+      };
     const window = {
       incomplete: false,
       arm: () => {},
@@ -189,14 +197,15 @@ describe('observation with a failure guard', () => {
         pollInterval: 1000,
         expectAll: [
           { kind: 'networkResponse', method: 'POST', urlPattern: 'https://example.com/orders' },
+          { kind: 'textAppears', text: 'Saved' },
         ],
-        failIf: [{ kind: 'networkResponse', urlPattern: '*', status: 500 }],
+        failIf: guarded ? [{ kind: 'networkResponse', urlPattern: '*', status: 500 }] : [],
       },
       Infinity
     )!;
     const pending = observation.observe(Infinity, true);
     await Bun.sleep(50);
-    responses.push(write);
+    if (guarded) responses.push(write);
     const result = await pending;
     expect(result.observation.samples).toBe(1);
     expect(result.outcome?.outcomeStatus).toBe('unsafe_to_retry');

@@ -91,6 +91,8 @@ async function hasRunningBrowser(session: SessionData): Promise<boolean> {
     const browserPath = endpoint.pathname;
     local = LOCAL_HOSTS.has(endpoint.hostname);
     if (!browserPath.includes('/devtools/') && !local) return false;
+    // Another program may have taken this local port, so send it no token.
+    if (local) endpoint.search = '';
     endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
     endpoint.pathname = `${browserPath.split('/devtools/')[0]!.replace(/\/$/, '')}/json/version`;
     const response = await fetch(endpoint, { signal: AbortSignal.timeout(LIVENESS_TIMEOUT_MS) });

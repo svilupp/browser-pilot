@@ -249,6 +249,9 @@ async function resolveTraceSource(
   return { path: tracePath, events: [] };
 }
 
+/** How long after a stop earlier events may still arrive. */
+const LATE_EVENT_MS = 500;
+
 async function runLiveTrace(
   session: SessionData,
   options: TraceOptions,
@@ -280,7 +283,7 @@ async function runLiveTrace(
     throw error;
   });
   const liveEvents: CanonicalTraceEvent[] = [];
-  // Events the page sent before the stop still arrive during cleanup, so the sink closes later.
+  // Events the page sent before the stop still arrive during cleanup.
   let sinkClosed = false;
   const outputIsTracePath = resolve(sinkPath) === resolve(tracePath);
   let bytesWritten = 0;
@@ -297,6 +300,10 @@ async function runLiveTrace(
     if (outcome.stopped) return;
     outcome.stopped = true;
     outcome.stopReason = reason;
+    // Cleanup can wait for another client, and later activity is not part of this trace.
+    setTimeout(() => {
+      sinkClosed = true;
+    }, LATE_EVENT_MS).unref();
     resolveStop();
   };
   const removeRevocationListener = connection.onRevoked(() => {

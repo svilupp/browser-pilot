@@ -244,9 +244,9 @@ export class RequestInterceptor {
       responseHeaders: headers,
       body: options.isBase64Encoded
         ? options.body
-        : options.body
-          ? utf8ToBase64(options.body)
-          : undefined,
+        : options.body === undefined
+          ? undefined
+          : utf8ToBase64(options.body),
     });
   }
 

@@ -690,7 +690,8 @@ async function runRecordCapture(
     writeRecordingState(state);
     const recording = await recorder.stop();
     // Events that arrive while stopping can still exceed the limit.
-    if (recorder.limitReached) {
+    state.bytes = imageBytes + recorder.byteCount;
+    if (recorder.limitReached || state.bytes > state.maxBytes) {
       stopReason = 'size_limit';
       state.stopReason = stopReason;
     }

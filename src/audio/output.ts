@@ -224,7 +224,8 @@ const AUDIO_OUTPUT_SCRIPT = `
     // after Chrome has updated the tracks and before playback starts.
     el.addEventListener('loadeddata', function() { captureElement(el); }, options);
     el.addEventListener('volumechange', function() { updateElementGain(el); }, options);
-    if (el.srcObject || el.readyState > 1) captureElement(el);
+    // Rewinding a loaded file lowers readyState and does not fire this event again.
+    if (el.srcObject || el.readyState > 1 || el.seeking) captureElement(el);
   }
 
   function isLive(track) { return track.readyState === 'live'; }
@@ -304,7 +305,7 @@ const AUDIO_OUTPUT_SCRIPT = `
       pageStreams.set(this, stream);
       return stream;
     } finally {
-      if (elementTaps.has(this) && this.readyState > 1) captureElement(this);
+      if (elementTaps.has(this) && (this.readyState > 1 || this.seeking)) captureElement(this);
     }
   };
 

@@ -339,11 +339,20 @@ describe('redactCdpMessage', () => {
   test.each([
     [`//user:${SECRET}@example.com/`, `//${R}@example.com/`],
     [`//a%40b.example:${SECRET}@example.com/`, `//${R}@example.com/`],
+    [`//o'neil:${SECRET.repeat(100)}@example.com/`, `//${R}@example.com/`],
     [`/?next=https%3A%2F%2Fuser%3A${SECRET}%40a.example`, `/?next=https%3A%2F%2F${R}%40a.example`],
     [`/?token==${SECRET}`, `/?token=${R}`],
     [`/?next=%2F%23%2Fcb%3Fcode%3D${SECRET}`, `/?next=%2F%23%2Fcb%3Fcode%3D${R}`],
   ])('masks the secret in %s', (url, expected) => {
     expect(redactCdpMessage({ params: { url } })).toEqual({ params: { url: expected } });
+  });
+
+  test('masks what a recorder script reports', () => {
+    const event = (payload: string) => ({
+      method: 'Runtime.bindingCalled',
+      params: { name: 'recorder', payload },
+    });
+    expect(redactCdpMessage(event(SECRET))).toEqual(event('[REDACTED: 7 characters]'));
   });
 
   test.each(cases)('$name', ({ input, output }) => {
