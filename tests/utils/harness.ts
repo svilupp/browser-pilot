@@ -12,7 +12,6 @@ import {
   type ChromeChannel,
   connect,
   getBrowserWebSocketUrl,
-  type Page,
   resolveChromeUserDataDirs,
 } from '../../src/index.ts';
 
@@ -36,9 +35,6 @@ export interface TestHarness {
   cleanupPaths?: string[];
 }
 
-// Global harness - only used for single-harness mode
-let globalHarness: TestHarness | null = null;
-
 function resolveChromePath(): string | undefined {
   return process.env['BROWSER_PILOT_CHROME_PATH'] ?? process.env['CHROME_PATH'];
 }
@@ -54,15 +50,13 @@ function buildDiscoveryEnv(homeDir: string): Record<string, string> {
 }
 
 /**
- * Chrome's `/json/version` endpoint can 404 for a short window right after
- * launch, before the DevTools HTTP server is fully up. `getBrowserWebSocketUrl`
- * already retries internally, but that window has occasionally outlasted its
- * budget in CI. Wrap it in a small bounded retry here (test harness only —
- * this does not change library retry behavior).
+ * Wait for a freshly launched Chrome to serve its DevTools endpoint. The port
+ * opens before `/json/version` answers, and that gap can outlast the retries
+ * inside `getBrowserWebSocketUrl` when the machine is busy.
  */
-async function getBrowserWebSocketUrlWithRetry(
+export async function waitForDevTools(
   host: string,
-  timeoutMs = 2000,
+  timeoutMs = 10000,
   intervalMs = 100
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -101,7 +95,7 @@ async function ensureDevToolsActivePortFile(filePath: string, browserHost: strin
     await waitForFile(filePath, 1000);
     return;
   } catch {
-    const wsUrl = await getBrowserWebSocketUrlWithRetry(browserHost);
+    const wsUrl = await waitForDevTools(browserHost);
     const parsed = new URL(wsUrl);
     const port = parsed.port;
     const path = parsed.pathname;
@@ -203,7 +197,7 @@ export async function createTestHarness(
   }
 
   // 3. Connect browser-pilot
-  const wsUrl = await getBrowserWebSocketUrlWithRetry(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`localhost:${chrome.port}`);
   const browser = await connect({
     provider: 'generic',
     wsUrl,
@@ -247,16 +241,6 @@ export async function createAutoConnectHarness(
 }
 
 /**
- * Setup the test harness (singleton mode for backward compatibility)
- * Use createTestHarness() for isolated instances
- */
-export async function setupTestHarness(): Promise<TestHarness> {
-  if (globalHarness) return globalHarness;
-  globalHarness = await createTestHarness();
-  return globalHarness;
-}
-
-/**
  * Destroy a specific harness instance
  */
 export async function destroyHarness(h: TestHarness): Promise<void> {
@@ -274,41 +258,6 @@ export async function destroyHarness(h: TestHarness): Promise<void> {
   for (const path of h.cleanupPaths ?? []) {
     await rm(path, { recursive: true, force: true });
   }
-}
-
-/**
- * Teardown the global test harness (singleton mode)
- */
-export async function teardownTestHarness(): Promise<void> {
-  if (!globalHarness) return;
-  await destroyHarness(globalHarness);
-  globalHarness = null;
-}
-
-/**
- * Get the current global test harness
- */
-export function getHarness(): TestHarness {
-  if (!globalHarness) {
-    throw new Error('Test harness not initialized. Call setupTestHarness() first.');
-  }
-  return globalHarness;
-}
-
-/**
- * Check if global harness is initialized
- */
-export function isHarnessReady(): boolean {
-  return globalHarness !== null;
-}
-
-/**
- * Get a fresh page for each test
- */
-export async function getFreshPage(): Promise<{ page: Page; baseUrl: string }> {
-  const { browser, baseUrl } = getHarness();
-  const page = await browser.newPage();
-  return { page, baseUrl };
 }
 
 /**

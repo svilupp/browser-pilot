@@ -43,7 +43,8 @@
  */
 
 import * as chromeLauncher from 'chrome-launcher';
-import { type Browser, connect, getBrowserWebSocketUrl, type Page } from '../../src/index.ts';
+import { type Browser, connect, type Page } from '../../src/index.ts';
+import { waitForDevTools } from './harness.ts';
 
 const FIXTURE_DIR = './tests/fixtures/pages';
 const CHILD_ORIGIN_PLACEHOLDER = '%%CHILD_ORIGIN%%';
@@ -175,7 +176,7 @@ export async function createCrossOriginHarness(
   console.log(`  Chrome launched on port ${chrome.port} (--site-per-process)`);
 
   // 4. Connect browser-pilot.
-  const wsUrl = await getBrowserWebSocketUrl(`localhost:${chrome.port}`);
+  const wsUrl = await waitForDevTools(`localhost:${chrome.port}`);
   const browser = await connect({ provider: 'generic', wsUrl, debug: false });
   console.log('  Browser connected');
 

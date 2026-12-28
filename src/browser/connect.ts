@@ -27,12 +27,18 @@ import {
 /** Env-backed secrets (honors `setEnvOverrides`). */
 const envSecrets: SecretsPort = { get: getEnv };
 
-async function resolveLocalEndpoint(request: LocalEndpointRequest): Promise<{ wsUrl: string }> {
+async function resolveLocalEndpoint(
+  request: LocalEndpointRequest,
+  timeout = 30000
+): Promise<{ wsUrl: string }> {
   const endpoint = await resolveBrowserEndpoint({
     channel: request.channel,
     userDataDir: request.userDataDir,
     allowLocalDiscovery: true,
     allowLegacyHostFallback: true,
+    // The short default suits a scan of several profiles. A profile named by the caller is
+    // the only candidate, so a slow browser may use the whole connect budget.
+    probeTimeoutMs: request.userDataDir ? timeout : undefined,
   });
   return { wsUrl: endpoint.wsUrl };
 }
@@ -88,7 +94,9 @@ export class Browser extends PortableBrowser {
       idGenerator: options.idGenerator ?? randomUUID,
       ...options,
       secrets: options.secrets ?? envSecrets,
-      localEndpointResolver: options.localEndpointResolver ?? resolveLocalEndpoint,
+      localEndpointResolver:
+        options.localEndpointResolver ??
+        ((request) => resolveLocalEndpoint(request, options.timeout)),
     }) as Promise<Browser>;
   }
 }

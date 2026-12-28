@@ -14,12 +14,31 @@ describe('Local discovery integration', () => {
         provider: 'generic',
         userDataDir: harness.userDataDir,
       });
-      const page = await browser.newPage(`${harness.baseUrl}/basic.html`);
+      const page = await browser.newPage();
+      await page.goto(`${harness.baseUrl}/basic.html`);
       expect(await page.url()).toContain('basic.html');
       const title = await page.title();
       expect(title.toLowerCase()).toContain('basic');
       await browser.close();
     } finally {
+      await destroyHarness(harness);
+    }
+  }, 60000);
+
+  test('library connect waits for a named profile whose Chrome is slow to answer', async () => {
+    const harness = await createAutoConnectHarness('beta');
+    const { pid } = harness.chrome;
+    let resume: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Longer than the 1 s limit used when scanning several profiles.
+      process.kill(pid, 'SIGSTOP');
+      resume = setTimeout(() => process.kill(pid, 'SIGCONT'), 1500);
+      const browser = await connect({ provider: 'generic', userDataDir: harness.userDataDir });
+      expect(browser.isConnected).toBe(true);
+      await browser.close();
+    } finally {
+      clearTimeout(resume);
+      process.kill(pid, 'SIGCONT');
       await destroyHarness(harness);
     }
   }, 60000);

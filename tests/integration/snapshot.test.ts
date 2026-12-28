@@ -3,7 +3,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { withRetry } from '../utils/retry.ts';
+import { waitUntil } from '../utils/retry.ts';
 import { TestContext } from './setup.ts';
 
 // Each test file gets its own isolated context
@@ -31,7 +31,7 @@ describe('Snapshot and Screenshot', () => {
     expect(await page.evaluate<string>('document.body.dataset.clicked')).toBe('Item 5000');
   });
 
-  test('main-page snapshot refs survive 15 cycles of four iframes reloading every 500 ms', async () => {
+  test('main-page snapshot refs survive 15 cycles of four iframes reloading', async () => {
     const { page, baseUrl } = ctx.get();
     await page.goto(`${baseUrl}/basic.html`);
     await page.evaluate(`(() => {
@@ -46,43 +46,27 @@ describe('Snapshot and Screenshot', () => {
         document.body.append(frame);
         return frame;
       });
-      window.startFrameReloads = () => setInterval(() => {
+      window.reloadFrames = () => {
         for (const frame of frames) frame.contentWindow.location.reload();
-      }, 500);
+      };
     })()`);
-    async function waitForLoads(count: number) {
-      const deadline = Date.now() + 3000;
-      while ((await page.evaluate<number>('window.frameLoads')) < count) {
-        if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${count} frame loads`);
-        await Bun.sleep(20);
-      }
+    const framesLoaded = (count: number) =>
+      waitUntil(async () => (await page.evaluate<number>('window.frameLoads')) === count, {
+        interval: 20,
+        message: `${count} frame loads`,
+      });
+    await framesLoaded(4);
+    for (let cycle = 1; cycle <= 15; cycle++) {
+      const { interactiveElements } = await page.snapshot();
+      const ref = interactiveElements.find((el) => el.name === 'Go')?.ref;
+      await page.evaluate('reloadFrames()');
+      // Even cycles click while the frames are still navigating.
+      if (cycle % 2) await framesLoaded(4 + cycle * 4);
+      expect(await page.click(`ref:${ref}`)).toBe(true);
+      await framesLoaded(4 + cycle * 4);
     }
-    async function goRef() {
-      const ref = (await page.snapshot()).interactiveElements.find((el) => el.name === 'Go')?.ref;
-      if (!ref) throw new Error('Missing Go ref');
-      return `ref:${ref}`;
-    }
-    await waitForLoads(4);
-    expect(await page.click(await goRef())).toBe(true);
-    const timer = await page.evaluate<number>('window.startFrameReloads()');
-    const failures: string[] = [];
-    try {
-      for (let i = 0; i < 15; i++) {
-        try {
-          const ref = await goRef();
-          await waitForLoads(8 + i * 4);
-          expect(await page.click(ref, { timeout: 500 })).toBe(true);
-        } catch (error) {
-          failures.push(String(error));
-        }
-      }
-    } finally {
-      await page.evaluate(`clearInterval(${timer})`);
-    }
-    console.log('Frame reload cycles failed:', failures.length, '/ 15', failures[0] ?? '');
-    expect(failures).toEqual([]);
-    expect(await page.evaluate<number>('window.clicks')).toBe(16);
-  }, 25000);
+    expect(await page.evaluate<number>('window.clicks')).toBe(15);
+  }, 30000);
 
   test('same-document navigation only invalidates refs in the selected frame or its ancestor', async () => {
     const { page, baseUrl } = ctx.get();
@@ -111,154 +95,127 @@ describe('Snapshot and Screenshot', () => {
   test('should get page snapshot', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/form.html`);
+    await page.goto(`${baseUrl}/form.html`);
 
-      const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot();
 
-      expect(snapshot.url).toContain('/form.html');
-      expect(snapshot.title).toBe('Form Test Page');
-      expect(snapshot.timestamp).toBeTruthy();
-      expect(snapshot.accessibilityTree).toBeInstanceOf(Array);
-      expect(snapshot.interactiveElements).toBeInstanceOf(Array);
-      expect(typeof snapshot.text).toBe('string');
-    });
+    expect(snapshot.url).toContain('/form.html');
+    expect(snapshot.title).toBe('Form Test Page');
+    expect(snapshot.timestamp).toBeTruthy();
+    expect(snapshot.accessibilityTree).toBeInstanceOf(Array);
+    expect(snapshot.interactiveElements).toBeInstanceOf(Array);
+    expect(typeof snapshot.text).toBe('string');
   });
 
   test('should identify interactive elements', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/form.html`);
+    await page.goto(`${baseUrl}/form.html`);
 
-      const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot();
 
-      // Should find form inputs
-      const hasTextbox = snapshot.interactiveElements.some((e) => e.role === 'textbox');
-      const hasButton = snapshot.interactiveElements.some((e) => e.role === 'button');
+    // Should find form inputs
+    const hasTextbox = snapshot.interactiveElements.some((e) => e.role === 'textbox');
+    const hasButton = snapshot.interactiveElements.some((e) => e.role === 'button');
 
-      expect(hasTextbox).toBe(true);
-      expect(hasButton).toBe(true);
-    });
+    expect(hasTextbox).toBe(true);
+    expect(hasButton).toBe(true);
   });
 
   test('should have unique refs for elements', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/form.html`);
+    await page.goto(`${baseUrl}/form.html`);
 
-      const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot();
 
-      const refs = snapshot.interactiveElements.map((e) => e.ref);
-      const uniqueRefs = new Set(refs);
+    const refs = snapshot.interactiveElements.map((e) => e.ref);
+    const uniqueRefs = new Set(refs);
 
-      // All refs should be unique
-      expect(refs.length).toBe(uniqueRefs.size);
-    });
+    // All refs should be unique
+    expect(refs.length).toBe(uniqueRefs.size);
   });
 
   test('should include element selectors', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/form.html`);
+    await page.goto(`${baseUrl}/form.html`);
 
-      const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot();
 
-      // Elements should have selectors
-      const elementsWithSelectors = snapshot.interactiveElements.filter(
-        (e) => e.selector && e.selector.length > 0
-      );
+    // Elements should have selectors
+    const elementsWithSelectors = snapshot.interactiveElements.filter(
+      (e) => e.selector && e.selector.length > 0
+    );
 
-      expect(elementsWithSelectors.length).toBeGreaterThan(0);
-    });
+    expect(elementsWithSelectors.length).toBeGreaterThan(0);
   });
 
   test('should get text representation', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
+    await page.goto(`${baseUrl}/basic.html`);
 
-      const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot();
 
-      // Text should contain page content
-      expect(snapshot.text).toContain('Basic Test Page');
-    });
+    // Text should contain page content
+    expect(snapshot.text).toContain('Basic Test Page');
   });
 
   test('should use ref: notation in text snapshots', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/form.html`);
+    await page.goto(`${baseUrl}/form.html`);
 
-      const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot();
 
-      expect(snapshot.text).toContain('ref:e');
-      expect(snapshot.text).not.toContain('[ref=');
-    });
+    expect(snapshot.text).toContain('ref:e');
+    expect(snapshot.text).not.toContain('[ref=');
   });
 
   test('should filter snapshots by accessibility role', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/checkboxes.html`);
+    await page.goto(`${baseUrl}/checkboxes.html`);
 
-      const snapshot = await page.snapshot({ roles: ['radio'] });
+    const snapshot = await page.snapshot({ roles: ['radio'] });
 
-      expect(snapshot.accessibilityTree.length).toBeGreaterThan(0);
-      expect(snapshot.accessibilityTree.every((node) => node.role === 'radio')).toBe(true);
-      expect(snapshot.text).toContain('radio');
-      expect(snapshot.text).not.toContain('[ref=');
-    });
+    expect(snapshot.accessibilityTree.length).toBeGreaterThan(0);
+    expect(snapshot.accessibilityTree.every((node) => node.role === 'radio')).toBe(true);
+    expect(snapshot.text).toContain('radio');
+    expect(snapshot.text).not.toContain('[ref=');
   });
 
   // === Screenshot Tests ===
 
-  test('should take PNG screenshot', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
+  for (const [format, magic] of [
+    ['png', '89504e470d0a1a0a'],
+    ['jpeg', 'ffd8ff'],
+    ['webp', '52494646'],
+  ] as const) {
+    test(`returns ${format} bytes for a ${format} screenshot`, async () => {
+      const { page, baseUrl } = ctx.get();
       await page.goto(`${baseUrl}/basic.html`);
-
-      const screenshot = await page.screenshot({ format: 'png' });
-
-      expect(typeof screenshot).toBe('string');
-      expect(screenshot.length).toBeGreaterThan(100);
-
-      // Should be valid base64
-      const decoded = Buffer.from(screenshot, 'base64');
-      expect(decoded.length).toBeGreaterThan(100);
+      const bytes = Buffer.from(await page.screenshot({ format, quality: 80 }), 'base64');
+      expect(bytes.toString('hex')).toStartWith(magic);
     });
-  });
+  }
 
-  test('should take JPEG screenshot', async () => {
+  test('a full-page screenshot covers the content below the viewport', async () => {
     const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
-
-      const screenshot = await page.screenshot({ format: 'jpeg', quality: 80 });
-
-      expect(typeof screenshot).toBe('string');
-      expect(screenshot.length).toBeGreaterThan(100);
-    });
-  });
-
-  test('should take full page screenshot', async () => {
-    const { page, baseUrl } = ctx.get();
-
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/checkboxes.html`);
-
-      const screenshot = await page.screenshot({ format: 'png', fullPage: true });
-
-      expect(typeof screenshot).toBe('string');
-      expect(screenshot.length).toBeGreaterThan(100);
-    });
+    await page.goto(`${baseUrl}/fixed-header.html`);
+    const { content, viewport } = await page.evaluate<{ content: number; viewport: number }>(
+      `({
+        content: document.documentElement.scrollHeight * devicePixelRatio,
+        viewport: innerHeight * devicePixelRatio,
+      })`
+    );
+    expect(content).toBeGreaterThan(viewport);
+    // A PNG stores its height as a 32-bit integer at byte 20.
+    const height = async (fullPage: boolean) =>
+      Buffer.from(await page.screenshot({ fullPage }), 'base64').readUInt32BE(20);
+    expect(await height(false)).toBe(viewport);
+    expect(await height(true)).toBe(content);
   });
 
   // === Text Extraction Tests ===
@@ -266,42 +223,36 @@ describe('Snapshot and Screenshot', () => {
   test('should extract all text from page', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
+    await page.goto(`${baseUrl}/basic.html`);
 
-      const text = await page.text();
+    const text = await page.text();
 
-      expect(text).toContain('Basic Test Page');
-      expect(text).toContain('test content');
-      expect(text).toContain('multiple paragraphs');
-    });
+    expect(text).toContain('Basic Test Page');
+    expect(text).toContain('test content');
+    expect(text).toContain('multiple paragraphs');
   });
 
   test('should extract text from selector', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
+    await page.goto(`${baseUrl}/basic.html`);
 
-      const text = await page.text('.content');
+    const text = await page.text('.content');
 
-      expect(text).toContain('test content');
-    });
+    expect(text).toContain('test content');
   });
 
   test('should extract text after dynamic content appears', async () => {
     const { page, baseUrl } = ctx.get();
 
-    await withRetry(async () => {
-      await page.goto(`${baseUrl}/basic.html`);
+    await page.goto(`${baseUrl}/basic.html`);
 
-      // Click to show dynamic content
-      await page.click('#show-dynamic');
+    // Click to show dynamic content
+    await page.click('#show-dynamic');
 
-      // Extract text
-      const text = await page.text();
+    // Extract text
+    const text = await page.text();
 
-      expect(text).toContain('Dynamic content loaded');
-    });
+    expect(text).toContain('Dynamic content loaded');
   });
 });

@@ -3,6 +3,7 @@ import { createNodeTransportFactory } from '../../src/adapters/node/transport.ts
 import { Browser } from '../../src/browser/browser.ts';
 import { ConnectionSessionOwner } from '../../src/core/sessions/owner.ts';
 import { createTestHarness, destroyHarness, type TestHarness } from '../utils/harness.ts';
+import { waitUntil } from '../utils/retry.ts';
 
 let harness: TestHarness;
 let browser: Browser;
@@ -34,7 +35,7 @@ test('workers created after a borrowed command finishes continue running', async
       const page = await lease.browser.page(undefined, { targetId: observer.targetId });
       await page.evaluate(`
         window.workerDone = false;
-        setTimeout(() => {
+        window.startWorker = () => {
           const url = URL.createObjectURL(new Blob(['postMessage(42)'], {type: 'text/javascript'}));
           const worker = new Worker(url);
           worker.onmessage = event => {
@@ -42,25 +43,23 @@ test('workers created after a borrowed command finishes continue running', async
             worker.terminate();
             URL.revokeObjectURL(url);
           };
-        }, 100);
+        };
         true
       `);
     } finally {
       await lease.detach();
     }
-    const deadline = Date.now() + 3000;
-    let done = false;
-    while (!done && Date.now() < deadline) {
-      done = await observer.evaluate<boolean>('window.workerDone === true');
-      if (!done) await Bun.sleep(20);
-    }
-    expect(done).toBe(true);
+    await observer.evaluate('startWorker()');
+    await waitUntil(() => observer.evaluate<boolean>('window.workerDone === true'), {
+      message: 'Worker did not run after the lease was released',
+    });
   }
 });
 
 test('fresh default, filtered and enriched snapshots replace imported ref meanings', async () => {
-  const page = await browser.newPage(`${harness.baseUrl}/index.html`);
+  const page = await browser.newPage();
   try {
+    await page.goto(`${harness.baseUrl}/index.html`);
     for (const options of [{}, { roles: ['button'] }, { attributes: true }]) {
       await page.evaluate(`
         document.body.innerHTML = '<button onclick="window.clicks++">Continue</button>';

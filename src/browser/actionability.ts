@@ -479,13 +479,15 @@ async function runChecks(
   cdp: CDPClient,
   objectId: string,
   checks: ActionabilityCheck[],
-  options?: ActionabilityOptions
+  options?: ActionabilityOptions,
+  onPass?: (check: ActionabilityCheck) => void
 ): Promise<ActionabilityResult> {
   for (const check of checks) {
     const result = await runCheck(cdp, objectId, check, options);
     if (!result.actionable) {
       return result;
     }
+    onPass?.(check);
   }
   return { actionable: true };
 }
@@ -518,13 +520,23 @@ export async function ensureActionable(
     if (delay > 0) await sleep(delay);
     attempt++;
     if (clockNow() - start >= timeout) break;
+    let reasonHolds = true;
     try {
-      result = await runChecks(cdp, objectId, checks, options);
+      result = await runChecks(cdp, objectId, checks, options, (check) => {
+        if (check === result.failureType) reasonHolds = false;
+      });
     } catch (error) {
-      // Page budgets include target resolution, which precedes these checks.
-      if (!(error instanceof Error) || error.message !== 'Action deadline exceeded before dispatch')
-        throw error;
-      break;
+      // Page budgets include target resolution, which precedes these checks. A read cut
+      // off by that budget must not replace the reason the previous check found, unless
+      // that check has passed since.
+      if (
+        reasonHolds &&
+        error instanceof Error &&
+        (error.message === 'Action deadline exceeded before dispatch' ||
+          error.message.startsWith('CDP command Runtime.callFunctionOn timed out'))
+      )
+        break;
+      throw error;
     }
   }
   if (result.actionable) return;

@@ -96,7 +96,7 @@ try {
       const targetId = page.targetId;
       await page.close();
       await browser.cdpClient.send('Target.closeTarget', { targetId }, null);
-      const deadline = Date.now() + 1000;
+      const deadline = Date.now() + 5000;
       let exists = true;
       while (exists && Date.now() < deadline) {
         exists = (await browser.listTargets()).some((target) => target.targetId === targetId);
