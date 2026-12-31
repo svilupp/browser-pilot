@@ -108,7 +108,8 @@ foreground behavior is intentional.
 
 ### closePage(name)
 
-Close a page by name.
+Close a Chrome tab by its registered name. `Page.close()` releases the page's
+client-side listeners and leaves the Chrome tab open.
 
 ```typescript
 await browser.closePage('checkout');
